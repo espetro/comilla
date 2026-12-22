@@ -53,3 +53,48 @@ frames and timestamps.
 
 360 frames at 30 fps, 211 with exactly one face on both paths (360/360
 agreement on anchor presence). See the decisions.md entry for the verdict.
+
+## Rerun on two more clips (2026-12-22)
+
+The first-study caveat was one clip, one mostly-frontal face. Two more public
+clips, same harness, same tolerances:
+
+- `nasa2.mp4` — the same NASA interview (`jsc2021m000284`), a different 12 s
+  cut at `-ss 280` (the first study used `-ss 150`), same 1280x720@30 source.
+  360 frames, 236 with exactly one face on both paths (360/360 agreement).
+- `grid-s4.mp4` — ten GRID sentences from speaker 4 concatenated
+  (`ffmpeg -f concat` over `s4_*.mpg`, re-encoded to 25 fps), 360x288, 747
+  frames, face on every frame on both paths (747/747 agreement). GRID is
+  CC BY 4.0 (Cooke et al. 2006); same accepted row as the eval subset. The
+  concatenation is a measurement convenience: sentences are independent
+  utterances in identical framing, and landmark/crop stats do not depend on
+  transcript continuity.
+
+```bash
+ffmpeg -ss 280 -t 12 -i interview.mp4 -an -c:v libx264 -crf 16 nasa2.mp4
+for f in /path/to/mpg/s4_*.mpg; do echo "file '$f'"; done > grid-s4.txt
+ffmpeg -f concat -safe 0 -i grid-s4.txt -an -c:v libx264 -crf 16 -r 25 grid-s4.mp4
+# then the same four commands as above per clip
+```
+
+Results (Vision − MediaPipe, normalized by MediaPipe inter-ocular distance;
+crop diff is end-to-end 88x88 gray levels):
+
+| clip | frames w/ face | mouth \|delta\| mean/p95 | mouth signed bias | crop MAE mean/p95 |
+|---|---|---|---|---|
+| NASA t=150 (study 1) | 211 | 1.11% / 2.14% | +0.004%, +0.045% | 2.21 / 3.84 |
+| nasa2 t=280 | 236 | 1.04% / 2.08% | −0.004%, −0.226% | 2.18 / 3.89 |
+| grid-s4 | 747 | 2.13% / 3.75% | +0.98%, +1.61% | 2.56 / 4.18 |
+
+Reading: the crop-level conclusion holds — end-to-end crop MAE stays ~2.2–2.6
+gray levels on all three clips and `crop_diff.py` attributes essentially all
+of it to the landmarks (port/decode noise 0.41–1.36). The proposed per-clip
+tolerances were calibrated on one 1280x720 frontal clip and do not survive
+low resolution: on 360x288 (median IOD ~47 px vs ~64 px) every region's
+%IOD delta roughly doubles while the absolute pixel disagreement stays
+~1 px, and the mouth anchor picks up a systematic ~0.9 px bias
+(~1.9% IOD). That is still inside the ±4 px slack of the random 88x88 crop
+augmentation training already applies, and the bias sign/magnitude varies
+with source resolution, so no constant correction is fitted — same reasoning
+as the first study. The eval-harness recognition check on both crop sets
+remains the real gate before the first training run.
