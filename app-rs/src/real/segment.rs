@@ -1,14 +1,18 @@
 //! Port of `Sources/Comilla/Recording.swift`: trim to lip movement, split at pauses, and pick
 //! when a partial read is worth it. `crates/capture` already resamples to 25 fps.
 //!
-//! The openness thresholds were tuned on Apple Vision's lip points and have not been
-//! recalibrated for MediaPipe.
+//! START and SUSTAIN compare the six-frame spread `sorted[4] - sorted[1]` of inner-lip
+//! gap over outer mouth width. They were tuned on Apple Vision. On 8 GRID clips
+//! (2026-12-22, `tools/offset-study/openness.py`) that spread matches MediaPipe
+//! (speech median 0.0649 vs Vision 0.0629), so the same constants stay.
 
 use std::collections::VecDeque;
 
 use comilla_capture::MouthFrame;
 
+/// Six-frame spread that starts an utterance. Vision-tuned; MediaPipe GRID speech p50 is 0.065.
 const START: f32 = 0.043;
+/// Six-frame spread that keeps an utterance going once it has started.
 const SUSTAIN: f32 = 0.030;
 const MAX_GAP: f64 = 0.32;
 
@@ -184,5 +188,39 @@ pub(super) mod tests {
         let lengths = finals(&mut segmenter);
         assert!(lengths.len() >= 3);
         assert!(lengths.iter().all(|&n| n <= 230), "{lengths:?}");
+    }
+
+    #[test]
+    fn mediapipe_grid_clip_splits_speech_from_silence() {
+        // GRID s1/bbaf2n, CC BY 4.0 (Cooke, Barker, Cunningham, Shao 2006).
+        // 25 fps MediaPipe openness from capture-landmarks. Sheffield align:
+        // sil until 0.95 s, speech through 2.12 s, sil to 2.98 s.
+        let mut segmenter = Segmenter::new(false);
+        for line in include_str!("fixtures/s1_bbaf2n.trace.csv")
+            .lines()
+            .skip(1)
+        {
+            let (time, openness) = line.split_once(',').expect(line);
+            segmenter.append(MouthFrame {
+                gray: [0; 88 * 88],
+                openness: openness.parse().unwrap(),
+                timestamp: time.parse().unwrap(),
+            });
+        }
+        segmenter.end_utterance();
+        let windows: Vec<_> = std::iter::from_fn(|| segmenter.next_window())
+            .filter(|w| w.is_final)
+            .collect();
+        assert_eq!(windows.len(), 1, "{}", windows.len());
+        let window = &windows[0];
+        assert!(
+            (40..65).contains(&window.frames.len()),
+            "{}",
+            window.frames.len()
+        );
+        let start = window.frames.first().unwrap().timestamp;
+        let end = window.frames.last().unwrap().timestamp;
+        assert!(start < 0.95, "{start}");
+        assert!((2.12..2.8).contains(&end), "{end}");
     }
 }
