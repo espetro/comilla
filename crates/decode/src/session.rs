@@ -45,14 +45,16 @@ fn environment() -> Result<Environment> {
 
 fn cpu_session(env: &Environment, model: &Path) -> Result<Session> {
     // CPU only. ort 2.0's default auto-device policy on macOS registers
-    // CoreML, which runs the int8 encoder as all-blank CTC. The graph was
-    // gated against onnxruntime's CPU EP (ops/onnx/regress.py).
+    // CoreML on Neural-Engine compute units, which runs this graph as
+    // all-blank CTC (docs/decisions.md, ORT EP spike). The graph was gated
+    // against onnxruntime's CPU EP (ops/onnx/regress.py).
+    //
+    // No intra-op thread pin: the M1.2 `with_intra_threads(1)` cost ~2x
+    // encode latency on M4 (1212->565 ms at T=37) with identical output.
     Session::builder(env)?
         .with_auto_device(AutoDevicePolicy::PreferCPU)
         .map_err(ort::Error::<()>::from)?
         .with_execution_providers([ort::ep::CPU::default().build()])
-        .map_err(ort::Error::<()>::from)?
-        .with_intra_threads(1)
         .map_err(ort::Error::<()>::from)?
         .commit_from_file(model)
         .with_context(|| format!("loading {}", model.display()))
