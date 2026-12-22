@@ -19,11 +19,18 @@ cp ../LICENSE "$dist/$name/Licenses/Comilla.txt"
 cp ../crates/capture/models/LICENSE-APACHE-2.0 "$dist/$name/Licenses/Apache-2.0.txt"
 cp THIRD-PARTY.md "$dist/$name/Licenses/"
 cat > "$dist/$name/README.txt" <<TEXT
-Comilla $version for Windows: interface preview
+Comilla $version for Windows
 
-This build does NOT read lips. The camera, the model and typing are not implemented on
-Windows yet, so it runs built-in stand-ins that show made-up text. It is for looking at
-the interface only.
+A plain launch uses the real camera (Media Foundation), ONNX Runtime decode and UI
+Automation typing. COMILLA_BACKEND=stub still selects the stand-ins. This archive has
+not been run on Windows hardware, so camera formats, privacy prompts, UIA against
+real apps, GPUI windowing and DLL load are unverified.
+
+ort 2.0.0-rc.15 links ONNX Runtime statically; any onnxruntime.dll found beside the
+exe is copied in for a later dynamic build.
+
+English ONNX weights are research-only and are not in this zip. Put encoder_ctc.int8.onnx
+and tokens.json in %APPDATA%\\Comilla\\Models\\onnx-en-v1, or set COMILLA_MODEL_DIR.
 
 Run comilla-app.exe. If Windows reports a missing VCRUNTIME140.dll, install the Microsoft
 Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe

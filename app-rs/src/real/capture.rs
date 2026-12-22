@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use comilla_capture::{CaptureSource as FrameStream, FaceState, Pipeline, Update};
 
 use super::preview::PreviewSlot;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use super::preview::Tap;
 use crate::backends::{CameraAccess, CaptureSource, MouthFrameMeta, PreviewFrame};
 
@@ -196,7 +196,7 @@ pub fn file(video: PathBuf) -> (ThreadedCapture, Progress) {
     (source, progress)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn camera() -> ThreadedCapture {
     ThreadedCapture::new(
         Arc::new(|preview| {
@@ -221,6 +221,14 @@ fn camera_access() -> CameraAccess {
     }
 }
 
+/// Windows has no TCC camera permission we can query. Report Authorized so
+/// dictation can open the camera. A failed `Camera::start` still becomes
+/// `MouthFrameMeta.error` / `Phase::Problem`. Denied would block even trying.
+#[cfg(target_os = "windows")]
+fn camera_access() -> CameraAccess {
+    CameraAccess::Authorized
+}
+
 /// Shows the system prompt without waiting for the answer. The crate's own request blocks.
 #[cfg(target_os = "macos")]
 fn request_camera_access() {
@@ -232,6 +240,9 @@ fn request_camera_access() {
     let handler = block2::RcBlock::new(|_: objc2::runtime::Bool| {});
     unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler) };
 }
+
+#[cfg(target_os = "windows")]
+fn request_camera_access() {}
 
 #[cfg(test)]
 mod tests {

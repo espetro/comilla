@@ -1,6 +1,6 @@
 # Comilla GPUI shell
 
-The cross-platform shell for roadmap M2. On macOS a plain launch dictates with the real crates: camera and mouth crops from `crates/capture`, the ONNX model from `crates/decode`, and typing into the focused field from `crates/insert`. The Swift app in `Sources/` is still what ships.
+The cross-platform shell for roadmap M2. On macOS and Windows a plain launch dictates with the real crates: camera and mouth crops from `crates/capture`, the ONNX model from `crates/decode`, and typing into the focused field from `crates/insert` (Accessibility on macOS, UI Automation on Windows). Linux still uses the stub backends until AT-SPI insert exists. The Swift app in `Sources/` is still what ships. The Windows path has not been run on Windows hardware.
 
 **Research only.** The English ONNX weights are derivatives of checkpoints trained on LRS2, LRS3, VoxCeleb2 and AVSpeech. Do not ship or redistribute them, and do not read anything here as a recognition quality claim.
 
@@ -16,7 +16,7 @@ The cross-platform shell for roadmap M2. On macOS a plain launch dictates with t
 ./bundle.sh --release    # optimized, hardened runtime, zip and sha256 in target/dist
 ```
 
-`.github/workflows/release-app-rs.yml` builds the macOS archive and a Windows interface preview from a `release/vX.Y.Z` tag and leaves a draft release. Signing, secrets and what is missing are in [docs/releasing-app-rs.md](../docs/releasing-app-rs.md).
+`.github/workflows/release-app-rs.yml` builds the macOS archive and a Windows zip from a `release/vX.Y.Z` tag and leaves a draft release. Signing, secrets and what is missing are in [docs/releasing-app-rs.md](../docs/releasing-app-rs.md).
 
 ## Model files
 
@@ -41,6 +41,8 @@ The camera step of setup, the floating bar and the dashboard show a small mirror
 
 The app asks for Camera access on the first dictation and needs Accessibility to type. `bundle.sh` signs ad hoc, so macOS may forget both grants after a rebuild. A bare `cargo run` binary has no usage description and cannot ask for the camera; use the bundle.
 
+On Windows there is no TCC equivalent: dictation opens the camera and a failed open is a Problem. Typing uses UI Automation; an elevated window of another integrity level cannot be reached.
+
 ```sh
 open "target/Comilla GPUI.app"
 open --env COMILLA_DECODE=hybrid "target/Comilla GPUI.app"
@@ -62,7 +64,7 @@ History is opt-in and off by default, same files as the Swift app (`history.json
 
 ## Flags
 
-`COMILLA_BACKEND=stub` runs the deterministic stubs, with no camera, model or Accessibility. `COMILLA_DEMO=recording|review|settings|phrases|model` opens one surface at launch, and any value adds demo states to the options menu and also selects the stubs. `model` opens first-run model setup against an empty temporary folder. `COMILLA_APPEARANCE=light|dark` overrides the system appearance. `COMILLA_STUB_DOWNLOAD=checksum|unavailable|conversion` makes the stub model download fail that way. Preferences live in `~/Library/Application Support/Comilla/gpui-shell-prefs.json`.
+`COMILLA_BACKEND=stub` runs the deterministic stubs, with no camera, model or typing, on every OS. `COMILLA_DEMO=recording|review|settings|phrases|model` opens one surface at launch, and any value adds demo states to the options menu and also selects the stubs. `model` opens first-run model setup against an empty temporary folder. `COMILLA_APPEARANCE=light|dark` overrides the system appearance. `COMILLA_STUB_DOWNLOAD=checksum|unavailable|conversion` makes the stub model download fail that way. Preferences live in `~/Library/Application Support/Comilla/gpui-shell-prefs.json`.
 
 On the first launch, when that file does not exist yet, the shell imports the Swift app's settings from `~/Library/Preferences/app.silentprompt.mac.plist`: language, setup state, history toggles, saved phrases, the custom English model and both dictation shortcuts. The import only reads; later changes in either app are not synced.
 

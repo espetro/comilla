@@ -135,7 +135,7 @@ jobs:
           cat > notes.md <<'NOTES'
           Draft build of the app-rs shell. Check the signing warnings on the workflow run before publishing.
 
-          The archives hold no recognition model. The Windows zip is an interface preview that does not read lips.
+          The archives hold no recognition model. The Windows zip uses the real camera, ONNX decode and UIA typing; it has not been run on Windows hardware.
           NOTES
           if draft=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
             if [ "$draft" != true ]; then
