@@ -44,7 +44,7 @@ This runs the recording through the same capture, segmentation, model and state 
 
 ## What differs from the Swift app
 
-Text is inserted once, when you stop, into the field that had focus when you started. The Swift app types each utterance as it is read. The lip-movement thresholds that split utterances were tuned on Apple Vision points and have not been recalibrated for MediaPipe. The camera preview is still a placeholder drawing, and personalization is not wired up.
+Text is inserted once, when you stop, into the field that had focus when you started. The Swift app types each utterance as it is read. The lip-movement thresholds that split utterances (START=0.043, SUSTAIN=0.030) were tuned on Apple Vision; on GRID they match MediaPipe's six-frame spread, so they stay. The camera preview is still a placeholder drawing, and personalization is not wired up.
 
 ## Flags
 
