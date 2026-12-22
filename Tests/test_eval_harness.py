@@ -250,7 +250,10 @@ class FixtureRunTests(unittest.TestCase):
         self.assertEqual(sidecar.encode_ms, 12.5)
         self.assertEqual(sidecar.window_latency_ms, {"37": 10.0})
         self.assertEqual(sidecar.greedy_text, "hi")
+        self.assertIsNone(sidecar.decode_ms)
         self.assertAlmostEqual(argmax_agreement((0, 2, 2), (0, 2, 9)), 2 / 3)
+        sidecar = parse_sidecar('COMILLA_EVAL {"decode_ms": 41.2}\n')
+        self.assertEqual(sidecar.decode_ms, 41.2)
 
     def test_empty_reference_is_kept_out_of_wer(self):
         with tempfile.TemporaryDirectory() as directory:

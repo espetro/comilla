@@ -54,6 +54,7 @@ class Sidecar:
 
     argmax: tuple[int, ...] | None = None
     encode_ms: float | None = None
+    decode_ms: float | None = None
     window_latency_ms: dict[str, float] | None = None
     greedy_text: str | None = None
 
@@ -141,6 +142,7 @@ def parse_sidecar(stderr: str) -> Sidecar:
     return Sidecar(
         argmax=tuple(int(x) for x in argmax) if isinstance(argmax, list) else None,
         encode_ms=float(data["encode_ms"]) if "encode_ms" in data else None,
+        decode_ms=float(data["decode_ms"]) if "decode_ms" in data else None,
         window_latency_ms=(
             {str(k): float(v) for k, v in windows.items()}
             if isinstance(windows, dict)
@@ -457,6 +459,10 @@ def score_suite(
     if encode_times:
         record["encode_ms_mean"] = round(sum(encode_times) / len(encode_times), 3)
         record["encode_ms_max"] = round(max(encode_times), 3)
+    decode_times = [r.sidecar.decode_ms for r in results if r.sidecar.decode_ms is not None]
+    if decode_times:
+        record["decode_ms_mean"] = round(sum(decode_times) / len(decode_times), 3)
+        record["decode_ms_max"] = round(max(decode_times), 3)
     window_means: dict[str, float] = {}
     for length in WINDOW_LENGTHS:
         samples = [

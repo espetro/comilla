@@ -3,18 +3,21 @@
 //
 //   beamref greedy
 //   beamref beam [width]
+//   beamref hybrid [width]
 //   beamref phrases
 //
 // Input format: "frames vocab" then frames*vocab floats (whitespace separated).
 // In phrases mode, phrase lines (space separated token ids) follow the matrix.
 //
-// The beam driver mirrors crates/decode/src/ctc.rs::beam_decode step for step,
-// scoring hypotheses with lip::Search so the parity test compares the Rust
-// port against the real Engine/Beam.h math, not a reimplementation of it.
+// CTC beam mirrors crates/decode/src/ctc.rs::beam_decode. Hybrid mirrors
+// Engine/main.cpp::decode with a stub decoder (same formula as
+// crates/decode/src/hybrid.rs::StubDecoder) so the loop, width, candidate
+// shortlist and eos handling can be checked without ONNX.
 
 #include "Beam.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -33,7 +36,7 @@ static void printIds(const std::vector<int>& ids, size_t skip) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: beamref greedy|beam|phrases [width]\n");
+        std::fprintf(stderr, "usage: beamref greedy|beam|hybrid|phrases [width]\n");
         return 2;
     }
     std::string mode = argv[1];
@@ -124,6 +127,75 @@ int main(int argc, char** argv) {
             }
         }
         printIds(best->tokens, 1); // skip the end-of-sentence sentinel
+        return 0;
+    }
+
+    if (mode == "hybrid") {
+        if (width <= 0) width = size < 100 ? 12 : 6;
+        int eos = size - 1;
+        std::vector<int> candidates;
+        for (int id = 2; id < size - 1; ++id) candidates.push_back(id);
+        int take = std::min(width + 2, int(candidates.size()));
+
+        std::vector<Beam> beams{search.start()};
+        Beam best;
+        auto stub = [&](const std::vector<int>& last, int step) {
+            std::vector<float> logits(last.size() * size);
+            int span = size - 3;
+            for (size_t row = 0; row < last.size(); ++row) {
+                int preferred = 2 + ((last[row] + step + 2) % span + span) % span;
+                for (int id = 0; id < size; ++id)
+                    logits[row * size + id] = -std::fabs(float(id - preferred));
+            }
+            return logits;
+        };
+
+        for (int step = 0; step <= frames; ++step) {
+            std::vector<int> tokens, parents;
+            for (auto& beam : beams) {
+                tokens.push_back(beam.tokens.back());
+                parents.push_back(beam.parent);
+            }
+            auto logits = stub(tokens, step);
+            std::vector<Beam> next;
+            for (int row = 0; row < int(beams.size()); ++row) {
+                const float* scores = logits.data() + row * size;
+                float end = search.finish(beams[row], scores[eos]);
+                if (end > best.score) {
+                    next.push_back(beams[row]);
+                    next.back().tokens.push_back(eos);
+                    next.back().score = end;
+                }
+                std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+                    float sa = scores[a] + search.boost(a);
+                    float sb = scores[b] + search.boost(b);
+                    if (sa != sb) return sa > sb;
+                    return a < b;
+                });
+                for (int i = 0; i < take; ++i) {
+                    int id = candidates[i];
+                    Beam b = search.extend(beams[row], row, id, scores[id]);
+                    if (b.score > best.score) next.push_back(std::move(b));
+                }
+            }
+            if (next.empty()) break;
+            size_t keep = std::min(size_t(width), next.size());
+            std::sort(next.begin(), next.end(), [](const Beam& a, const Beam& b) {
+                if (a.score != b.score) return a.score > b.score;
+                return a.tokens < b.tokens;
+            });
+            next.resize(keep);
+            beams.clear();
+            for (auto& b : next) {
+                if (b.tokens.back() == eos) {
+                    if (b.score > best.score) best = std::move(b);
+                } else if (b.score > best.score) {
+                    beams.push_back(std::move(b));
+                }
+            }
+            if (beams.empty()) break;
+        }
+        printIds(best.tokens, 1);
         return 0;
     }
 

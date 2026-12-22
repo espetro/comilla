@@ -72,6 +72,8 @@ def _print_run(result) -> None:
         print(f"argmax:       {extras['argmax_agreement']:.4f} over {extras.get('argmax_clips', 0)} clip(s)")
     if extras.get("window_latency_ms"):
         print(f"onnx windows: {extras['window_latency_ms']}")
+    if extras.get("decode_ms_mean") is not None:
+        print(f"decode ms:    mean {extras['decode_ms_mean']}  max {extras.get('decode_ms_max')}")
     if extras.get("compare_window_latency_ms"):
         print(f"mlx windows:  {extras['compare_window_latency_ms']}")
     if extras.get("greedy_wer_delta") is not None:

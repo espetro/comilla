@@ -88,6 +88,7 @@ Gate bounds for M1.4, as recorded in the roadmap:
 | No clip empty where the reference is not | hard failure | backend reports it |
 
 Wired 2026-12-22: the candidate is `eval/backends/onnx.py` → compiled `decode --eval` (ONNX-int8 CTC beam); the compare backend is `eval/backends/mlx.py` → compiled `lipread --eval` (MLX hybrid). Both consume the same `.gray` mouth crops. Argmax agreement and window latency come from a `COMILLA_EVAL` JSON sidecar on stderr. The harness scores those compiled binaries, not a Python model (AGENTS.md rule 4).
+Updated 2026-12-22: the ONNX candidate is `--mode hybrid` (`decoder_step.onnx` + CTC prefix, the `Engine/main.cpp` weights). CTC-only beam stays available via `COMILLA_EVAL_DECODE_MODE=beam`. The sidecar may include `decode_ms` for the hybrid loop; encoder window times at T=37/73/151 are unchanged.
 
 Thresholds in `eval/suites/onnx-mlx-parity.json`, kept from this table: `max_wer_delta` 0.01 (one WER point) and `min_argmax_agreement` 0.95 (the INT8-vs-PyTorch speech-clip bound in `ops/onnx/regress.py`). Changing either needs a migration note.
 
