@@ -1,0 +1,54 @@
+{
+  "id": "vsr-eval-grid",
+  "corpus": "GRID audiovisual sentence corpus",
+  "license": "CC BY 4.0",
+  "attribution": "Cooke, M., Barker, J., Cunningham, S., and Shao, X. (2006). An audio-visual corpus for speech perception and automatic speech recognition. Journal of the Acoustical Society of America, 120(5), 2421-2424. https://doi.org/10.1121/1.2229005",
+  "source": "https://spandh.dcs.shef.ac.uk/gridcorpus/",
+  "zenodo": "https://zenodo.org/records/3625687",
+  "retrieved": "2026-12-22",
+  "why_no_permissive_alternative": "No CC0 English face video with transcripts was found in the M3.1 audit. GRID is the tolerated CC BY 4.0 case for a labeled mouth-crop eval set.",
+  "speakers": ["s1", "s2", "s4", "s29"],
+  "speaker_note": "Conventional GRID unseen-speaker split used by LipNet and later VSR papers (two male, two female among 1, 2, 4, 29). Speaker 21 has no video and is not used.",
+  "video_quality": "normal (360x288 MPEG-1, Sheffield mpg_vcd zips)",
+  "n_clips": 40,
+  "dataset_hash": "a23c6632cdc94cbf80df9f20b44a15b4d019e00826160ff52bdd5d894fcfb6ae",
+  "harness_ts": "2026-12-22T13:37:59Z",
+  "crop": "ops/onnx/crop.swift + Sources/Comilla/MouthTracker.swift, 88x88 grayscale @25fps, same contract as eval/datasets/onnx-parity",
+  "transcripts": "Sheffield word alignments, sil/sp dropped, text passed through eval/comilla_eval/normalization.py v1",
+  "zips": {
+    "s1": {
+      "url": "https://spandh.dcs.shef.ac.uk/gridcorpus/s1/video/s1.mpg_vcd.zip",
+      "bytes": 422746353,
+      "sha256": "af5aff09b9343a3ecdbf2bbeb49980129459ce55187f7749db28c82a29360392",
+      "align": "https://spandh.dcs.shef.ac.uk/gridcorpus/s1/align/s1.tar"
+    },
+    "s2": {
+      "url": "https://spandh.dcs.shef.ac.uk/gridcorpus/s2/video/s2.mpg_vcd.zip",
+      "bytes": 393843145,
+      "sha256": "fb515ed1a9fb3af2d2a20c860ad3b477a16345658574e7f03a4987b3a786d415",
+      "align": "https://spandh.dcs.shef.ac.uk/gridcorpus/s2/align/s2.tar"
+    },
+    "s4": {
+      "url": "https://spandh.dcs.shef.ac.uk/gridcorpus/s4/video/s4.mpg_vcd.zip",
+      "bytes": 491094544,
+      "sha256": "f208216edf138279bf1ab04813347961fe4f36576890b654be5d54c4a06ccb4f",
+      "align": "https://spandh.dcs.shef.ac.uk/gridcorpus/s4/align/s4.tar"
+    },
+    "s29": {
+      "url": "https://spandh.dcs.shef.ac.uk/gridcorpus/s29/video/s29.mpg_vcd.zip",
+      "bytes": 444799574,
+      "sha256": "b9236598074b2f7b7d7f47bd4edb31ee9b4cbc90c35d33ac34a5d234da3be378",
+      "align": "https://spandh.dcs.shef.ac.uk/gridcorpus/s29/align/s29.tar"
+    }
+  },
+  "clips": [
+    "s1_bbaf2n", "s1_bgbb1s", "s1_brimzp", "s1_lwws7a", "s1_lbad6n",
+    "s1_lbak3a", "s1_pbai4n", "s1_pbao8n", "s1_sbaa5s", "s1_sbag9s",
+    "s2_bbaf1n", "s2_bgbb2a", "s2_bril8s", "s2_lwws5p", "s2_lbad6s",
+    "s2_lbaj9n", "s2_pbaczs", "s2_pbai3n", "s2_sbaa4s", "s2_sbag7n",
+    "s4_bbae9n", "s4_bgba8s", "s4_brif3p", "s4_lwwmza", "s4_lbad4s",
+    "s4_lbaj7n", "s4_pbai1n", "s4_pbao5n", "s4_sbag6s", "s4_sban2a",
+    "s29_bbac4n", "s29_bgbe7s", "s29_brij2p", "s29_lwwd1a", "s29_lbaa8n",
+    "s29_lbabzp", "s29_pbaf6n", "s29_pbam3a", "s29_sbak5s", "s29_sbaq9s"
+  ]
+}

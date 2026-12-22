@@ -1,0 +1,69 @@
+[workspace]
+
+[package]
+name = "comilla-app"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "Comilla cross-platform GPUI shell (M2.1 + M2.2)"
+
+[dependencies]
+anyhow = "1"
+comilla-capture = { path = "../crates/capture" }
+comilla-decode = { path = "../crates/decode" }
+comilla-insert = { path = "../crates/insert" }
+dirs = "6"
+global-hotkey = "0.11"
+image = { version = "0.25", default-features = false }
+gpui-kit = "=1.1.0"
+plist = "1"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The only default is the GTK backend on Linux, which needs a GTK main loop GPUI does not run.
+tray-icon = { version = "0.28", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-av-foundation = "0.3"
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSColor",
+    "NSEvent",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSGeometry",
+    "NSString",
+    "NSURL",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# StatusNotifierItem over D-Bus, pure Rust.
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+
+# Image sampling and beam search are far too slow unoptimized.
+[profile.dev.package.comilla-capture]
+opt-level = 2
+
+[profile.dev.package.comilla-decode]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+# Headless `TestAppContext` for view tests; no window reaches the screen.
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }

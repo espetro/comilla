@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add an opt-in dictation history with local counts in **Settings…**. It is off by default, holds no video and has a **Reset…** button.
+
 ## [0.4.0](https://github.com/IgnacioNavarro/comilla/releases/tag/v0.4.0) · Build 6 · 2026-12-21
 
 - Start or stop dictation from the menu bar. Insert pending words in the selected field. Open saved phrases, setup and settings from the same menu.

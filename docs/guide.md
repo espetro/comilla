@@ -52,12 +52,12 @@ Apple explains [Accessibility access](https://support.apple.com/guide/mac-help/a
 ## Dictate
 
 1. Click a field or an Orca prompt. Put the cursor where you want the text. The first update replaces selected text in a supported field.
-2. Press **Ctrl P** or **⌘P**. Wait for the lip preview.
+2. Press **Ctrl P** or **⌘P**, or the shortcuts you chose in **Settings…**. Wait for the lip preview.
 3. Face the camera in good light. Keep other faces out of view. Mouth a short sentence at a natural pace. Pause between sentences.
 4. Keep the field and cursor in place while Comilla types. A terminal controls its own cursor. Check each update.
 5. Press the shortcut again. Wait for the last words before you edit. Comilla never presses Return.
 
-Leave both shortcuts on or turn either one off in **Shortcuts**. Disable **Ctrl P** to restore terminal history. Disable **⌘P** to restore Print. If registration fails, release the shortcut in the other app and click **Retry**.
+Leave both shortcuts on or turn either one off on the dashboard. Change the keys in **Settings…**. A letter, number or punctuation key needs Control, Option, Shift or Command. The two shortcuts cannot be the same. If registration fails, release the combination in the other app and click **Retry**.
 
 Click the destination field first. Click the smiling quotes and choose **Start dictation**. To finish, choose **Stop dictation** from the same menu.
 
@@ -68,10 +68,11 @@ From the Comilla window, click **Start dictation**. Click the destination field.
 If focus changes, Comilla stops typing. It also checks the cursor in standard fields. Some editors do not support direct typing. Password fields and secure keyboard input block insertion.
 
 1. Stop dictation. Keep the untyped text in Comilla.
-2. Click the destination field. Click **Insert** in the floating bar. You can also choose **Insert in a field…** from the menu bar.
-3. If you start from the Comilla window, choose **Insert in a field…** first. Then click the field and **Insert** in the floating bar. Only the remaining words go into that field.
+2. You can edit the words in the Comilla window before they go into the field.
+3. Click the destination field. Click **Insert** in the floating bar. You can also choose **Insert in a field…** from the menu bar.
+4. If you start from the Comilla window, choose **Insert in a field…** first. Then click the field and **Insert** in the floating bar. Only the remaining words go into that field.
 
-Click **×** to discard pending words. Text that already reached the field stays there. The app ends a session after two minutes. It cancels if the camera disconnects or it cannot see a face for 12 seconds.
+Click **Clear** to discard words that have not been typed. Text that already reached the field stays there. Click **×** while recording to cancel. The app ends a session after two minutes. It cancels if the camera disconnects or it cannot see a face for 12 seconds.
 
 ## Saved phrases
 
@@ -80,6 +81,10 @@ For repeated prompts, click **Saved phrases**. Enter one phrase per line. Use di
 Mouth one saved phrase. Pause for about a second before the next one. Comilla waits for the pause or the stop command to match a complete phrase. It types the saved spelling, capitalization and punctuation. It skips weak or close matches. It can still select the wrong phrase.
 
 Each language has its own list of up to 50 phrases. Each phrase can have up to 160 characters. Turn off **Match only these phrases** to return to free dictation. Click **Clear** and **Save** to remove a list.
+
+## History
+
+Turn on **Settings… → Record history** to keep dictated text, app identifiers and counts on this Mac. It is off by default and never stores video. **Export dataset…** writes a local folder of text pairs you choose (`manifest.json` and `entries.jsonl`); nothing leaves the Mac. **Reset…** deletes the store.
 
 ## Update or remove Comilla
 

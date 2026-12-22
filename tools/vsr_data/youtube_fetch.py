@@ -1,0 +1,423 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""YouTube-Commons pilot fetcher: corpus row -> caption timings -> section download -> manifest.
+
+    uv run tools/vsr_data/youtube_fetch.py candidates.jsonl WORK_DIR [--lang en]
+
+Input rows are JSONL with the YouTube-Commons fields that matter: video_id, license,
+transcription_language, original_language, channel_id, title, text. The network path
+(yt-dlp subs-only metadata, caption download, --download-sections video) is exercised by
+hand on a pilot scale only; unit tests cover the parsing and selection logic offline.
+Sections land in WORK_DIR/videos and manifest rows in WORK_DIR/manifest.jsonl, which
+crop_video.py consumes unchanged. Temp videos are the caller's job to delete after cropping.
+
+Bulk mode: point candidates at candidate_filter.py output (extra vsr_* fields are
+ignored) and raise --max-videos. Report and manifest rows are appended per video, so an
+interrupted run resumes with --resume (optionally --retry-failed) instead of restarting.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+REGISTER = REPO / "docs" / "provenance-register.md"
+PROVENANCE_ID = "YouTube-Commons"
+
+# Crop contract limits: crop_video skips clips over --max-frames (600) and auto_avsr
+# refuses segments over 400 frames (16 s at 25 fps). Windows stay well under both.
+DEFAULT_MIN_S = 5.0
+DEFAULT_MAX_S = 14.0
+DEFAULT_LEAD_S = 0.3  # padding around the caption span so words are not clipped
+DEFAULT_SLEEP = (4.0, 8.0)  # jittered seconds between yt-dlp invocations
+
+CC_LICENSE = re.compile(r"creative commons", re.IGNORECASE)
+SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+@dataclass(frozen=True)
+class Cue:
+    """One caption event: seconds on the video timeline plus its text."""
+
+    start: float
+    end: float
+    text: str
+
+
+@dataclass(frozen=True)
+class Window:
+    """A downloadable section: [start, end] seconds and the transcript inside it."""
+
+    start: float
+    end: float
+    text: str
+
+
+def clean_text(text: str) -> str:
+    return " ".join(text.replace("\n", " ").split())
+
+
+# --- caption parsing -------------------------------------------------------------------------
+
+def parse_json3(raw: str) -> list[Cue]:
+    """YouTube's json3 caption format: timed events with utf8 segments."""
+    doc = json.loads(raw)
+    cues = []
+    for event in doc.get("events", []):
+        segs = event.get("segs")
+        start_ms = event.get("tStartMs")
+        duration = event.get("dDurationMs")
+        if not segs or start_ms is None or not duration:
+            continue
+        text = clean_text("".join(seg.get("utf8", "") for seg in segs))
+        if text:
+            cues.append(Cue(start_ms / 1000, (start_ms + duration) / 1000, text))
+    return cues
+
+
+_CUE_TIMING = re.compile(
+    r"(\d+):(\d+):(\d+)[.,](\d+)\s*-->\s*(\d+):(\d+):(\d+)[.,](\d+)")
+_TAG = re.compile(r"<[^>]+>")
+
+
+def _stamp(h: str, m: str, s: str, ms: str) -> float:
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms.ljust(3, "0")[:3]) / 1000
+
+
+def parse_vtt(raw: str) -> list[Cue]:
+    """WebVTT cues. YouTube auto-caption VTT repeats rolling text across cues, so this
+    parser is best-effort: prefer json3 (parse_json3) whenever the extractor offers it."""
+    cues = []
+    for block in re.split(r"\n\s*\n", raw):
+        match = _CUE_TIMING.search(block)
+        if not match:
+            continue
+        h1, m1, s1, ms1, h2, m2, s2, ms2 = match.groups()
+        body = _TAG.sub("", block[match.end():])
+        text = clean_text(body)
+        if text:
+            cues.append(Cue(_stamp(h1, m1, s1, ms1), _stamp(h2, m2, s2, ms2), text))
+    return cues
+
+
+def parse_cues(raw: str, fmt: str) -> list[Cue]:
+    return parse_json3(raw) if fmt == "json3" else parse_vtt(raw)
+
+
+# --- window selection ------------------------------------------------------------------------
+
+def windows_from_cues(cues: list[Cue], *, min_s: float = DEFAULT_MIN_S,
+                      max_s: float = DEFAULT_MAX_S, lead_s: float = DEFAULT_LEAD_S,
+                      max_gap: float = 0.8) -> list[Window]:
+    """Group cues into continuous-speech spans, then cut each span into sections of at
+    most max_s seconds. Returns spans of at least min_s seconds, longest first."""
+    ordered = sorted(cues, key=lambda c: c.start)
+    spans: list[list[Cue]] = []
+    for cue in ordered:
+        if spans and cue.start - spans[-1][-1].end <= max_gap \
+                and cue.end - spans[-1][0].start <= max_s:
+            spans[-1].append(cue)
+        else:
+            spans.append([cue])
+    windows = []
+    for span in spans:
+        start, end = span[0].start - lead_s, span[-1].end + lead_s
+        if end - start < min_s:
+            continue
+        text = clean_text(" ".join(c.text for c in span))
+        windows.append(Window(max(0.0, start), end, text))
+    return sorted(windows, key=lambda w: len(w.text), reverse=True)
+
+
+# --- row and caption-track selection -----------------------------------------------------------
+
+def license_ok(row: dict) -> bool:
+    return bool(CC_LICENSE.search(str(row.get("license", ""))))
+
+
+def language_ok(row: dict, lang: str, *, strict_original: bool = True) -> bool:
+    """The corpus mixes original and machine-translated transcripts with no explicit flag.
+    For the pilot require both language fields to name the spoken language."""
+    if str(row.get("transcription_language", "")).lower() != lang:
+        return False
+    if strict_original and str(row.get("original_language", "")).lower() != lang:
+        return False
+    return True
+
+
+def pick_caption_track(info: dict, lang: str) -> tuple[str, str] | None:
+    """Choose (kind, fmt) for the wanted language from a yt-dlp -J document. Manual
+    subtitles beat automatic captions; json3 beats vtt for clean timings."""
+    for kind, table in (("subs", info.get("subtitles") or {}),
+                        ("auto", info.get("automatic_captions") or {})):
+        if lang not in table:
+            continue
+        formats = [f.get("ext") for f in table[lang]]
+        for wanted in ("json3", "vtt", "srv3", "ttml"):
+            if wanted in formats:
+                return kind, wanted
+    return None
+
+
+# --- yt-dlp runner ------------------------------------------------------------------------------
+
+def js_runtime_args() -> list[str]:
+    """Without a JS runtime yt-dlp's YouTube extractor misses formats (verified: combined
+    formats only appear with --js-runtimes). Prefer deno, then node."""
+    for runtime in ("deno", "node"):
+        if shutil.which(runtime):
+            return ["--js-runtimes", runtime]
+    return []
+
+
+def run_ytdlp(args: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
+    cmd = ["yt-dlp", "--no-playlist", *js_runtime_args(), *args]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def sleep_between(rng: random.Random, bounds: tuple[float, float]) -> None:
+    time.sleep(rng.uniform(*bounds))
+
+
+def video_info(url: str) -> dict | None:
+    done = run_ytdlp(["-J", url])
+    if done.returncode != 0:
+        return None
+    return json.loads(done.stdout)
+
+
+def fetch_cues(url: str, work: Path, vid: str, kind: str, fmt: str,
+               lang: str) -> tuple[list[Cue], str]:
+    """Download the caption track subs-only into work/captions and parse it. Caption
+    files accumulate across videos, so the lookup is scoped to this video id."""
+    cap_dir = work / "captions"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    done = run_ytdlp([
+        "--skip-download",
+        "--write-subs" if kind == "subs" else "--write-auto-subs",
+        "--sub-langs", lang,
+        "--sub-format", f"{fmt}/vtt/best",
+        "-o", str(cap_dir / "%(id)s.%(ext)s"),
+        url])
+    if done.returncode != 0:
+        raise RuntimeError(done.stderr.strip().splitlines()[-1] if done.stderr else "caption fetch failed")
+    files = sorted(cap_dir.glob(f"{vid}.*.{fmt}")) or sorted(cap_dir.glob(f"{vid}.*.vtt"))
+    if not files:
+        raise RuntimeError("no caption file written")
+    raw = files[-1].read_text(encoding="utf-8", errors="replace")
+    return parse_cues(raw, fmt if files[-1].suffix == f".{fmt}" else "vtt"), files[-1].name
+
+
+def download_section(url: str, video_dir: Path, start: float, end: float,
+                     fmt: str, clip_name: str) -> Path | None:
+    video_dir.mkdir(parents=True, exist_ok=True)
+    out = video_dir / f"{clip_name}.%(ext)s"
+    done = run_ytdlp([
+        "--download-sections", f"*{start:.2f}-{end:.2f}",
+        "-f", fmt,
+        "--merge-output-format", "mp4",
+        "-o", str(out),
+        url])
+    if done.returncode != 0:
+        return None
+    matches = sorted(p for p in video_dir.glob(f"{clip_name}.*") if p.suffix in (".mp4", ".mkv", ".webm"))
+    return matches[-1] if matches else None
+
+
+# --- driver -------------------------------------------------------------------------------------
+
+def slug(text: str) -> str:
+    folded = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text)).strip("-.")
+    return (folded or "unknown")[:80]
+
+
+def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
+    """One corpus row -> manifest rows + downloaded section videos. Returns a report."""
+    report = {"video_id": row.get("video_id"), "title": row.get("title"),
+              "channel": row.get("channel"), "clips": 0, "status": "pending"}
+    vid = str(row.get("video_id", ""))
+    if not vid or not SAFE_ID.fullmatch(vid):
+        report.update(status="skipped", reason="bad video_id")
+        return report
+    if not license_ok(row):
+        report.update(status="skipped", reason="license is not Creative Commons")
+        return report
+    if not language_ok(row, args.lang, strict_original=not args.allow_original_mismatch):
+        report.update(status="skipped", reason="language fields do not match")
+        return report
+    url = f"https://www.youtube.com/watch?v={vid}"
+    try:
+        info = video_info(url)
+        if info is None:
+            raise RuntimeError("yt-dlp -J failed (rate limit or video gone)")
+        report["duration_s"] = info.get("duration")
+        track = pick_caption_track(info, args.lang)
+        if track is None:
+            report.update(status="skipped", reason=f"no {args.lang} caption track")
+            return report
+        kind, fmt = track
+        sleep_between(rng, args.sleep)
+        cues, cap_name = fetch_cues(url, work, vid, kind, fmt, args.lang)
+        report["caption_file"] = cap_name
+        windows = windows_from_cues(cues, min_s=args.min_s, max_s=args.max_s)
+        if not windows:
+            report.update(status="skipped", reason="no usable caption window")
+            return report
+        speaker = slug(row.get("channel_id") or row.get("channel") or vid)
+        for index, window in enumerate(windows[: args.windows_per_video], 1):
+            clip_id = f"{speaker}-{vid}-{index}"
+            sleep_between(rng, args.sleep)
+            video = download_section(url, work / "videos", window.start, window.end,
+                                     args.format, clip_id)
+            if video is None and args.format != "b":
+                sleep_between(rng, args.sleep)
+                video = download_section(url, work / "videos", window.start, window.end,
+                                         "b", clip_id)
+            if video is None:
+                report.setdefault("failed_sections", []).append(
+                    {"start": round(window.start, 2), "end": round(window.end, 2)})
+                continue
+            manifest_row = {
+                "video_path": f"videos/{video.name}",
+                "transcript": window.text,
+                "language": args.lang,
+                "speaker_id": speaker,
+                "license": str(row.get("license", "")),
+                "provenance_id": PROVENANCE_ID,
+                "split": args.split,
+                "clip_id": clip_id,
+                "video_id": vid,
+                "section": [round(window.start, 2), round(window.end, 2)],
+                "caption_kind": kind,  # "subs" is uploader-provided, "auto" is YouTube ASR
+            }
+            report["clips"] += 1
+            report.setdefault("manifest", []).append(manifest_row)
+        report["status"] = "done" if report["clips"] else "failed"
+        if report["status"] == "failed":
+            report["reason"] = "all section downloads failed"
+    except subprocess.TimeoutExpired:
+        report.update(status="failed", reason="yt-dlp timeout")
+    except RuntimeError as error:
+        report.update(status="failed", reason=str(error)[:200])
+    return report
+
+
+def load_candidates(path: Path, limit: int | None) -> list[dict]:
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            if row.get("video_id"):
+                rows.append(row)
+        if limit is not None and len(rows) >= limit:
+            break
+    return rows
+
+
+def load_report_statuses(path: Path) -> dict[str, str]:
+    """video_id -> status from an existing fetch_report.jsonl (resume support)."""
+    statuses: dict[str, str] = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                if row.get("video_id"):
+                    statuses[str(row["video_id"])] = str(row.get("status", ""))
+    return statuses
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("candidates", type=Path, help="JSONL of YouTube-Commons rows")
+    parser.add_argument("work", type=Path, help="output dir for videos/, captions/, manifest.jsonl")
+    parser.add_argument("--lang", default="en")
+    parser.add_argument("--max-videos", type=int, default=12)
+    parser.add_argument("--windows-per-video", type=int, default=1)
+    parser.add_argument("--min-s", type=float, default=DEFAULT_MIN_S)
+    parser.add_argument("--max-s", type=float, default=DEFAULT_MAX_S)
+    parser.add_argument("--split", default="train", choices=["train", "val", "test"])
+    parser.add_argument("--format", default="b[height<=480]/b",
+                        help="yt-dlp -f selector; combined formats let --download-sections range")
+    parser.add_argument("--sleep", type=float, nargs=2, default=list(DEFAULT_SLEEP),
+                        metavar=("MIN", "MAX"), help="jittered sleep range between yt-dlp calls")
+    parser.add_argument("--allow-original-mismatch", action="store_true",
+                        help="accept rows whose original_language differs from transcription_language")
+    parser.add_argument("--resume", action="store_true",
+                        help="continue an interrupted run: skip video_ids already in "
+                             "WORK_DIR/fetch_report.jsonl and append to its outputs")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="with --resume, reprocess videos whose last status was failed")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="validate rows and report what would be fetched; no network")
+    args = parser.parse_args(argv)
+
+    if not shutil.which("yt-dlp"):
+        raise SystemExit("yt-dlp not on PATH")
+    work = args.work
+    manifest_path = work / "manifest.jsonl"
+    report_path = work / "fetch_report.jsonl"
+    has_output = manifest_path.exists() or report_path.exists()
+    if has_output and not args.resume:
+        raise SystemExit(f"{work} already has fetch output; pick a fresh work dir or pass --resume")
+    if args.dry_run:
+        done = load_report_statuses(report_path) if args.resume else {}
+        skip = {vid for vid, st in done.items()
+                if st in ("done", "skipped") or (st == "failed" and not args.retry_failed)}
+        for row in load_candidates(args.candidates, None):
+            vid = str(row.get("video_id", ""))
+            if vid in skip:
+                continue
+            print(json.dumps({"video_id": vid, "resumed": vid in done,
+                              "license_ok": license_ok(row),
+                              "language_ok": language_ok(row, args.lang,
+                                                         strict_original=not args.allow_original_mismatch)}))
+        return 0
+    rows = load_candidates(args.candidates, None)
+    if not rows:
+        raise SystemExit("no candidate rows")
+    done = load_report_statuses(report_path) if args.resume else {}
+    skip = {vid for vid, st in done.items()
+            if st in ("done", "skipped") or (st == "failed" and not args.retry_failed)}
+    pending = [r for r in rows
+               if str(r.get("video_id", "")) not in skip][: args.max_videos]
+    if not pending:
+        print("nothing to fetch: every candidate already has a report row", file=sys.stderr)
+        return 0
+    work.mkdir(parents=True, exist_ok=True)
+    rng = random.Random()
+    new_rows = 0
+    # Reports and manifest rows are appended per video so an interrupted or
+    # killed run (a coordinate job hitting --max-runtime) loses at most the
+    # in-flight video; --resume picks up from fetch_report.jsonl.
+    with report_path.open("a", encoding="utf-8") as report_file, \
+            manifest_path.open("a", encoding="utf-8") as manifest_file:
+        for row in pending:
+            report = fetch_row(row, work, args, rng)
+            manifest_rows = report.pop("manifest", [])
+            report_file.write(json.dumps(report, ensure_ascii=False) + "\n")
+            report_file.flush()
+            for manifest_row in manifest_rows:
+                manifest_file.write(json.dumps(manifest_row, ensure_ascii=False) + "\n")
+            manifest_file.flush()
+            new_rows += len(manifest_rows)
+            print(json.dumps({k: report[k] for k in ("video_id", "status", "clips") if k in report}),
+                  file=sys.stderr)
+    prior = sum(1 for _ in manifest_path.open(encoding="utf-8")) - new_rows
+    total = prior + new_rows
+    print(f"{new_rows} new manifest rows ({total} total), {len(pending)} videos -> {work}")
+    return 0 if total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

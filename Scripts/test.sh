@@ -37,4 +37,6 @@ mkdir -p .build/fixtures
 )
 clang++ -std=c++20 -IEngine Tests/BeamTests.cpp -o .build/beam-tests
 .build/beam-tests
+clang++ -std=c++20 -IEngine Tests/ProtocolTests.cpp -o .build/protocol-tests
+.build/protocol-tests
 COMILLA_MODEL_TESTS=1 swift test

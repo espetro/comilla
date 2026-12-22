@@ -1,0 +1,533 @@
+# /// script
+# requires-python = "==3.12.*"
+# dependencies = ["mediapipe==1.5.0", "numpy>=2,<3", "sentencepiece>=0.2,<0.3"]
+# ///
+"""uv run tools/vsr_data/test_vsr_data.py
+
+Every input is generated here: a drawn face, ffmpeg's testsrc, a fake transcript and a toy
+tokenizer. The first run downloads the pinned face model. The Swift parity test needs swiftc.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+import sentencepiece
+
+sys.path.insert(0, str(Path(__file__).parent))
+import candidate_filter as cf
+import crop_video as cv
+import dataset_manifest as dm
+import export_history
+import youtube_fetch as yf
+
+REGISTER = """## Corpora
+| Dataset | License | Status |
+|---|---|---|
+| Fixture | self-generated | accepted |
+| Maybe | unknown | candidate |
+| Sound | CC0 | accepted as audio source |
+
+## Other
+| Dataset | Status |
+|---|---|
+| NotACorpus | accepted |
+"""
+
+SWIFT_PROBE = """
+extension MouthTracker {
+    static func probe(_ buffer: CVPixelBuffer, _ anchors: [SIMD2<Double>]) -> Data {
+        let transform = Similarity(from: anchors, to: reference)
+        return crop(buffer, center: transform.apply(anchors[2]), transform: transform)!
+    }
+}
+
+var buffer: CVPixelBuffer?
+CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_32BGRA, nil, &buffer)
+CVPixelBufferLockBaseAddress(buffer!, [])
+let input = [UInt8](FileHandle.standardInput.readDataToEndOfFile())
+let base = CVPixelBufferGetBaseAddress(buffer!)!.assumingMemoryBound(to: UInt8.self)
+let stride = CVPixelBufferGetBytesPerRow(buffer!)
+for y in 0..<240 {
+    for x in 0..<320 {
+        for c in 0..<3 { base[y * stride + x * 4 + c] = input[y * 320 + x] }
+    }
+}
+CVPixelBufferUnlockBaseAddress(buffer!, [])
+let n = CommandLine.arguments.dropFirst().map { Double($0)! }
+FileHandle.standardOutput.write(MouthTracker.probe(buffer!, [[n[0], n[1]], [n[2], n[3]], [n[4], n[5]]]))
+"""
+
+
+def drawn_face(shift: int = 0, mouth: int = 6) -> np.ndarray:
+    """A cartoon that MediaPipe accepts as a face."""
+    image = np.full((480, 640, 3), 60, np.uint8)
+    x = 320 + shift
+    cv2.ellipse(image, (x, 240), (120, 160), 0, 0, 360, (150, 180, 225), -1)
+    for eye in (x - 48, x + 48):
+        cv2.ellipse(image, (eye, 200), (26, 12), 0, 0, 360, (245, 245, 245), -1)
+        cv2.circle(image, (eye, 200), 10, (40, 30, 20), -1)
+        cv2.ellipse(image, (eye, 180), (34, 8), 0, 180, 360, (30, 40, 60), 5)
+    cv2.line(image, (x, 205), (x - 15, 265), (110, 140, 190), 4)
+    cv2.line(image, (x - 15, 265), (x + 10, 268), (110, 140, 190), 4)
+    cv2.ellipse(image, (x, 315), (48, 12 + mouth), 0, 0, 360, (90, 90, 180), -1)
+    cv2.ellipse(image, (x, 315), (40, mouth), 0, 0, 360, (40, 30, 80), -1)
+    return cv2.GaussianBlur(image, (7, 7), 2)
+
+
+def encode(path: Path, images: list[np.ndarray], fps: int) -> None:
+    height, width = images[0].shape[:2]
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                    "-s", f"{width}x{height}", "-r", str(fps), "-i", "-", "-pix_fmt", "yuv420p", str(path)],
+                   input=b"".join(i.tobytes() for i in images), check=True)
+
+
+def read_gray(path: Path) -> np.ndarray:
+    capture, out = cv2.VideoCapture(str(path)), []
+    while (result := capture.read())[0]:
+        out.append(result[1][..., 0])
+    return np.stack(out)
+
+
+class Geometry(unittest.TestCase):
+    ANCHORS = np.array([[120.3, 90.1], [190.7, 101.4], [148.2, 171.9]])
+
+    def test_centre_of_training_crop_is_the_device_crop(self):
+        gray = np.random.default_rng(1).integers(0, 256, (240, 320)).astype(np.uint8)
+        np.testing.assert_array_equal(cv.cut(gray, self.ANCHORS)[4:92, 4:92], cv.cut(gray, self.ANCHORS, 88))
+
+    @unittest.skipUnless(shutil.which("swiftc"), "needs swiftc (macOS)")
+    def test_crop_matches_mouth_tracker_swift(self):
+        gray = np.random.default_rng(2).integers(0, 256, (240, 320)).astype(np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "main.swift"
+            tracker = (cv.REPO / "Sources/Comilla/MouthTracker.swift").read_text()
+            source.write_text(tracker + SWIFT_PROBE)
+            binary = Path(folder) / "probe"
+            subprocess.run(["swiftc", "-swift-version", "5", "-o", str(binary), str(source)], check=True)
+            # The second case hangs off the frame edge.
+            for anchors in (self.ANCHORS, self.ANCHORS + [130.0, 60.0]):
+                swift = subprocess.run([str(binary), *map(str, anchors.ravel())], input=gray.tobytes(),
+                                       capture_output=True, check=True).stdout
+                expected = np.frombuffer(swift, np.uint8).reshape(88, 88).astype(int)
+                # 32BGRA goes through float gray weights in Swift, so allow one level of rounding.
+                self.assertLessEqual(np.abs(cv.cut(gray, anchors, 88) - expected).max(), 1)
+
+    def test_window_is_trailing_and_translation_follows_the_frame(self):
+        tracker = cv.Tracker()
+        for i in range(20):
+            smoothed = tracker.smooth(i * 0.04, self.ANCHORS + i)
+        self.assertIn(len(tracker.history), (6, 7))
+        np.testing.assert_allclose(smoothed, self.ANCHORS + 19)
+
+    def test_resample_to_25_fps_and_gap(self):
+        crops = [(i / 50, i) for i in range(50)]
+        self.assertEqual(len(cv.resample(crops)), 25)
+        with self.assertRaises(cv.Skip):
+            cv.resample(crops[:10] + crops[30:])
+
+
+class Converter(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = Path(tempfile.mkdtemp())
+        cls.register = cls.folder / "register.md"
+        cls.register.write_text(REGISTER)
+        encode(cls.folder / "face.mp4", [drawn_face(i % 5, 4 + i % 7) for i in range(30)], 30)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25",
+                        "-t", "1", "-pix_fmt", "yuv420p", str(cls.folder / "noface.mp4")], check=True)
+        cls.landmarks = cv.Landmarks(cv.model_path(Path.home() / ".cache" / "comilla"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.folder)
+
+    def manifest(self, name: str, *rows: dict) -> Path:
+        base = {"video_path": "face.mp4", "transcript": "Put red at G9, now.", "language": "en",
+                "speaker_id": "s1", "license": "self-generated", "provenance_id": "Fixture", "split": "train"}
+        path = self.folder / name
+        path.write_text("".join(json.dumps({**base, **r}) + "\n" for r in rows))
+        return path
+
+    def test_end_to_end(self):
+        (self.folder / "text").write_text("PUT RED AT G9 NOW\nSET BLUE BY A2 SOON\n" * 20)
+        sentencepiece.SentencePieceTrainer.train(
+            input=str(self.folder / "text"), model_prefix=str(self.folder / "spm"),
+            vocab_size=30, model_type="unigram", hard_vocab_limit=False, minloglevel=2)
+        spm = sentencepiece.SentencePieceProcessor(model_file=str(self.folder / "spm.model"))
+        (self.folder / "units.txt").write_text(
+            "".join(f"{spm.IdToPiece(i)} {i + 1}\n" for i in range(spm.GetPieceSize())))
+        tokenizer = cv.Tokenizer(self.folder / "spm.model", self.folder / "units.txt")
+        manifest = self.manifest("ok.jsonl", {"clip_id": "good"},
+                                 {"clip_id": "bad", "video_path": "noface.mp4"})
+        out = self.folder / "out"
+        result = cv.convert(manifest, out, landmarks=self.landmarks, tokenizer=tokenizer, register=self.register)
+        self.assertEqual(result, (1, 1))
+        video = read_gray(out / "fixture/fixture_video/good.mp4")
+        self.assertEqual(video.shape, (25, 96, 96))  # 30 frames at 30 fps
+        # The drawn lips are centred: their dark opening sits in the middle of the crop.
+        self.assertLess(video[:, 44:52, 44:52].mean(), video[:, 8:16, 44:52].mean() - 40)
+        self.assertEqual((out / "fixture/fixture_text/good.txt").read_text(), "PUT RED AT G9 NOW")
+        dataset, path, length, ids = (out / "labels/train.csv").read_text().strip().split(",")
+        self.assertEqual((dataset, path, length), ("fixture", "fixture_video/good.mp4", "25"))
+        self.assertTrue(all(i.isdigit() for i in ids.split()))
+        self.assertIn("one face", json.loads((out / "skipped.jsonl").read_text())["reason"])
+
+    def test_lossless_round_trip(self):
+        crops = np.random.default_rng(3).integers(0, 256, (5, 96, 96)).astype(np.uint8)
+        cv.write_video(self.folder / "lossless.mp4", crops)
+        np.testing.assert_array_equal(read_gray(self.folder / "lossless.mp4"), crops)
+
+    def test_provenance_gate(self):
+        for row in ({"provenance_id": "Maybe"}, {"provenance_id": "Unknown"},
+                    {"provenance_id": "Sound"},
+                    {"provenance_id": "NotACorpus"}, {"video_path": None}, {"speaker_id": "a,b"}):
+            with self.subTest(row), self.assertRaises(SystemExit):
+                cv.load_manifest(self.manifest("bad.jsonl", row), self.register)
+
+    def test_real_register_parses(self):
+        statuses = cv.corpus_statuses(cv.REGISTER)
+        for name in ("GRID", "AMI Meeting Corpus", "Lombard GRID", "DeepLips"):
+            self.assertTrue(statuses[name].startswith("accepted"), name)
+        self.assertEqual(statuses[export_history.PROVENANCE_ID], "candidate")
+
+
+class YoutubeFetch(unittest.TestCase):
+    JSON3 = json.dumps({"events": [
+        {"tStartMs": 0, "dDurationMs": 0, "segs": []},
+        {"tStartMs": 1000, "dDurationMs": 2000, "segs": [{"utf8": "hello "}, {"utf8": "world"}]},
+        {"tStartMs": 3200, "dDurationMs": 1500, "segs": [{"utf8": "again\n"}]},
+        {"tStartMs": 9000, "dDurationMs": 3000, "segs": [{"utf8": "later clip"}]},
+    ]})
+
+    VTT = """WEBVTT
+
+00:00:01.000 --> 00:00:03.000
+<i>hello world</i>
+
+00:00:05.500 --> 00:00:07.000
+second cue
+"""
+
+    def test_parse_json3(self):
+        cues = yf.parse_json3(self.JSON3)
+        self.assertEqual([(c.start, c.end, c.text) for c in cues],
+                         [(1.0, 3.0, "hello world"), (3.2, 4.7, "again"), (9.0, 12.0, "later clip")])
+
+    def test_parse_vtt(self):
+        cues = yf.parse_vtt(self.VTT)
+        self.assertEqual([(c.start, c.end, c.text) for c in cues],
+                         [(1.0, 3.0, "hello world"), (5.5, 7.0, "second cue")])
+
+    def test_windows_group_and_pad(self):
+        cues = yf.parse_json3(self.JSON3)
+        windows = yf.windows_from_cues(cues, min_s=4.0, max_s=14.0)
+        # First two cues are 0.2 s apart and merge into one ~4.45 s window; the third is separate.
+        self.assertEqual(len(windows), 1)  # "later clip" is only 3.3 s < min_s
+        self.assertAlmostEqual(windows[0].start, 0.7)
+        self.assertAlmostEqual(windows[0].end, 5.0)
+        self.assertEqual(windows[0].text, "hello world again")
+
+    def test_license_and_language_gates(self):
+        row = {"license": "Creative Commons Attribution license (reuse allowed)",
+               "transcription_language": "en", "original_language": "en"}
+        self.assertTrue(yf.license_ok(row))
+        self.assertTrue(yf.language_ok(row, "en"))
+        self.assertFalse(yf.language_ok({**row, "transcription_language": "de"}, "en"))
+        self.assertFalse(yf.language_ok({**row, "original_language": "de"}, "en"))
+        self.assertTrue(yf.language_ok({**row, "original_language": "de"}, "en",
+                                       strict_original=False))
+        self.assertFalse(yf.license_ok({**row, "license": "Standard YouTube License"}))
+
+    def test_pick_caption_track_prefers_manual_and_json3(self):
+        info = {"subtitles": {"en": [{"ext": "vtt"}]},
+                "automatic_captions": {"en": [{"ext": "json3"}, {"ext": "vtt"}], "de": [{"ext": "vtt"}]}}
+        self.assertEqual(yf.pick_caption_track(info, "en"), ("subs", "vtt"))
+        self.assertEqual(yf.pick_caption_track({"automatic_captions": info["automatic_captions"]}, "en"),
+                         ("auto", "json3"))
+        self.assertIsNone(yf.pick_caption_track(info, "es"))
+
+
+class CandidateFilter(unittest.TestCase):
+    LICENSE = "Creative Commons Attribution license (reuse allowed)"
+    TALK = " ".join(
+        f"So today I want to talk about reason number {i} and what you think "
+        f"of the idea we discussed yesterday."
+        for i in range(80))
+    SONG = ("la la la na na na hey hey hey ") * 200
+
+    def row(self, **kw):
+        base = {"video_id": "abc123", "license": self.LICENSE,
+                "transcription_language": "en", "original_language": "en",
+                "title": "", "channel": "", "text": self.TALK, "word_count": 800}
+        base.update(kw)
+        return base
+
+    def test_hard_gates(self):
+        self.assertIsNone(cf.score_row(self.row(license="Standard YouTube License")))
+        self.assertIsNone(cf.score_row(self.row(transcription_language="de")))
+        self.assertIsNone(cf.score_row(self.row(original_language="de")))
+        self.assertIsNone(cf.score_row(self.row(video_id="bad id!")))
+        self.assertIsNone(cf.score_row(self.row(word_count=10)))
+        self.assertIsNone(cf.score_row(self.row(word_count=None)))
+
+    def test_talking_head_scores_above_music(self):
+        talk = cf.score_row(self.row(title="Podcast interview: a long conversation"))
+        music = cf.score_row(self.row(title="Song official music video",
+                                      text=self.SONG, word_count=2000))
+        self.assertIsNotNone(talk)
+        self.assertIsNotNone(music)
+        self.assertGreater(talk["vsr_score"], music["vsr_score"])
+        self.assertTrue(any("podcast" in r or "interview" in r for r in talk["vsr_reasons"]))
+
+    def test_repetitive_transcript_penalized(self):
+        repetitive = cf.score_row(self.row(text=self.SONG, word_count=2000))
+        varied = cf.score_row(self.row())
+        self.assertLess(repetitive["vsr_score"], varied["vsr_score"])
+
+    def test_est_minutes_uses_word_count(self):
+        scored = cf.score_row(self.row(word_count=750))
+        self.assertEqual(scored["vsr_est_minutes"], 5.0)
+
+    def test_rank_is_deterministic(self):
+        rows = [self.row(video_id=f"v{i:02d}", title="interview") for i in range(10)]
+        rows.append(self.row(video_id="v00a", title="official music video"))
+        first = cf.rank_rows(rows, "en")
+        second = cf.rank_rows(list(reversed(rows)), "en")
+        self.assertEqual([r["video_id"] for r in first], [r["video_id"] for r in second])
+        self.assertEqual(first[0]["vsr_score"], max(r["vsr_score"] for r in first))
+
+    def test_min_score_and_limit(self):
+        rows = [self.row(video_id="good", title="podcast interview"),
+                self.row(video_id="bad", title="official music video", text=self.SONG,
+                         word_count=2000)]
+        ranked = cf.rank_rows(rows, "en", min_score=0.6)
+        self.assertEqual([r["video_id"] for r in ranked], ["good"])
+        self.assertEqual(len(cf.rank_rows(rows, "en", limit=1)), 1)
+
+    def test_resume_statuses(self):
+        work = Path(tempfile.mkdtemp())
+        try:
+            report = work / "fetch_report.jsonl"
+            report.write_text(
+                json.dumps({"video_id": "a", "status": "done"}) + "\n"
+                + json.dumps({"video_id": "b", "status": "failed"}) + "\n"
+                + json.dumps({"video_id": "c", "status": "skipped"}) + "\n")
+            statuses = yf.load_report_statuses(report)
+            self.assertEqual(statuses, {"a": "done", "b": "failed", "c": "skipped"})
+            self.assertEqual(yf.load_report_statuses(work / "missing.jsonl"), {})
+        finally:
+            shutil.rmtree(work)
+
+
+class DatasetManifest(unittest.TestCase):
+    REGISTER = """## Corpora
+| Dataset | Status |
+|---|---|
+| Fixture | **accepted** |
+| Toy | accepted (bootstrap only) |
+| Lab | research-only |
+| Maybe | candidate |
+| YouTube-Commons | accepted |
+"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.root = self.tmp / "data"
+        self.root.mkdir()
+        self.register = self.tmp / "register.md"
+        self.register.write_text(self.REGISTER)
+        self.rows: list[dict] = []
+
+    def add(self, clip_id: str, source: str = "Fixture", frames: int = 3, **extra) -> dict:
+        name = cv.dataset_name(source)
+        relative = f"{name}/{name}_video/{clip_id}.mp4"
+        crop = self.root / "out" / relative
+        if extra.pop("real", False):
+            cv.write_video(crop, self.pixels(clip_id, frames))
+        else:
+            crop.parent.mkdir(parents=True, exist_ok=True)
+            crop.write_bytes(clip_id.encode())
+        row = {"clip_id": clip_id, "crop_path": relative, "text": f"WORDS {clip_id}", "language": "en",
+               "speaker_id": clip_id, "license": "CC BY 4.0", "provenance_id": source,
+               "frames": frames, **extra}
+        self.rows.append(row)
+        (self.root / "out/manifest.jsonl").write_text("".join(json.dumps(r) + "\n" for r in self.rows))
+        return row
+
+    @staticmethod
+    def pixels(clip_id: str, frames: int) -> np.ndarray:
+        seed = sum(clip_id.encode())
+        return np.random.default_rng(seed).integers(0, 256, (frames, 96, 96), dtype=np.uint8)
+
+    def suite(self, **data) -> Path:
+        source = json.loads((cv.REPO / "eval/suites/shipping-permissive-v1.json").read_text())
+        source.pop("data", None)
+        if data:
+            source["data"] = data
+        path = self.tmp / "suites/suite.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(source))
+        return path
+
+    def build(self) -> dict:
+        return dm.build(self.root, self.register)
+
+    def test_only_accepted_rows_get_in(self):
+        self.add("good")
+        self.add("toy", "Toy")
+        self.add("lab", "Lab")
+        self.add("maybe", "Maybe")
+        self.add("unknown", "Nowhere")
+        self.add("nc", license="CC BY-NC 4.0")
+        self.add("gone")
+        (self.root / "out/fixture/fixture_video/gone.mp4").unlink()
+        (self.root / "out/fixture/fixture_video/stray.mp4").write_bytes(b"stray")
+        dataset = self.build()
+        self.assertEqual([c["id"] for c in dataset["clips"]], ["fixture/good", "toy/toy"])
+        self.assertEqual({e["clip_id"] for e in dataset["excluded"]},
+                         {"lab", "maybe", "unknown", "nc", "gone", "stray"})
+        self.assertEqual(dataset["totals"]["frames"], 6)
+        self.assertEqual(sorted(dataset["sources"]), ["Fixture", "Toy"])
+
+    def test_paths_cannot_leave_the_data_root(self):
+        (self.tmp / "outside.mp4").write_bytes(b"x")
+        self.add("escape")["crop_path"] = "../../outside.mp4"
+        (self.root / "out/manifest.jsonl").write_text(json.dumps(self.rows[0]) + "\n")
+        self.assertEqual(self.build()["clips"], [])
+
+    def test_splits_are_stable_and_never_leak(self):
+        for i in range(300):
+            self.add(f"c{i}", speaker_id=f"s{i // 3}", video_id=f"v{i // 2}")
+        first = self.build()
+        self.assertEqual(first, self.build())
+        splits = {c["id"]: c["split"] for c in first["clips"]}
+        self.assertEqual(set(splits.values()), {"train", "val", "test"})
+        for key in ("speaker_id", "video_id"):
+            seen: dict[str, str] = {}
+            for c in first["clips"]:
+                self.assertEqual(seen.setdefault(c[key], c["split"]), c["split"], key)
+        for i in range(300, 400):
+            self.add(f"c{i}", speaker_id=f"s{i // 3}", video_id=f"v{i // 2}")
+        later = {c["id"]: c["split"] for c in self.build()["clips"]}
+        for clip_id, split in splits.items():
+            if split == "test":
+                self.assertEqual(later[clip_id], "test")
+
+    def test_no_data_gives_a_suite_the_harness_refuses(self):
+        path = self.suite()
+        data = dm.write_suite(self.build(), self.root, path)
+        self.assertEqual((data["status"], data["clips"]), ("insufficient-data", []))
+        sys.path.insert(0, str(cv.REPO / "eval"))
+        from comilla_eval.runner import BackendError, find_clips
+        from comilla_eval.suites import load_manifest
+
+        with self.assertRaisesRegex(BackendError, "clips directory not found"):
+            find_clips(load_manifest(path).clips_dir)
+
+    def test_suite_fills_from_the_held_out_split_and_empties_again(self):
+        speakers = [s for s in (f"s{i}" for i in range(200)) if self.is_test("Fixture", s)][:2]
+        self.add("a", real=True, speaker_id=speakers[0])
+        self.add("b", real=True, speaker_id=speakers[1])
+        path = self.suite(min_clips=2, min_speakers=2)
+        data = dm.write_suite(self.build(), self.root, path)
+        self.assertEqual(data["status"], "ready")
+        self.assertEqual(data["clips"], ["fixture--a", "fixture--b"])
+        clips = path.parent / "../datasets/shipping-permissive-v1/clips"
+        centre = self.pixels("a", 3)[:, 4:92, 4:92]
+        self.assertEqual((clips / "fixture--a.gray").read_bytes(), centre.tobytes())
+
+        self.rows.pop()
+        (self.root / "out/manifest.jsonl").write_text(json.dumps(self.rows[0]) + "\n")
+        data = dm.write_suite(self.build(), self.root, path)
+        self.assertEqual(data["status"], "insufficient-data")
+        self.assertFalse(clips.exists())
+
+    def test_the_gate_holds_back_toy_and_recognised_references(self):
+        def clip(**changes):
+            return {"split": "test", "language": "en", "source": "YouTube-Commons",
+                    "caption_kind": "subs", "provenance_row": {"status": "accepted"}, **changes}
+
+        self.assertIsNone(dm.held_back(clip(), "en"))
+        for changes in ({"split": "train"}, {"language": "es"}, {"caption_kind": "auto"},
+                        {"caption_kind": None},
+                        {"provenance_row": {"status": "accepted (bootstrap only)"}}):
+            self.assertIsNotNone(dm.held_back(clip(**changes), "en"), changes)
+
+    def test_hand_made_clips_are_not_deleted(self):
+        path = self.suite()
+        clips = path.parent / "../datasets/shipping-permissive-v1/clips"
+        clips.mkdir(parents=True)
+        (clips / "mine.gray").write_bytes(b"x")
+        with self.assertRaises(SystemExit):
+            dm.write_suite(self.build(), self.root, path)
+        self.assertTrue((clips / "mine.gray").exists())
+
+    @staticmethod
+    def is_test(source: str, speaker: str) -> bool:
+        clips = [{"source": source, "speaker_id": speaker, "video_id": None}]
+        dm.assign_splits(clips)
+        return clips[0]["split"] == "test"
+
+
+class HistoryExport(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.folder)
+
+    def test_history_export(self):
+        entry = {"id": "A", "language": "en", "final_text": "hello word", "corrections": [],
+                 "model_version": "en-default@test", "latency_ms": 250, "ts": "2026-12-22T12:00:00Z"}
+        history = self.folder / "history.jsonl"
+        history.write_text("\n".join([
+            json.dumps(entry),
+            json.dumps({**entry, "corrections": [{"from": "word", "to": "world"}]}),
+            json.dumps({**entry, "id": "B", "final_text": "goodbye", "corrections": []}),
+            '{"id": "cut',
+        ]))
+        out = self.folder / "bundle"
+        self.assertEqual(export_history.main(["--history", str(history), "--out", str(out),
+                                              "--speaker-id", "s1"]), 0)
+        manifest = json.loads((out / "manifest.json").read_text())
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(set(manifest), {
+            "schema_version", "exported_at", "counts", "date_range", "consent", "provenance", "crops"})
+        self.assertEqual(manifest["counts"], {"entries": 2, "corrected": 1, "no_crops": 2, "with_crops": 0})
+        self.assertEqual(manifest["provenance"]["checkpoint_label"], "research-only")
+        self.assertFalse(manifest["provenance"]["trainable"])
+        self.assertEqual(manifest["crops"]["status"], "no_crops")
+        self.assertEqual(manifest["crops"]["labels_rows"], 0)
+        self.assertTrue(manifest["consent"]["local_only"])
+        self.assertFalse(manifest["consent"]["video_capture"])
+        a, b = map(json.loads, (out / "entries.jsonl").read_text().splitlines())
+        self.assertEqual(set(a), {
+            "id", "ts", "language", "original", "corrected", "latency_ms", "duration_ms",
+            "model_id", "crop_status", "label_source", "transcript", "video_path",
+            "speaker_id", "split", "license", "provenance_id", "missing_fields"})
+        self.assertEqual((a["original"], a["corrected"], a["label_source"]),
+                         ("hello word", "hello world", "user_corrected"))
+        self.assertEqual(b["label_source"], "model_output")
+        self.assertIsNone(a["video_path"])
+        self.assertIsNone(a["duration_ms"])
+        self.assertEqual(a["crop_status"], "no_crops")
+        self.assertEqual(a["speaker_id"], "s1")
+        self.assertEqual((out / "labels/train.csv").read_text(), "")
+        for name in ("manifest.json", "entries.jsonl", "labels/train.csv"):
+            self.assertEqual((out / name).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(export_history.main(["--history", str(history), "--out", str(out)]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

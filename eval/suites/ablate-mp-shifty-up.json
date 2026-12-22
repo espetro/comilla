@@ -1,0 +1,27 @@
+{
+  "id": "ablate-mp-shifty-up",
+  "title": "MediaPipe GRID crops, shifted -1 px vertically",
+  "kind": "research-reference",
+  "provenance": {
+    "status": "accepted",
+    "register": "docs/provenance-register.md#evaluation-assets"
+  },
+  "lang": "en",
+  "metric": "wer",
+  "clips_dir": "../datasets/ablate-mp-shifty-up/clips",
+  "references": "../datasets/ablate-mp-shifty-up/references.jsonl",
+  "backend": {
+    "kind": "command",
+    "command": [
+      "python3",
+      "eval/backends/onnx.py"
+    ],
+    "args": [
+      "{clip}"
+    ],
+    "env": {
+      "COMILLA_EVAL_MODEL_PATH": "../datasets/ablate-mp-shifty-up/models/encoder_ctc.int8.with_memory.onnx"
+    }
+  },
+  "notes": "Ablation variant of vsr-eval-grid-mediapipe for the crop-gap study (issue #10). ONNX-int8 hybrid backend only, informational verdict."
+}

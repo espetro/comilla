@@ -1,0 +1,24 @@
+[package]
+name = "comilla-decode"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+description = "CTC and hybrid decode for Comilla over ONNX Runtime, ported from Engine/Beam.h and Engine/main.cpp."
+repository = "https://github.com/espetro/comilla"
+readme = "README.md"
+
+# Standalone until the GPUI app crate exists and this joins a workspace.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+comilla-ort-env = { path = "../ort-env" }
+ort = "=2.0.0-rc.15"
+serde_json = "1"
+
+# The decoder core (ctc.rs) is pure f32 slices and needs nothing else.
+
+[profile.dev]
+opt-level = 2

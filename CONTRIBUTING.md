@@ -8,7 +8,10 @@ Start with the [requirements and model terms](README.md#install). Use the projec
 swift test
 clang++ -std=c++20 -IEngine Tests/BeamTests.cpp -o .build/beam-tests
 .build/beam-tests
+clang++ -std=c++20 -IEngine Tests/ProtocolTests.cpp -o .build/protocol-tests
+.build/protocol-tests
 uv run --no-project --python 3.12 python -m unittest discover -s Tests -p 'test_*.py'
+uv run --no-project --python 3.12 python eval/run.py run --suite fixture-smoke --dry-run
 ```
 
 The Swift suite skips clips that are absent and integrations you did not enable. The C++ test exercises the beam decoder. The Python tests use local data to check model reuse, download errors and integrity checks.
@@ -44,7 +47,7 @@ For a visible change, try a clean setup, an upgrade, both appearance modes and R
 
 After model setup, the app starts the bundled MLX helper with empty input. This lets macOS check the helper before the first session. The helper exits. The camera stays off.
 
-During dictation, the camera sends video frames to Apple Vision. The app looks for exactly one face. It keeps 88 × 88 grayscale mouth images in memory and samples them at 25 frames per second. It sends these images to the helper through a local pipe. The helper loads the selected model once per session.
+During dictation, the camera sends video frames to Apple Vision. The app looks for exactly one face. It keeps 88 × 88 grayscale mouth images in memory and samples them at 25 frames per second. It sends these images to the helper through a local pipe. The pipe starts with protocol v2 (`CMLP` plus a version word). stdout is transcript lines only; helper stderr is captured for logs. See [the protocol spec](docs/protocol.md). The helper loads the selected model once per session.
 
 Free dictation starts checking after about 0.8 seconds of movement. It checks again about every 0.4 seconds. The app waits for successive readings to agree before it types. If the model changes a word, the app waits for more context. A pause or stop sends the last words. If the model falls behind, the app skips older drafts and keeps each complete phrase. It splits long stretches of speech near closed lips. Actual delays depend on the Mac and the speaker.
 
