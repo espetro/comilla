@@ -3,3 +3,4 @@ pub mod hud;
 pub mod phrases;
 pub mod settings;
 pub mod setup;
+pub mod model_setup;

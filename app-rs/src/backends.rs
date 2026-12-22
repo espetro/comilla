@@ -4,6 +4,7 @@
 //! (ONNX Runtime decoder). The shell ships deterministic stub/mock backends so every UI surface
 //! and state transition is drivable end-to-end without camera, model weights, or Accessibility.
 
+use crate::models::{DownloadStage, ModelFailure};
 use crate::store::{Language, PhraseList};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,5 +241,86 @@ impl TextInserter for StubTextInserter {
             }
             other => other,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadEvent {
+    Progress { stage: DownloadStage, percent: u8 },
+    Finished,
+    Failed(ModelFailure),
+}
+
+/// Fetches, verifies and converts a model. Polled from the app loop.
+pub trait ModelDownloader {
+    fn start(&mut self);
+    fn cancel(&mut self);
+    fn poll(&mut self) -> Option<DownloadEvent>;
+}
+
+/// Walks through the Swift app's stages without any network access.
+#[derive(Debug, Default)]
+pub struct StubModelDownloader {
+    tick: Option<u32>,
+    /// Fails after the weights "download", for exercising the error states.
+    pub failure: Option<ModelFailure>,
+}
+
+impl StubModelDownloader {
+    /// `COMILLA_STUB_DOWNLOAD=checksum|unavailable|conversion` makes the stub fail.
+    pub fn from_env() -> Self {
+        let failure = match std::env::var("COMILLA_STUB_DOWNLOAD").as_deref() {
+            Ok("checksum") => Some(ModelFailure::Checksum),
+            Ok("unavailable") => Some(ModelFailure::Unavailable),
+            Ok("conversion") => Some(ModelFailure::Conversion),
+            _ => None,
+        };
+        Self {
+            tick: None,
+            failure,
+        }
+    }
+}
+
+impl ModelDownloader for StubModelDownloader {
+    fn start(&mut self) {
+        self.tick = Some(0);
+    }
+
+    fn cancel(&mut self) {
+        self.tick = None;
+    }
+
+    fn poll(&mut self) -> Option<DownloadEvent> {
+        // Weights are 95 of 100 units, as in `ModelFiles.swift`.
+        const WEIGHT_TICKS: u32 = 19;
+        const CHECKING_TICKS: u32 = 4;
+        const PREPARING_TICKS: u32 = 6;
+        let tick = self.tick? + 1;
+        self.tick = Some(tick);
+        let event = if tick <= WEIGHT_TICKS {
+            DownloadEvent::Progress {
+                stage: DownloadStage::Downloading,
+                percent: (tick * 5) as u8,
+            }
+        } else if let Some(failure) = self.failure {
+            DownloadEvent::Failed(failure)
+        } else if tick <= WEIGHT_TICKS + CHECKING_TICKS {
+            DownloadEvent::Progress {
+                stage: DownloadStage::Checking,
+                percent: 95,
+            }
+        } else if tick <= WEIGHT_TICKS + CHECKING_TICKS + PREPARING_TICKS {
+            DownloadEvent::Progress {
+                stage: DownloadStage::Preparing,
+                percent: 100,
+            }
+        } else {
+            DownloadEvent::Finished
+        };
+        if matches!(event, DownloadEvent::Finished | DownloadEvent::Failed(_)) {
+            self.tick = None;
+        }
+        Some(event)
     }
 }

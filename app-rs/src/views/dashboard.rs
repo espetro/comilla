@@ -1,16 +1,17 @@
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 
 use crate::state::{DictationState, Phase, PrimaryAction, SetupStep, Sheet, format_duration};
 use crate::store::Language;
 use crate::theme::{
-    CORAL, GRAPHITE, ICON_MUTED, LEMON, MUTED, PAPER, SWITCH_GREEN, VERMILION, WHITE, comilla_mark,
-    dot_grid, icons, ui_icon,
+    CORAL, GRAPHITE, LEMON, Palette, SWITCH_GREEN, VERMILION, WHITE, comilla_mark, dot_grid, icons,
+    palette, ui_icon,
 };
+use crate::views::model_setup::render_model_setup;
 use crate::views::phrases::{PhrasesDraft, render_phrases_sheet};
 use crate::views::settings::{SettingsDraft, render_settings_sheet};
 use crate::views::setup::render_setup_body;
@@ -19,6 +20,7 @@ pub struct DashboardView {
     pub state: Entity<DictationState>,
     pub options_open: bool,
     pub setup_word_count: usize,
+    pub model_focus: FocusHandle,
     pub settings_draft: Option<SettingsDraft>,
     pub phrases_draft: Option<PhrasesDraft>,
     on_sync_shortcuts: Box<dyn Fn(&mut App)>,
@@ -30,15 +32,23 @@ impl DashboardView {
         state: Entity<DictationState>,
         on_sync_shortcuts: impl Fn(&mut App) + 'static,
         on_quit: impl Fn(&mut App) + 'static,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
             state,
             options_open: false,
             setup_word_count: 1,
+            model_focus: cx.focus_handle(),
             settings_draft: None,
             phrases_draft: None,
             on_sync_shortcuts: Box::new(on_sync_shortcuts),
             on_quit: Box::new(on_quit),
+        }
+    }
+
+    pub fn focus_model_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.read(cx).model_setup.is_some() {
+            self.model_focus.focus(window, cx);
         }
     }
 
@@ -83,6 +93,8 @@ impl DashboardView {
     }
 
     fn render_header(&self, setup: Option<SetupStep>, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let bare = self.state.read(cx).model_setup.is_some();
         div()
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             .h(px(38.0))
@@ -104,7 +116,7 @@ impl DashboardView {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|d| d.bg(rgba(0x0000000c)))
+                        .hover(move |d| d.bg(p.tint(0x0c)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.update(cx, |st, cx| {
                                 st.setup = Some(match step {
@@ -114,17 +126,19 @@ impl DashboardView {
                                 cx.notify();
                             });
                         }))
-                        .child(ui_icon(icons::CHEVRON_LEFT, 16.0, GRAPHITE)),
+                        .child(ui_icon(icons::CHEVRON_LEFT, 16.0, p.text)),
                 )
             })
             .child(
                 div()
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(GRAPHITE))
+                    .text_color(rgb(p.text))
                     .child("Comilla"),
             )
-            .child(if let Some(step) = setup {
+            .child(if bare {
+                div().into_any_element()
+            } else if let Some(step) = setup {
                 let label = if step == SetupStep::Practice {
                     "Done"
                 } else {
@@ -142,9 +156,9 @@ impl DashboardView {
                     .justify_center()
                     .text_size(px(13.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(GRAPHITE))
+                    .text_color(rgb(p.text))
                     .cursor_pointer()
-                    .hover(|d| d.bg(rgba(0x0000000c)))
+                    .hover(move |d| d.bg(p.tint(0x0c)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |st, cx| {
                             st.finish_setup();
@@ -165,19 +179,20 @@ impl DashboardView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .when(self.options_open, |d| d.bg(rgba(0x00000010)))
-                    .hover(|d| d.bg(rgba(0x0000000c)))
+                    .when(self.options_open, |d| d.bg(p.tint(0x10)))
+                    .hover(move |d| d.bg(p.tint(0x0c)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.options_open = !this.options_open;
                         cx.notify();
                     }))
-                    .child(ui_icon(icons::ELLIPSIS, 15.0, ICON_MUTED))
+                    .child(ui_icon(icons::ELLIPSIS, 15.0, p.icon_muted))
                     .into_any_element()
             })
             .into_any_element()
     }
 
     fn render_options_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
         let s = self.state.read(cx);
         let can_cfg = s.can_configure();
         let can_preview = can_cfg && !s.camera_blocked() && s.pending.is_empty();
@@ -189,9 +204,9 @@ impl DashboardView {
             .right(px(16.0))
             .w(px(214.0))
             .rounded(px(10.0))
-            .bg(rgba(0xfaf9f7f8))
+            .bg(rgba((p.sheet << 8) | 0xf8))
             .border_1()
-            .border_color(rgba(0x0000001f))
+            .border_color(p.tint(0x1f))
             .shadow_lg()
             .p(px(5.0))
             .flex()
@@ -219,7 +234,7 @@ impl DashboardView {
                 });
             }))
             .when(std::env::var_os("COMILLA_DEMO").is_some(), |menu| {
-                menu.child(div().h(px(1.0)).mx(px(10.0)).my(px(4.0)).bg(rgba(0x00000018)))
+                menu.child(div().h(px(1.0)).mx(px(10.0)).my(px(4.0)).bg(p.tint(0x18)))
                     .child(self.menu_item("opt-demo-review", "Demo: Review pending", None, !active, cx, |this, _, cx| {
                         this.options_open = false;
                         this.state.update(cx, |st, cx| {
@@ -235,7 +250,7 @@ impl DashboardView {
                         });
                     }))
             })
-            .child(div().h(px(1.0)).mx(px(10.0)).my(px(4.0)).bg(rgba(0x00000018)))
+            .child(div().h(px(1.0)).mx(px(10.0)).my(px(4.0)).bg(p.tint(0x18)))
             .child(self.menu_item("opt-about", "About Comilla", None, true, cx, |this, _, cx| {
                 this.options_open = false;
                 crate::platform::show_about_panel();
@@ -258,6 +273,7 @@ impl DashboardView {
         cx: &mut Context<Self>,
         handler: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
+        let p = palette(cx);
         div()
             .id(id)
             .px(px(10.0))
@@ -267,17 +283,17 @@ impl DashboardView {
             .items_center()
             .justify_between()
             .text_size(px(13.0))
-            .text_color(if enabled { rgb(GRAPHITE) } else { rgb(0xa1a1a6) })
+            .text_color(rgb(if enabled { p.text } else { p.disabled }))
             .when(enabled, |d| {
                 d.cursor_pointer()
-                    .hover(|h| h.bg(rgba(0x0000000f)))
+                    .hover(move |h| h.bg(p.tint(0x0f)))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         handler(this, w, cx);
                     }))
             })
             .child(label)
             .when_some(kbd, |el, k| {
-                el.child(div().text_size(px(12.0)).text_color(rgb(ICON_MUTED)).child(k))
+                el.child(div().text_size(px(12.0)).text_color(rgb(p.icon_muted)).child(k))
             })
             .into_any_element()
     }
@@ -299,7 +315,7 @@ impl DashboardView {
                 s.pending.clone(),
             )
         };
-        let light = !active && !has_result;
+        let light = !palette(cx).dark && !active && !has_result;
         let bg = if light { LEMON } else { GRAPHITE };
         let fg = if light { GRAPHITE } else { WHITE };
 
@@ -503,7 +519,7 @@ impl DashboardView {
             .rounded(px(22.0))
             .overflow_hidden()
             .bg(rgb(bg))
-            .when(!has_result, |d| d.child(dot_grid(light, 185.0, 83.2)))
+            .when(!has_result, |d| d.child(dot_grid(light)))
             .child(body)
             .child(
                 div()
@@ -529,12 +545,14 @@ impl DashboardView {
     }
 
     fn render_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (disabled, active_lang, phrases_label, shortcuts) = {
+        let pal = palette(cx);
+        let (disabled, active_lang, languages, phrases_label, shortcuts) = {
             let s = self.state.read(cx);
             let p = s.phrases();
             (
                 s.phase.is_active(),
                 s.language(),
+                s.languages.clone(),
                 if p.enabled {
                     format!("{} active", p.lines.len())
                 } else {
@@ -561,7 +579,7 @@ impl DashboardView {
                     .bg(rgba(0xff694f14))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xc93400))
+                    .text_color(rgb(pal.error))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let id = slot_id.clone();
@@ -585,7 +603,7 @@ impl DashboardView {
                         div()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(GRAPHITE))
+                            .text_color(rgb(pal.text))
                             .child(SharedString::from(label)),
                     )
                     .child(
@@ -626,9 +644,10 @@ impl DashboardView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(setting_label(icons::GLOBE, "Language"))
+                    .child(setting_label(pal, icons::GLOBE, "Language"))
                     .child(render_language_picker(
                         active_lang,
+                        &languages,
                         disabled,
                         cx,
                         |this, lang, cx| {
@@ -639,7 +658,7 @@ impl DashboardView {
                         },
                     )),
             )
-            .child(div().h(px(1.0)).ml(px(30.0)).bg(rgba(0x00000014)))
+            .child(div().h(px(1.0)).ml(px(30.0)).bg(pal.tint(0x14)))
             .child(
                 div()
                     .id("row-phrases")
@@ -650,12 +669,12 @@ impl DashboardView {
                     .rounded(px(8.0))
                     .when(!disabled, |d| {
                         d.cursor_pointer()
-                            .hover(|h| h.bg(rgba(0x00000008)))
+                            .hover(move |h| h.bg(pal.tint(0x08)))
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.open_phrases(w, cx);
                             }))
                     })
-                    .child(setting_label(icons::QUOTES, "Saved phrases"))
+                    .child(setting_label(pal, icons::QUOTES, "Saved phrases"))
                     .child(
                         div()
                             .flex()
@@ -664,25 +683,26 @@ impl DashboardView {
                             .pr(px(4.0))
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal.muted))
                             .child(SharedString::from(phrases_label))
-                            .child(ui_icon(icons::CHEVRON_RIGHT, 12.0, MUTED)),
+                            .child(ui_icon(icons::CHEVRON_RIGHT, 12.0, pal.muted)),
                     ),
             )
-            .child(div().h(px(1.0)).ml(px(30.0)).bg(rgba(0x00000014)))
+            .child(div().h(px(1.0)).ml(px(30.0)).bg(pal.tint(0x14)))
             .child(
                 div()
                     .h(px(43.0))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(setting_label(icons::KEYBOARD, "Shortcuts"))
+                    .child(setting_label(pal, icons::KEYBOARD, "Shortcuts"))
                     .child(shortcut_items),
             )
             .into_any_element()
     }
 
     fn render_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
         let (phase, action) = {
             let s = self.state.read(cx);
             (s.phase.clone(), s.primary_action())
@@ -701,8 +721,11 @@ impl DashboardView {
         };
         let dot = action == PrimaryAction::Start;
 
-        let pill_bg = if is_recording { CORAL } else { GRAPHITE };
-        let pill_fg = WHITE;
+        let (pill_bg, pill_fg) = if is_recording {
+            (CORAL, WHITE)
+        } else {
+            (p.pill_bg, p.pill_fg)
+        };
 
         div()
             .flex()
@@ -715,20 +738,20 @@ impl DashboardView {
                         .w(px(44.0))
                         .h(px(44.0))
                         .rounded_full()
-                        .bg(rgba(0x0000000d))
+                        .bg(p.tint(0x0d))
                         .flex()
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
                         .cursor_pointer()
-                        .hover(|d| d.bg(rgba(0x00000018)))
+                        .hover(move |d| d.bg(p.tint(0x18)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |st, cx| {
                                 st.cancel();
                                 cx.notify();
                             });
                         }))
-                        .child(ui_icon(icons::CLOSE, 15.0, GRAPHITE)),
+                        .child(ui_icon(icons::CLOSE, 15.0, p.text)),
                 )
             })
             .child(
@@ -769,7 +792,11 @@ impl DashboardView {
     }
 }
 
-pub fn setting_label(icon: &'static str, title: &'static str) -> impl IntoElement {
+pub fn setting_label(
+    p: Palette,
+    icon: &'static str,
+    title: &'static str,
+) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -780,31 +807,33 @@ pub fn setting_label(icon: &'static str, title: &'static str) -> impl IntoElemen
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(ui_icon(icon, 15.0, MUTED)),
+                .child(ui_icon(icon, 15.0, p.muted)),
         )
         .child(
             div()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(GRAPHITE))
+                .text_color(rgb(p.text))
                 .child(title),
         )
 }
 
 pub fn render_language_picker<T: 'static>(
     active: Language,
+    languages: &[Language],
     disabled: bool,
     cx: &mut Context<T>,
     on_select: impl Fn(&mut T, Language, &mut Context<T>) + Clone + 'static,
 ) -> impl IntoElement {
+    let p = palette(cx);
     let mut row = div()
         .flex()
         .items_center()
         .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(8.0))
-        .bg(rgba(0x0000000f));
-    for lang in Language::ALL {
+        .bg(p.tint(0x0f));
+    for &lang in languages {
         let is_on = active == lang;
         let cb = on_select.clone();
         row = row.child(
@@ -815,8 +844,12 @@ pub fn render_language_picker<T: 'static>(
                 .rounded(px(6.0))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if is_on { rgb(GRAPHITE) } else { rgb(MUTED) })
-                .when(is_on, |d| d.bg(rgb(WHITE)).shadow_sm())
+                .text_color(rgb(if is_on {
+                    p.text
+                } else {
+                    p.unselected_segment_text
+                }))
+                .when(is_on, |d| d.bg(rgb(p.selected_segment)).shadow_sm())
                 .when(!disabled, |d| {
                     d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                         cb(this, lang, cx);
@@ -866,13 +899,17 @@ pub fn render_stub_camera_preview(width: f32, height: f32, radius: f32) -> impl 
 
 impl Render for DashboardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (setup, sheet) = {
+        let p = palette(cx);
+        let (setup, sheet, model_setup) = {
             let s = self.state.read(cx);
-            (s.setup, s.sheet)
+            (s.setup, s.sheet, s.model_setup.clone())
         };
+        let setup = setup.filter(|_| model_setup.is_none());
         let header = self.render_header(setup, cx);
 
-        let content: AnyElement = if let Some(step) = setup {
+        let content: AnyElement = if let Some(model) = &model_setup {
+            render_model_setup(model, &self.model_focus, cx)
+        } else if let Some(step) = setup {
             let state = self.state.clone();
             render_setup_body(&state, step, self.setup_word_count, cx)
         } else {
@@ -895,8 +932,8 @@ impl Render for DashboardView {
                         .gap(px(6.0))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(MUTED))
-                        .child(ui_icon(icons::LOCK, 11.0, MUTED))
+                        .text_color(rgb(p.muted))
+                        .child(ui_icon(icons::LOCK, 11.0, p.muted))
                         .child("On this Mac only  ·  No microphone"),
                 )
                 .into_any_element()
@@ -925,8 +962,8 @@ impl Render for DashboardView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(PAPER))
-            .text_color(rgb(GRAPHITE))
+            .bg(rgb(p.window))
+            .text_color(rgb(p.text))
             .px(px(16.0))
             .pb(px(7.0))
             .child(header)

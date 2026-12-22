@@ -1,7 +1,8 @@
 use crate::backends::{
-    CameraAccess, CaptureSource, InsertOutcome, Recognizer, StubCaptureSource, StubRecognizer,
-    StubTextInserter, TextInserter,
+    CameraAccess, CaptureSource, DownloadEvent, InsertOutcome, ModelDownloader, Recognizer,
+    StubCaptureSource, StubModelDownloader, StubRecognizer, StubTextInserter, TextInserter,
 };
+use crate::models::{DownloadStage, ModelFailure, ModelFiles, ModelSetup};
 use crate::services::hotkeys::format_shortcut_label;
 use crate::store::{Language, LocalStore, PhraseList, ShortcutPref};
 
@@ -105,6 +106,11 @@ pub struct DictationState {
     pub capture: Box<dyn CaptureSource>,
     pub recognizer: Box<dyn Recognizer>,
     pub inserter: Box<dyn TextInserter>,
+    pub models: ModelFiles,
+    pub languages: Vec<Language>,
+    /// Set while no language model is installed; it replaces every other screen.
+    pub model_setup: Option<ModelSetup>,
+    pub downloader: Box<dyn ModelDownloader>,
 }
 
 impl DictationState {
@@ -158,6 +164,10 @@ impl DictationState {
             capture,
             recognizer,
             inserter,
+            models: ModelFiles::preinstalled(),
+            languages: Language::ALL.to_vec(),
+            model_setup: None,
+            downloader: Box::new(StubModelDownloader::default()),
         };
         if !state.store.data.completed_setup {
             state.setup = SetupStep::first(state.camera_access, state.has_access);
@@ -168,11 +178,101 @@ impl DictationState {
         state
     }
 
+    /// Replaces the model lookup, opening model setup when nothing is installed.
+    pub fn with_models(mut self, models: ModelFiles, downloader: Box<dyn ModelDownloader>) -> Self {
+        self.models = models;
+        self.downloader = downloader;
+        self.refresh_models();
+        self
+    }
+
+    fn refresh_models(&mut self) {
+        self.languages = self.models.languages();
+        match self.languages.first() {
+            None => {
+                self.sheet = None;
+                self.model_setup = Some(ModelSetup::default());
+            }
+            Some(&first) => {
+                self.model_setup = None;
+                if !self.languages.contains(&self.language()) {
+                    self.store.data.language = first;
+                    let phrases = self.phrases();
+                    let _ = self.recognizer.prepare(first, &phrases);
+                }
+            }
+        }
+    }
+
+    /// The model setup button: start, cancel or retry the download.
+    pub fn toggle_model_download(&mut self) {
+        let Some(setup) = &self.model_setup else {
+            return;
+        };
+        if setup.stage.is_some() {
+            self.cancel_model_download();
+        } else {
+            self.downloader.start();
+            self.model_setup = Some(ModelSetup {
+                stage: Some(DownloadStage::Downloading),
+                ..ModelSetup::default()
+            });
+        }
+    }
+
+    pub fn cancel_model_download(&mut self) {
+        if self.model_setup.is_some() {
+            self.downloader.cancel();
+            self.model_setup = Some(ModelSetup::default());
+        }
+    }
+
+    /// Applies pending download events. True once, when the app becomes ready to dictate.
+    pub fn tick_download(&mut self) -> bool {
+        if self.model_setup.as_ref().is_none_or(|s| s.stage.is_none()) {
+            return false;
+        }
+        let failure = match self.downloader.poll() {
+            None => return false,
+            Some(DownloadEvent::Progress { stage, percent }) => {
+                self.model_setup = Some(ModelSetup {
+                    stage: Some(stage),
+                    percent,
+                    error: None,
+                });
+                return false;
+            }
+            Some(DownloadEvent::Failed(failure)) => failure.message().to_string(),
+            Some(DownloadEvent::Finished) => match self.models.install_stub() {
+                Ok(()) => {
+                    self.refresh_models();
+                    if self.model_setup.is_none() {
+                        if !self.store.data.completed_setup {
+                            self.refresh_access();
+                            self.setup = SetupStep::first(self.camera_access, self.has_access);
+                        }
+                        return true;
+                    }
+                    ModelFailure::Conversion.message().to_string()
+                }
+                Err(_) => ModelFailure::Conversion.message().to_string(),
+            },
+        };
+        self.model_setup = Some(ModelSetup {
+            error: Some(failure),
+            ..ModelSetup::default()
+        });
+        false
+    }
+
     pub fn language(&self) -> Language {
         self.store.data.language
     }
 
     pub fn set_language(&mut self, language: Language) {
+        if !self.languages.contains(&language) {
+            return;
+        }
         self.store.data.language = language;
         let phrases = self.phrases();
         let _ = self.recognizer.prepare(language, &phrases);
@@ -190,7 +290,10 @@ impl DictationState {
     }
 
     pub fn can_configure(&self) -> bool {
-        self.setup.is_none() && !self.phase.is_active() && self.sheet.is_none()
+        self.model_setup.is_none()
+            && self.setup.is_none()
+            && !self.phase.is_active()
+            && self.sheet.is_none()
     }
 
     pub fn camera_blocked(&self) -> bool {
@@ -240,6 +343,9 @@ impl DictationState {
     }
 
     pub fn status(&self) -> String {
+        if self.model_setup.is_some() {
+            return "Set up English".into();
+        }
         match &self.phase {
             Phase::Idle => "Type with your lips".into(),
             Phase::Waiting => "Choose a text field".into(),
@@ -372,7 +478,7 @@ impl DictationState {
     }
 
     pub fn start_from_window(&mut self) {
-        if self.phase.is_active() {
+        if self.phase.is_active() || self.model_setup.is_some() {
             return;
         }
         self.setup = None;
@@ -388,7 +494,7 @@ impl DictationState {
     }
 
     pub fn toggle(&mut self) {
-        if self.sheet.is_some() {
+        if self.sheet.is_some() || self.model_setup.is_some() {
             return;
         }
         match self.phase {
@@ -400,6 +506,13 @@ impl DictationState {
     }
 
     pub fn start_dictation(&mut self, preview_only: bool) {
+        // The model can vanish while the app runs; go back to setup rather than record.
+        if !self.models.languages().contains(&self.language()) {
+            self.refresh_models();
+            if self.model_setup.is_some() {
+                return;
+            }
+        }
         self.setup = None;
         self.refresh_access();
         self.reset_output();
@@ -540,7 +653,9 @@ impl DictationState {
 
     /// Same rule as `updateStatus` in `Sources/Comilla/App.swift`.
     pub fn should_show_hud(&self, main_window_visible_and_active: bool) -> bool {
-        self.setup.is_none() && self.phase != Phase::Idle && !main_window_visible_and_active
+        self.model_setup.is_none()
+            && self.setup.is_none()
+            && self.phase != Phase::Idle && !main_window_visible_and_active
     }
 
     pub fn sync_shortcuts_to_store(&mut self) {
@@ -659,6 +774,67 @@ mod tests {
 
         state.toggle();
         assert_eq!(state.phase, Phase::Problem("Allow camera access".into()));
+    }
+
+    fn unmodelled_state(name: &str, downloader: StubModelDownloader) -> DictationState {
+        let dir = std::env::temp_dir().join(format!("comilla-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        DictationState::new(LocalStore::in_memory())
+            .with_models(ModelFiles::new(&dir), Box::new(downloader))
+    }
+
+    #[test]
+    fn missing_model_blocks_dictation_until_downloaded() {
+        let mut state = unmodelled_state("download", StubModelDownloader::default());
+        assert!(!state.can_configure());
+        assert_eq!(state.status(), "Set up English");
+        state.toggle();
+        state.preview_camera();
+        assert_eq!(state.phase, Phase::Idle);
+
+        state.toggle_model_download();
+        let mut stages = Vec::new();
+        let mut ready = false;
+        for _ in 0..100 {
+            ready |= state.tick_download();
+            if let Some(stage) = state.model_setup.as_ref().and_then(|s| s.stage) {
+                if stages.last() != Some(&stage) {
+                    stages.push(stage);
+                }
+            }
+        }
+        assert!(ready);
+        assert_eq!(
+            stages,
+            [
+                DownloadStage::Downloading,
+                DownloadStage::Checking,
+                DownloadStage::Preparing
+            ]
+        );
+        assert_eq!(state.model_setup, None);
+        assert_eq!(state.languages, [Language::English]);
+        state.set_language(Language::Spanish);
+        assert_eq!(state.language(), Language::English);
+    }
+
+    #[test]
+    fn failed_and_cancelled_downloads_can_be_retried() {
+        let mut failing = StubModelDownloader::default();
+        failing.failure = Some(ModelFailure::Checksum);
+        let mut state = unmodelled_state("failure", failing);
+        state.toggle_model_download();
+        for _ in 0..100 {
+            state.tick_download();
+        }
+        let setup = state.model_setup.clone().unwrap();
+        assert_eq!(setup.action_title(), "Try again");
+        assert_eq!(setup.detail(), ModelFailure::Checksum.message());
+
+        state.toggle_model_download();
+        state.toggle_model_download();
+        assert_eq!(state.model_setup, Some(ModelSetup::default()));
+        assert!(!state.tick_download());
     }
 
     #[test]
