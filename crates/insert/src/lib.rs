@@ -7,10 +7,13 @@
 //! Return.
 //!
 //! Windows runs the same logic over UI Automation and types with `SendInput`.
+//! Linux runs it over AT-SPI.
 //!
 //! Permission prompts cannot be automated. [`macos::is_process_trusted`] is
 //! checkable without prompting. Live TCC tests are documented in README.md.
 
+#[cfg(any(target_os = "linux", test))]
+mod atspi_policy;
 mod clock;
 mod element;
 mod inserter;
@@ -35,6 +38,12 @@ pub mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{WindowsInserter, WindowsTarget};
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(target_os = "linux")]
+pub use linux::{AtSpiInserter, AtSpiTarget};
+
 pub use clock::{default_settle_delays, Clock, NullClock, StdClock, CAPTURE_RETRY};
 pub use element::{
     selection_range, TextElement, AX_DOM_CLASS_LIST, AX_DOM_IDENTIFIER, AX_FOCUSED_APPLICATION,
@@ -51,12 +60,12 @@ pub use logic::{
 pub use outcome::{history_failure, InsertFailure, InsertOutcome};
 pub use target::TextTarget;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod stub {
     use crate::inserter::{AccessState, InsertTarget, TextInserter};
     use crate::outcome::{InsertFailure, InsertOutcome};
 
-    /// Placeholder until Linux AT-SPI lands.
+    /// Placeholder for platforms without an implementation.
     pub struct UnsupportedInserter;
 
     pub struct UnsupportedTarget;
@@ -105,5 +114,5 @@ mod stub {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub use stub::{UnsupportedInserter, UnsupportedTarget};

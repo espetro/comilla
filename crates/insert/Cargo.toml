@@ -3,7 +3,7 @@ name = "comilla-insert"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Platform text insertion for Comilla. macOS Accessibility and Windows UI Automation; Linux AT-SPI comes later."
+description = "Platform text insertion for Comilla. macOS Accessibility, Windows UI Automation and Linux AT-SPI."
 repository = "https://github.com/espetro/comilla"
 readme = "README.md"
 publish = false
@@ -28,3 +28,9 @@ windows = { version = "=0.62.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# AT-SPI2 over D-Bus, pure Rust. 0.29.0 is the version the app lockfile already has.
+atspi = { version = "=0.29.0", default-features = false, features = ["proxies", "zbus"] }
+# Already a dependency of atspi. Used for the connection and `block_on`.
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
