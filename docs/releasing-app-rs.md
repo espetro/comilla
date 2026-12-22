@@ -7,9 +7,9 @@
 | Platform | File | What it does |
 | --- | --- | --- |
 | macOS, Apple silicon | `Comilla-app-rs-X.Y.Z-macos-arm64.zip` | `Comilla GPUI.app`. Needs macOS 13.4 or later according to the ONNX Runtime build; no older or second Mac has been tried. |
-| Windows x86_64 | `Comilla-app-rs-X.Y.Z-windows-x86_64-preview.zip` | Portable folder. **Interface preview only**: it runs the stub backends and does not read lips. |
+| Windows x86_64 | `Comilla-app-rs-X.Y.Z-windows-x86_64-preview.zip` | Portable folder. Real camera, ONNX decode and UIA typing. The zip is still named preview because it has not been run on Windows hardware. `COMILLA_BACKEND=stub` still selects the stand-ins. |
 
-Each comes with a `.sha256` file. Neither holds a recognition model. The English ONNX weights are research-only and must not be distributed, so a downloaded macOS app stops at model setup unless the person already has the files. Linux is not packaged.
+Each comes with a `.sha256` file. Neither holds a recognition model. The English ONNX weights are research-only and must not be distributed, so a downloaded app stops at model setup unless the person already has the files. On Windows they go in `%APPDATA%\Comilla\Models\onnx-en-v1`. Linux is not packaged.
 
 ## Version
 
