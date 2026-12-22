@@ -25,8 +25,9 @@ from pathlib import Path
 
 import numpy as np
 
-REPO = Path(__file__).resolve().parents[2]
-REGISTER = REPO / "docs" / "provenance-register.md"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from register import REGISTER, REPO, SAFE_ID, corpus_statuses, dataset_name, is_accepted  # noqa: E402
+
 
 # Values shared with MouthTracker.swift and Recording.swift. The tests compare the crop with Swift.
 REFERENCE = np.array([[102.07394306, 94.27230352], [156.36130542, 93.57815605],
@@ -47,7 +48,6 @@ LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0
 
 FIELDS = ("video_path", "transcript", "language", "speaker_id", "license", "provenance_id", "split")
 SPLITS = ("train", "val", "test")
-SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 class Skip(Exception):
@@ -55,21 +55,6 @@ class Skip(Exception):
 
 
 # --- provenance ---------------------------------------------------------------------------
-
-def corpus_statuses(register: Path) -> dict[str, str]:
-    """Dataset name -> status, from the tables under '## Corpora' only."""
-    statuses, inside, column = {}, False, None
-    for line in register.read_text(encoding="utf-8").splitlines():
-        if line.startswith("## "):
-            inside, column = line.startswith("## Corpora"), None
-        elif inside and line.startswith("|"):
-            cells = [c.strip().strip("*").strip() for c in line.strip().strip("|").split("|")]
-            if "Status" in cells:
-                column = cells.index("Status")
-            elif column is not None and len(cells) > column and set(cells[0]) - set("-: "):
-                statuses[cells[0]] = cells[column].replace("*", "")
-    return statuses
-
 
 def load_manifest(path: Path, register: Path) -> list[dict]:
     """Validates every row before any video is touched."""
@@ -86,7 +71,7 @@ def load_manifest(path: Path, register: Path) -> list[dict]:
         status = statuses.get(row["provenance_id"])
         if status is None:
             errors.append(f"line {number}: no Corpora row named {row['provenance_id']!r} in {register.name}")
-        elif status != "accepted" and not status.startswith("accepted ("):  # not "as audio source"
+        elif not is_accepted(status):
             errors.append(f"line {number}: {row['provenance_id']!r} is {status!r}, not accepted")
         if row["split"] not in SPLITS:
             errors.append(f"line {number}: split must be one of {', '.join(SPLITS)}")
@@ -104,12 +89,6 @@ def load_manifest(path: Path, register: Path) -> list[dict]:
     if not rows:
         raise SystemExit("manifest is empty")
     return rows
-
-
-def dataset_name(provenance_id: str) -> str:
-    """One output dataset per register row, so attribution stays separable."""
-    ascii_name = unicodedata.normalize("NFKD", provenance_id).encode("ascii", "ignore").decode()
-    return re.sub(r"[^a-z0-9]+", "-", ascii_name.lower()).strip("-")
 
 
 def normalise(text: str) -> str:
