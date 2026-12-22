@@ -10,6 +10,7 @@ Before changing direction, read the companion documents in `docs/`: `roadmap.md`
 swift test
 clang++ -std=c++20 -IEngine Tests/BeamTests.cpp -o .build/beam-tests && .build/beam-tests
 uv run --no-project --python 3.12 python -m unittest discover -s Tests -p 'test_*.py'
+uv run tools/vsr_data/test_vsr_data.py   # training-data tools; needs ffmpeg
 Scripts/build.sh            # .build/Comilla.app (macOS only)
 Scripts/dmg.sh              # local disk image
 ```
