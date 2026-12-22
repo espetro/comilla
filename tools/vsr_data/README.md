@@ -128,6 +128,21 @@ Training takes a random 88x88 crop from the 96x96 frame; validation and test tak
 
 The tests use a drawn face and random pixels. Before the first real training run, record one consented clip, run both the app's tracker and this tool on it, and compare the crops. That is the only way to size the Vision versus MediaPipe difference.
 
+## YouTube-Commons pilot fetch (issue #29)
+
+`youtube_fetch.py` implements the access path from `docs/research/2026-12-22-youtube-streaming-access.md`: a filtered JSONL of YouTube-Commons rows in, caption-track timings plus section downloads out, `crop_video.py` unchanged. It is a pilot tool — run it on a handful of videos, not a corpus.
+
+```bash
+# candidates.jsonl: one YouTube-Commons row per line (video_id, license,
+# transcription_language, original_language, channel_id, title are read)
+uv run tools/vsr_data/youtube_fetch.py candidates.jsonl WORK_DIR --max-videos 12
+uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.jsonl OUT_DIR
+```
+
+Per video it calls `yt-dlp` three times with jittered sleeps: `-J` for duration and caption-track availability, a subs-only caption download (`json3` preferred, `vtt` fallback), then `--download-sections "*start-end"` for the chosen window into `WORK_DIR/videos/`. Rows are skipped unless the `license` field says Creative Commons and both `original_language` and `transcription_language` equal `--lang` (the corpus mixes original and machine-translated transcripts with no explicit flag; `--allow-original-mismatch` relaxes this). Windows are continuous-speech caption spans padded 0.3 s, 5–14 s, one per video by default. The emitted `manifest.jsonl` carries `video_id` and `section` extra fields for provenance; `crop_video.py` ignores fields it does not know.
+
+Requirements: `yt-dlp` on PATH, `ffmpeg`/`ffprobe`, and a JavaScript runtime for yt-dlp (`deno` or `node`; without one the extractor misses formats). No cookies, no auth, public videos only. The network path is not covered by tests; `test_vsr_data.py` covers caption parsing, window selection and the license/language gates offline. Rate limits are real — the spike saw HTTP 429 on a second-language probe — so keep `--sleep` on and abort rather than retry-storm. Videos are the caller's to delete after cropping; the pilot keeps them under `WORK_DIR` on the external volume.
+
 ## M4 history exports
 
 `export_history.py`, `History.export` and the GPUI shell (`app-rs/src/export.rs`) write a versioned bundle (`schema_version` 1):
