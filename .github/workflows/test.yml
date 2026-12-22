@@ -43,6 +43,8 @@ jobs:
         run: |
           which ffmpeg || brew install ffmpeg
           uv run tools/vsr_data/test_vsr_data.py
+      - name: Prove the auto_avsr data contract
+        run: uv run tools/vsr_data/proof_auto_avsr.py
 
   app-rs:
     runs-on: macos-15
