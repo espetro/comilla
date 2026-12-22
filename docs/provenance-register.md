@@ -18,6 +18,24 @@ Policy (2026-12-23, from tiny-tts and restated in AGENTS.md rule 5): shipped cod
 | MediaPipe BlazeFace short range + Face Mesh V2 (via `face_landmarker.task` → ONNX) | Apache-2.0 model cards; trained on Google's own consented AR-app images | **accepted (M2.3 pick)** | closest match to Vision landmarks Comilla consumes (eyes, outerLips, innerLips → anchors + openness). Convert from official .task ourselves, pin hash; third-party ONNX ports are candidate-only (parity unverified). Recalibrate `openness` thresholds vs Vision. |
 | Other face models audited | see research doc Table 2 | mostly research-only/rejected | YuNet+biubug6 RetinaFace (WIDER FACE NC-ND), OpenSeeFace, 2D-FAN, dlib68: research-only. InsightFace SCRFD/RetinaFace: rejected (NC weights; HF mirrors don't relicense). Intel 35-point ADAS: candidate fallback (training data unstated). |
 
+## Synthetic-data generators (M3.2a audit DONE 2026-12-22 — docs/research/2026-12-22-lipsync-generator-audit.md)
+
+**No pretrained talking-head/lip-sync generator is accepted for Track B.** All strong checkpoints trained on LRS2/VoxCeleb/HDTF/VFHQ/CelebV-HQ or carry OpenRAIL++/Hunyuan/NC terms; OpenRAIL++-M explicitly counts synthetic-data-for-training as a Derivative; commercial APIs (HeyGen, Hedra, Sync) bar competitive use and/or grant vendors training rights over outputs.
+
+| Artifact | License chain | Status | Notes |
+|---|---|---|---|
+| MuseTalk code (Tencent Music) | MIT | accepted (retrain only) | training scripts released; weights research-only (HDTF+private data). Reusable if retrained on owned identities |
+| LatentSync code (ByteDance) | Apache-2.0 | accepted (retrain only, replace InsightFace) | weights OpenRAIL++ → outputs can't train other models. Stock pipeline's InsightFace weights are NC — must swap |
+| IP_LAP code | Apache-2.0 | accepted (retrain only) | LRS2-trained weights research-only |
+| FantasyTalking + Wan2.1-I2V | Apache-2.0 tags both; Wan training data undocumented | candidate | same posture as Japanese AV-HuBERT — do not plan around |
+| Wav2Lip, SadTalker, VideoReTalking, AniPortrait, EchoMimic, LivePortrait, hallo/hallo2, Diff2Lip, TalkLip, HunyuanVideo-Avatar, SkyReels, OmniHuman | NC/OpenRAIL/Hunyuan/community or undocumented | research-only or rejected | full table in research doc |
+| Driving audio: Mozilla Common Voice language sets | CC0 | accepted as driving audio | audio only, needs a face; validated split |
+| Kokoro-82M TTS | Apache-2.0 card; trained on permissive+CC-BY remainder | candidate → likely accepted (tolerated CC-BY case) | pin `misaki` G2P path (espeak-ng fallback is GPL); synthetic-from-closed-TTS training is a policy call |
+| MeloTTS | code MIT; checkpoint data undocumented | candidate | prefer retraining voice on Common Voice |
+| Piper engine | GPL-3.0 | rejected for engine | per-voice CC0/CC-BY may differ if driven by non-GPL code |
+| Identity sources: self-captured/commissioned talent | user-owned with written grant | accepted | the only clean source without per-file review; aligns with M4 flywheel |
+| Identity sources: Wikimedia Commons per-file CC0/CC-BY | per file | candidate | each file needs its own row; likeness rights ≠ CC grant |
+
 ## Corpora (audit in progress — M3.1 fills this table)
 
 | Dataset | Lang | License | Hours | Transcript provenance | Status | Notes |
