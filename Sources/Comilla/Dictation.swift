@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Carbon.HIToolbox
 import Observation
 
 enum SetupStep {
@@ -40,8 +41,11 @@ final class Dictation {
         self.sheet = sheet
     }
 
-    init(languages: [Language] = ModelFiles().languages) {
+    let history: History
+
+    init(languages: [Language] = ModelFiles().languages, history: History = History()) {
         self.languages = languages
+        self.history = history
         let preferred = UserDefaults.standard.string(forKey: "language")
         let selected = languages.first { $0.rawValue == preferred } ?? languages.first ?? .english
         language = selected
@@ -80,6 +84,9 @@ final class Dictation {
     @ObservationIgnored private var accessCheck: Task<Void, Never>?
     @ObservationIgnored private var recognizer: Recognizer?
     @ObservationIgnored private var target: TextTarget?
+    /// Both stay nil unless history was on when the dictation started.
+    @ObservationIgnored private var log: DictationLog?
+    @ObservationIgnored private var held: History.Entry?
     @ObservationIgnored private var lastPreview = -Double.infinity
     @ObservationIgnored private var lastFrame = ContinuousClock.now
     @ObservationIgnored private var lastFace = ContinuousClock.now
@@ -228,6 +235,11 @@ final class Dictation {
                 if field != nil { destination = app.localizedName ?? "text field" }
                 target = field
             }
+            // A preview is practice, and secure input can mean a password. Keep neither.
+            if history.enabled && !previewOnly && !IsSecureEventInputEnabled() {
+                log = DictationLog(language: language, modelVersion: modelVersion)
+                if target != nil { log?.destinationApp = app?.bundleIdentifier }
+            }
             let allowed = await requestCamera()
             guard !Task.isCancelled else { return }
             guard allowed else {
@@ -241,8 +253,11 @@ final class Dictation {
                 try Task.checkCancellation()
                 phase = .recording
                 watchCamera()
-                try await stream.run(onDraft: { self.draft = $0 }, onText: write)
+                try await stream.run(onDraft: { self.draft = $0 },
+                                     onReading: { self.log?.reading($0, final: $1) },
+                                     onText: write)
                 try Task.checkCancellation()
+                saveLog()
                 recognizer = nil
                 target = nil
                 phase = pending.isEmpty ? .inserted : .review
@@ -262,11 +277,31 @@ final class Dictation {
         }
     }
 
+    private var modelVersion: String {
+        // Never record the name of a custom model file.
+        let custom = ModelFiles().model(for: language).path.contains("/custom-")
+        let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        return "\(language.rawValue)-\(custom ? "custom" : "default")@\(app ?? "dev")"
+    }
+
+    private func saveLog() {
+        defer { log = nil }
+        guard let log, !transcript.isEmpty, !IsSecureEventInputEnabled() else { return }
+        let entry = log.save(to: history, text: transcript, held: !pending.isEmpty)
+        if !pending.isEmpty { held = entry }
+    }
+
+    private func insertFailure(hadField: Bool) -> History.InsertFailure {
+        if !AXIsProcessTrusted() { return .noAccess }
+        return hadField ? .rejected : .noField
+    }
+
     private func write(_ chunk: String, final: Bool) async -> Bool {
         var inserted = false
         if let target, AXIsProcessTrusted() { inserted = await target.insert(chunk) }
         guard !Task.isCancelled else { return false }
         if !inserted {
+            if !previewOnly { log?.failed(insertFailure(hadField: target != nil)) }
             // Never follow a change of focus. Refine unwritten words until the
             // pause, then keep just that suffix for an explicit retry.
             target = nil
@@ -290,9 +325,15 @@ final class Dictation {
             guard !Task.isCancelled, !pending.isEmpty else { return }
             guard AXIsProcessTrusted(), await field?.insert(pending) == true else {
                 guard !Task.isCancelled else { return }
+                if held != nil { history.insertFailed(insertFailure(hadField: field != nil)) }
                 phase = .problem("Choose an editable field")
                 return
             }
+            // Review cannot edit held words yet, so both texts are the same.
+            if let held {
+                history.inserted(held, held: pending, reviewed: pending, app: app.bundleIdentifier)
+            }
+            held = nil
             pending = ""
             destination = app.localizedName
             phase = .inserted
@@ -347,6 +388,7 @@ final class Dictation {
         timer?.cancel()
         preview = nil
         phase = .reading
+        log?.stop()
         recognizer?.finish()
         Task { await camera.stop() }
     }
@@ -371,6 +413,8 @@ final class Dictation {
         pending = ""
         destination = nil
         target = nil
+        log = nil
+        held = nil
     }
 
     func clear() {
