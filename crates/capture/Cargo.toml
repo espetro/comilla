@@ -25,6 +25,17 @@ objc2-core-media = "0.3"
 objc2-core-video = "0.3"
 objc2-foundation = "0.3"
 
+# Live camera off macOS: Media Foundation on Windows, V4L2 on Linux, frames
+# delivered through a callback thread. `output-threaded` gives the bounded
+# channel + clean shutdown. `decoding` (MJPEG via mozjpeg-sys) stays off: it is
+# a C dependency we cannot verify cross-compiling, and <=720p cameras expose
+# uncompressed YUYV/NV12 anyway.
+[target.'cfg(target_os = "windows")'.dependencies]
+nokhwa = { version = "=0.10.11", default-features = false, features = ["input-msmf", "output-threaded"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nokhwa = { version = "=0.10.11", default-features = false, features = ["input-v4l", "output-threaded"] }
+
 [dev-dependencies]
 png = "0.17"
 
