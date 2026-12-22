@@ -67,6 +67,18 @@ def _print_run(result) -> None:
     if result.threshold is not None:
         limit = "max" if result.value <= result.threshold else "above max"
         print(f"threshold:    {result.threshold:.4f} ({limit})")
+    extras = result.record or {}
+    if extras.get("argmax_agreement") is not None:
+        print(f"argmax:       {extras['argmax_agreement']:.4f} over {extras.get('argmax_clips', 0)} clip(s)")
+    if extras.get("window_latency_ms"):
+        print(f"onnx windows: {extras['window_latency_ms']}")
+    if extras.get("compare_window_latency_ms"):
+        print(f"mlx windows:  {extras['compare_window_latency_ms']}")
+    if extras.get("greedy_wer_delta") is not None:
+        print(
+            f"greedy WER:   onnx {extras.get('greedy_wer')}  mlx {extras.get('compare_greedy_wer')}  "
+            f"delta {extras['greedy_wer_delta']}"
+        )
     print(f"verdict:      {result.verdict}")
     for failure in result.failures:
         print(f"failure:      {failure}", file=sys.stderr)

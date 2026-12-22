@@ -9,7 +9,11 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{ensure, Context, Result};
-use ort::{environment::Environment, session::Session, value::Tensor};
+use ort::{
+    environment::Environment,
+    session::{builder::AutoDevicePolicy, Session},
+    value::TensorRef,
+};
 
 use crate::ctc::{self, BeamDecode, Search};
 
@@ -45,7 +49,14 @@ impl Decoder {
     /// `tokens` the matching `tokens.json`.
     pub fn load(model: &Path, tokens: &Path) -> Result<Self> {
         let env = environment()?;
+        // CPU only. ort 2.0's default auto-device policy on macOS registers
+        // CoreML, which runs this int8 graph as all-blank CTC. The graph was
+        // gated against onnxruntime's CPU EP (ops/onnx/regress.py).
         let session = Session::builder(&env)?
+            .with_auto_device(AutoDevicePolicy::PreferCPU)
+            .map_err(ort::Error::<()>::from)?
+            .with_execution_providers([ort::ep::CPU::default().build()])
+            .map_err(ort::Error::<()>::from)?
             .with_intra_threads(1)
             .map_err(ort::Error::<()>::from)?
             .commit_from_file(model)
@@ -81,12 +92,13 @@ impl Decoder {
             video.len()
         );
         ensure!(frames > 0 && frames <= 500, "frames must be in 1..=500");
-        let input = Tensor::from_array(([1usize, 1, frames, SIDE, SIDE], video.to_vec()))?;
+        let input = TensorRef::from_array_view(([1usize, 1, frames, SIDE, SIDE], video))?;
         let outputs = self
             .session
             .run(ort::inputs!["video" => input])
             .context("running the encoder")?;
-        let (shape, data) = outputs[self.output.as_str()]
+        let value = outputs.get(self.output.as_str()).unwrap_or(&outputs[0]);
+        let (shape, data) = value
             .try_extract_tensor::<f32>()
             .context("extracting log_probs")?;
         ensure!(

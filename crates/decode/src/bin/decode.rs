@@ -8,11 +8,16 @@
 //! `(x / 255 - 0.421) / 0.165`, the same contract the Swift engine feeds MLX.
 //! This is the backend shape the eval harness expects (`docs/eval-plan.md`:
 //! the model runs as a subprocess).
+//!
+//! `--eval` keeps the transcript on stdout and writes one `COMILLA_EVAL {…}`
+//! line on stderr (argmax, encode latency, T=37/73/151 window times).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
+use comilla_decode::ctc;
 use comilla_decode::session::{Decoder, SIDE};
 
 struct Args {
@@ -22,6 +27,7 @@ struct Args {
     mode: String,
     phrases: Option<PathBuf>,
     ids: bool,
+    eval: bool,
     width: usize,
 }
 
@@ -33,6 +39,7 @@ fn parse_args() -> Result<Args> {
         mode: "beam".to_string(),
         phrases: None,
         ids: false,
+        eval: false,
         width: 0,
     };
     let mut it = std::env::args().skip(1);
@@ -47,6 +54,7 @@ fn parse_args() -> Result<Args> {
             "--phrases" => args.phrases = Some(PathBuf::from(value("--phrases")?)),
             "--width" => args.width = value("--width")?.parse().context("--width is not a number")?,
             "--ids" => args.ids = true,
+            "--eval" => args.eval = true,
             "-h" | "--help" => {
                 println!(
                     "{}",
@@ -85,7 +93,13 @@ fn main() -> Result<ExitCode> {
         .collect();
 
     let mut decoder = Decoder::load(&args.model, &args.tokens)?;
+    let encode_started = Instant::now();
     let log_probs = decoder.log_probs(&video, frames)?;
+    let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
+
+    if args.eval {
+        write_eval_sidecar(&mut decoder, &video, frames, &log_probs, encode_ms)?;
+    }
 
     match args.mode.as_str() {
         "greedy" => {
@@ -144,4 +158,43 @@ fn main() -> Result<ExitCode> {
         other => bail!("unknown mode {other} (greedy, beam, phrase)"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// One JSON line on stderr for the eval harness. Stdout stays a transcript.
+fn write_eval_sidecar(
+    decoder: &mut Decoder,
+    video: &[f32],
+    frames: usize,
+    log_probs: &[f32],
+    encode_ms: f64,
+) -> Result<()> {
+    let vocab = decoder.tokens.len();
+    let argmax = ctc::argmax_ids(log_probs, frames, vocab);
+    let greedy = decoder.greedy_text(log_probs, frames);
+    let mut window = serde_json::Map::new();
+    for t in [37usize, 73, 151] {
+        if frames >= t {
+            let prefix = &video[..t * SIDE * SIDE];
+            let started = Instant::now();
+            decoder
+                .log_probs(prefix, t)
+                .with_context(|| format!("encode window T={t}"))?;
+            window.insert(
+                t.to_string(),
+                serde_json::json!((started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0),
+            );
+        }
+    }
+    let payload = serde_json::json!({
+        "runtime": "onnx",
+        "research_only": true,
+        "frames": frames,
+        "encode_ms": (encode_ms * 10.0).round() / 10.0,
+        "argmax": argmax,
+        "greedy_text": greedy,
+        "window_latency_ms": window,
+        "empty": greedy.trim().is_empty(),
+    });
+    eprintln!("COMILLA_EVAL {payload}");
+    Ok(())
 }

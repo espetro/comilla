@@ -6,3 +6,5 @@ __pycache__/
 *.pyc
 dist/
 pilot_out/
+eval/datasets/onnx-parity/clips/
+eval/datasets/onnx-parity/models/
