@@ -7,7 +7,7 @@ Turns a video plus its transcript into the layout auto_avsr trains on. Used by M
 ```bash
 uv run tools/vsr_data/crop_video.py manifest.jsonl OUT_DIR
 uv run tools/vsr_data/crop_video.py manifest.jsonl OUT_DIR --spm-model vocab.model --units vocab_units.txt
-uv run tools/vsr_data/export_history.py --history "$HOME/Library/Application Support/Comilla/history.jsonl" --out rows.jsonl
+uv run tools/vsr_data/export_history.py --history "$HOME/Library/Application Support/Comilla/history.jsonl" --out DIR
 uv run tools/vsr_data/test_vsr_data.py
 ```
 
@@ -81,21 +81,36 @@ The tests use a drawn face and random pixels. Before the first real training run
 
 ## M4 history exports
 
-`export_history.py` reads `history.jsonl` and writes the rows history can fill. It never changes the history file, refuses to overwrite its output, and writes it readable by the owner only. The output contains private dictation text.
+`export_history.py` and `History.export` write a versioned bundle (`schema_version` 1):
 
-| Manifest field | From history |
+```
+DIR/
+  manifest.json       schema_version, counts, date range, consent flags, research-only provenance
+  entries.jsonl       timestamp, language, original, corrected, latency_ms, model_id, crop_status
+  labels/train.csv    auto_avsr layout (`dataset,rel_path,input_length,token_id_str`); empty today
+```
+
+The command never changes the history file, refuses if `DIR` already exists, and writes the files readable by the owner only. The output contains private dictation text. Keep it on this Mac and out of git. The Swift API (`History.export`) also refuses when Record history is off, even if a leftover `history.jsonl` is still on disk.
+
+| Entry field | From history |
 |---|---|
-| `transcript` | `final_text` with `corrections` applied |
+| `original` | `final_text` |
+| `corrected` | `final_text` with `corrections` applied, or null |
+| `transcript` | the corrected text if any, else `original` |
 | `language` | `language` |
+| `model_id` | `model_version` |
+| `latency_ms` | `latency_ms` (decode latency, not utterance length) |
+| `duration_ms` | **null** (no video) |
 | `license` | `user-owned` |
 | `provenance_id` | the user-captured row in the register |
 | `speaker_id` | not recorded; `--speaker-id` |
 | `split` | not recorded; assign later |
-| `video_path` | **not available** |
+| `video_path` | **null** |
+| `crop_status` | `no_crops` |
 
-Each row also carries `history_id`, `ts`, `model_version`, `missing_fields` and `label_source`.
+`manifest.json` labels the checkpoint provenance `research-only` and `trainable: false`. Consent flags record that history was on, that video capture is not offered, and that the bundle is local-only.
 
-**No exported row is trainable today.** History stores no video, by design. Filling `video_path` needs a separate video capture feature with its own opt-in consent, which does not exist and is not part of this tool. The converter rejects these rows twice over: no video, and the register row is still `candidate`.
+**No exported row is trainable today.** History stores no video, by design. Every entry is flagged `no_crops`. `labels/train.csv` is written in the auto_avsr layout so a later crop step can fill it, and it has zero rows until that exists. Filling `video_path` needs a separate video capture feature with its own opt-in consent, which is not in this tool. The converter would reject these rows twice over: no video, and the register row is still `candidate`.
 
 `label_source` matters. `model_output` means nobody checked the text: it is output from the current research-only model, and must not be used as a training label for a permissive model. `user_corrected` means the user edited the held words. Review cannot edit text yet, so expect every row to say `model_output`. Even a corrected row is only checked where the user changed something.
 
