@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Subscription, relative, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     ObjectFit, Render, RenderImage, SharedString, StyledImage, StatefulInteractiveElement, Styled, Window, div, img, px, rgb, rgba,
 };
 
@@ -25,6 +26,8 @@ pub struct DashboardView {
     pub model_focus: FocusHandle,
     pub settings_draft: Option<SettingsDraft>,
     pub phrases_draft: Option<PhrasesDraft>,
+    /// The editor for held words, alive while there are any.
+    pub review_editor: Option<(Entity<TextareaState>, Subscription)>,
     on_sync_shortcuts: Box<dyn Fn(&mut App)>,
     on_quit: Box<dyn Fn(&mut App)>,
 }
@@ -43,6 +46,7 @@ impl DashboardView {
             model_focus: cx.focus_handle(),
             settings_draft: None,
             phrases_draft: None,
+            review_editor: None,
             on_sync_shortcuts: Box::new(on_sync_shortcuts),
             on_quit: Box::new(on_quit),
         }
@@ -88,6 +92,36 @@ impl DashboardView {
             cx.notify();
         });
         cx.notify();
+    }
+
+    /// Keeps the review editor in step with the held words. Typing in it goes
+    /// straight to the state, so Insert from the tray or HUD sends the edit.
+    fn sync_review_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = {
+            let s = self.state.read(cx);
+            (s.holding_for_insert() && !s.phase.is_active()).then(|| s.pending.clone())
+        };
+        let Some(pending) = pending else {
+            self.review_editor = None;
+            return;
+        };
+        if let Some((editor, _)) = &self.review_editor {
+            if editor.read(cx).value() != pending.as_str() {
+                editor.update(cx, |ed, cx| ed.set_value(pending, window, cx));
+            }
+            return;
+        }
+        let editor = cx.new(|cx| TextareaState::new(window, cx).default_value(pending));
+        let subscription = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = editor.read(cx).value().to_string();
+                this.state.update(cx, |st, cx| {
+                    st.revise_pending(text);
+                    cx.notify();
+                });
+            }
+        });
+        self.review_editor = Some((editor, subscription));
     }
 
     pub fn sync_shortcuts(&self, cx: &mut App) {
@@ -197,7 +231,7 @@ impl DashboardView {
         let p = palette(cx);
         let s = self.state.read(cx);
         let can_cfg = s.can_configure();
-        let can_preview = can_cfg && !s.camera_blocked() && s.pending.is_empty();
+        let can_preview = can_cfg && !s.camera_blocked() && !s.holding_for_insert();
         let active = s.phase.is_active();
         div()
             .id("options-menu")
@@ -301,7 +335,7 @@ impl DashboardView {
     }
 
     fn render_viewfinder(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (phase, has_result, active, status, hint, seconds, has_preview, camera_blocked, transcript, draft, pending, preview) = {
+        let (phase, has_result, active, status, hint, seconds, has_preview, camera_blocked, transcript, draft, holding, preview) = {
             let s = self.state.read(cx);
             (
                 s.phase.clone(),
@@ -314,7 +348,7 @@ impl DashboardView {
                 s.camera_blocked(),
                 s.transcript.clone(),
                 s.draft.clone(),
-                s.pending.clone(),
+                s.holding_for_insert(),
                 s.preview.clone(),
             )
         };
@@ -345,14 +379,13 @@ impl DashboardView {
                 .child("Finishing…")
                 .into_any_element(),
             _ if has_result => {
-                let is_pending = !pending.is_empty();
                 div()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
                     .text_color(rgb(CORAL))
                     .child(ui_icon(
-                        if is_pending {
+                        if holding {
                             icons::CURSOR
                         } else {
                             icons::CHECK_CIRCLE
@@ -382,6 +415,7 @@ impl DashboardView {
         } else if has_result {
             div()
                 .id("vf-clear")
+                .debug_selector(|| "vf-clear".into())
                 .px(px(6.0))
                 .py(px(2.0))
                 .rounded(px(6.0))
@@ -420,15 +454,37 @@ impl DashboardView {
         };
 
         let body: AnyElement = if has_result {
-            let text = if pending.is_empty() {
-                transcript
-            } else {
-                pending.clone()
-            };
-            let sub = if pending.is_empty() {
-                "Check the text in your field."
-            } else {
+            let sub = if holding {
                 "These words have not been typed yet."
+            } else {
+                "Check the text in your field."
+            };
+            let words: AnyElement = match &self.review_editor {
+                Some((editor, _)) => div()
+                    .id("vf-review")
+                    .debug_selector(|| "review-editor".into())
+                    .flex_1()
+                    .min_h(px(0.0))
+                    // The editor pads its own text; line it up with the caption.
+                    .mx(px(-12.0))
+                    .child(
+                        Textarea::new(editor)
+                            .appearance(false)
+                            .h(relative(1.0))
+                            .aria_label("Transcript")
+                            .text_size(px(20.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(px(27.0))
+                            .text_color(rgb(WHITE)),
+                    )
+                    .into_any_element(),
+                None => div()
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .line_height(px(27.0))
+                    .text_color(rgb(WHITE))
+                    .child(SharedString::from(transcript))
+                    .into_any_element(),
             };
             div()
                 .flex()
@@ -439,14 +495,7 @@ impl DashboardView {
                 .pt(px(47.0))
                 .pb(px(16.0))
                 .gap(px(10.0))
-                .child(
-                    div()
-                        .text_size(px(20.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .line_height(px(27.0))
-                        .text_color(rgb(WHITE))
-                        .child(SharedString::from(text)),
-                )
+                .child(words)
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -927,7 +976,8 @@ pub fn render_stub_camera_preview(width: f32, height: f32, radius: f32) -> impl 
 }
 
 impl Render for DashboardView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_review_editor(window, cx);
         let p = palette(cx);
         let (setup, sheet, model_setup) = {
             let s = self.state.read(cx);
