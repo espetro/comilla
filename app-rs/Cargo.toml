@@ -37,3 +37,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSString",
     "NSURL",
 ] }
+
+[dev-dependencies]
+# Headless `TestAppContext` for view tests; no window reaches the screen.
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }
