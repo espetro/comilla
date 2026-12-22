@@ -45,7 +45,7 @@ The two MediaPipe models (face detector and landmarks) are built into the binary
 
 ## Camera preview
 
-The camera step of setup, the floating bar and the dashboard show a small mirrored picture of the feed while the camera is on. It is a copy of the frames the lip crops are cut from, scaled to 320 pixels wide on the capture thread and held in memory only. Setup turns the camera on only once access is granted, and off when you leave the step or close the window. The stub backends draw a placeholder instead.
+The camera step of setup, the floating bar and the dashboard show what the model reads: the 88x88 grayscale mouth crop, mirrored, as the Swift app does. It goes away 320 ms after the face is lost, is polled every 40 ms and is held in memory only. Setup turns the camera on only once access is granted, and off when you leave the step or close the window. The stub backends draw a placeholder instead. The face models are loaded at launch, and again for the next session when the camera turns off, so starting the camera does not wait for them unless it is used right after launch.
 
 ## Permissions
 

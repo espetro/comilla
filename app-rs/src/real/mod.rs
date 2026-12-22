@@ -8,6 +8,7 @@ mod inserter;
 mod preview;
 mod recognizer;
 mod segment;
+mod warm;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -263,7 +264,7 @@ mod tests {
         let mut store = LocalStore::in_memory();
         store.data.completed_setup = true;
         let capture = ThreadedCapture::new(
-            Arc::new(move |_| {
+            Arc::new(move || {
                 anyhow::ensure!(camera_opens, "no camera");
                 Ok(Box::new(Camera {
                     speech: Some(frames(0, 40, true)),
@@ -329,7 +330,7 @@ mod tests {
         let mut store = LocalStore::in_memory();
         store.data.completed_setup = true;
         let capture = ThreadedCapture::new(
-            Arc::new(move |_| {
+            Arc::new(move || {
                 let mut speech = frames(0, 60, true);
                 let rest = speech.split_off(20);
                 let mut bursts = VecDeque::from([speech]);

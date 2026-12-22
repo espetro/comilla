@@ -5,17 +5,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use comilla_capture::{CaptureSource as FrameStream, FaceState, Pipeline, Update};
-
-use super::preview::PreviewSlot;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-use super::preview::Tap;
+use comilla_capture::{FrameSource, Processor, camera::Camera};
+
+use super::preview::{Preview, PreviewSlot};
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use super::warm;
 use crate::backends::{CameraAccess, CaptureSource, MouthFrameMeta, PreviewFrame};
 
-/// Opens a stream on the capture thread, so the stream need not be `Send`. A camera stream
-/// fills the preview slot.
-type Open = dyn Fn(PreviewSlot) -> anyhow::Result<Box<dyn FrameStream>> + Send + Sync;
+/// Opens a stream on the capture thread, so the stream need not be `Send`.
+type Open = dyn Fn() -> anyhow::Result<Box<dyn FrameStream>> + Send + Sync;
 
 /// What a finished or running stream has produced, readable while the source is boxed.
 #[derive(Clone, Default)]
@@ -34,8 +36,11 @@ impl Progress {
     }
 }
 
+/// An update, and whether there is a preview picture as of it.
+type Seen = Result<Option<(Update, bool)>, String>;
+
 struct Running {
-    updates: Receiver<Result<Option<Update>, String>>,
+    updates: Receiver<Seen>,
     stop: Arc<AtomicBool>,
     preview: PreviewSlot,
     thread: JoinHandle<()>,
@@ -51,6 +56,7 @@ pub struct ThreadedCapture {
     progress: Progress,
     seq: u64,
     face_visible: bool,
+    pictured: bool,
 }
 
 impl ThreadedCapture {
@@ -64,6 +70,7 @@ impl ThreadedCapture {
             progress: Progress::default(),
             seq: 0,
             face_visible: false,
+            pictured: false,
         }
     }
 }
@@ -87,11 +94,12 @@ impl CaptureSource for ThreadedCapture {
         self.progress.crops.store(0, Ordering::Relaxed);
         self.progress.ended.store(false, Ordering::Relaxed);
         self.face_visible = false;
+        self.pictured = false;
         let stop = Arc::new(AtomicBool::new(false));
         let (send, updates) = channel();
         let (open, stopped) = (self.open.clone(), stop.clone());
         let preview = PreviewSlot::default();
-        let slot = preview.clone();
+        let mut pictures = Preview::new(preview.clone());
         let previous = self.stopping.take();
         let thread = std::thread::Builder::new()
             .name("comilla-capture".into())
@@ -103,7 +111,9 @@ impl CaptureSource for ThreadedCapture {
                 if stopped.load(Ordering::Relaxed) {
                     return;
                 }
-                let mut stream = match open(slot) {
+                let started = Instant::now();
+                let mut first_picture = true;
+                let mut stream = match open() {
                     Ok(stream) => stream,
                     Err(err) => {
                         let _ = send.send(Err(format!("{err:#}")));
@@ -112,7 +122,22 @@ impl CaptureSource for ThreadedCapture {
                 };
                 // Dropping the stream on the way out turns the camera off.
                 while !stopped.load(Ordering::Relaxed) {
-                    let update = stream.next_update().map_err(|err| format!("{err:#}"));
+                    let update = stream
+                        .next_update()
+                        .map(|update| {
+                            update.map(|update| {
+                                let pictured = pictures.observe(&update);
+                                if pictured
+                                    && !update.frames.is_empty()
+                                    && std::mem::take(&mut first_picture)
+                                {
+                                    let ms = started.elapsed().as_millis();
+                                    eprintln!("capture: first mouth crop after {ms} ms");
+                                }
+                                (update, pictured)
+                            })
+                        })
+                        .map_err(|err| format!("{err:#}"));
                     let last = !matches!(update, Ok(Some(_)));
                     if send.send(update).is_err() || last {
                         break;
@@ -147,7 +172,8 @@ impl CaptureSource for ThreadedCapture {
         let mut news = false;
         loop {
             match running.updates.try_recv() {
-                Ok(Ok(Some(update))) => {
+                Ok(Ok(Some((update, pictured)))) => {
+                    self.pictured = pictured;
                     self.face_visible = update.state == FaceState::Detected;
                     meta.frames.extend(update.frames);
                 }
@@ -172,6 +198,7 @@ impl CaptureSource for ThreadedCapture {
         self.seq += 1;
         meta.seq = self.seq;
         meta.face_visible = self.face_visible;
+        meta.tracking_lost = !self.pictured;
         Some(meta)
     }
 }
@@ -185,7 +212,7 @@ impl Drop for ThreadedCapture {
 /// A recording, decoded by `ffmpeg` on PATH. For the `--transcribe` check.
 pub fn file(video: PathBuf) -> (ThreadedCapture, Progress) {
     let source = ThreadedCapture::new(
-        Arc::new(move |_| {
+        Arc::new(move || {
             let file = comilla_capture::video::VideoFile::open(&video)?;
             Ok(Box::new(Pipeline::new(file)?) as Box<dyn FrameStream>)
         }),
@@ -196,13 +223,40 @@ pub fn file(video: PathBuf) -> (ThreadedCapture, Progress) {
     (source, progress)
 }
 
+/// The camera through the models that were loaded ahead. Dropping it turns the camera off and
+/// loads the models for the next one.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+struct Live {
+    camera: Camera,
+    processor: Processor,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+impl FrameStream for Live {
+    fn next_update(&mut self) -> anyhow::Result<Option<Update>> {
+        match self.camera.next_frame()? {
+            Some((time, image)) => self.processor.process(time, &image).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+impl Drop for Live {
+    fn drop(&mut self) {
+        warm::PROCESSOR.load();
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub fn camera() -> ThreadedCapture {
+    warm::PROCESSOR.load();
     ThreadedCapture::new(
-        Arc::new(|preview| {
-            let camera = comilla_capture::camera::Camera::start()?;
-            let tapped = Tap::new(camera, preview);
-            Ok(Box::new(Pipeline::new(tapped)?) as Box<dyn FrameStream>)
+        Arc::new(|| {
+            // The camera first: if it cannot open, the loaded models are kept.
+            let camera = Camera::start()?;
+            let processor = warm::PROCESSOR.take()?;
+            Ok(Box::new(Live { camera, processor }) as Box<dyn FrameStream>)
         }),
         camera_access,
         request_camera_access,
@@ -298,7 +352,7 @@ mod tests {
 
     #[test]
     fn frames_and_face_state_cross_the_thread() {
-        let mut source = source(Arc::new(|_| {
+        let mut source = source(Arc::new(|| {
             // Popped from the back.
             Ok(Box::new(Fake(vec![
                 Ok(update(FaceState::Detected, 3)),
@@ -310,6 +364,26 @@ mod tests {
         assert_eq!(drain(&mut source), (5, true, None));
         source.stop();
         assert_eq!(source.next_frame(), None);
+    }
+
+    #[test]
+    fn the_picture_and_its_loss_cross_the_thread() {
+        let mut source = source(Arc::new(|| {
+            let lost = |timestamp| Update {
+                timestamp,
+                ..update(FaceState::TrackingLost, 0)
+            };
+            // Popped from the back.
+            Ok(Box::new(Fake(vec![
+                Ok(lost(1.0)),
+                Ok(update(FaceState::Detected, 1)),
+            ])) as Box<dyn FrameStream>)
+        }));
+        source.start().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let meta = source.next_frame().unwrap();
+        assert!(meta.tracking_lost && !meta.face_visible);
+        assert_eq!(source.preview_frame(), None);
     }
 
     #[test]
@@ -329,7 +403,7 @@ mod tests {
 
         let open_now = Arc::new(AtomicUsize::new(0));
         let count = open_now.clone();
-        let mut source = source(Arc::new(move |_| {
+        let mut source = source(Arc::new(move || {
             anyhow::ensure!(count.fetch_add(1, Ordering::SeqCst) == 0, "two sessions");
             Ok(Box::new(Held(count.clone())) as Box<dyn FrameStream>)
         }));
@@ -347,8 +421,54 @@ mod tests {
 
     #[test]
     fn a_stream_that_cannot_open_reports_why() {
-        let mut source = source(Arc::new(|_| Err(anyhow::anyhow!("no camera"))));
+        let mut source = source(Arc::new(|| Err(anyhow::anyhow!("no camera"))));
         source.start().unwrap();
         assert_eq!(drain(&mut source).2.as_deref(), Some("Camera: no camera"));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod probe {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    #[ignore = "turns the camera on"]
+    fn time_to_first_preview() {
+        for run in 1..=5 {
+            let mut source = camera();
+            // The first click comes some time after launch.
+            if run % 2 == 0 {
+                warm::PROCESSOR.finish();
+                warm::PROCESSOR.load();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            let start = Instant::now();
+            source.start().unwrap();
+            let mut first = None;
+            let mut previews = 0;
+            while first.is_none_or(|at: Duration| start.elapsed() - at < Duration::from_secs(8))
+                && start.elapsed() < Duration::from_secs(60)
+            {
+                std::thread::sleep(Duration::from_millis(40));
+                if let Some(meta) = source.next_frame() {
+                    assert_eq!(meta.error, None);
+                }
+                if source.preview_frame().is_some() {
+                    previews += u32::from(first.is_some());
+                    first.get_or_insert(start.elapsed());
+                }
+            }
+            eprintln!(
+                "run {run}: warm {}, first preview {first:?}, then {previews} previews in 8 s",
+                run % 2 == 0
+            );
+            source.stop();
+            if let Some(thread) = source.stopping.take() {
+                let _ = thread.join();
+            }
+        }
+        warm::PROCESSOR.finish();
     }
 }
