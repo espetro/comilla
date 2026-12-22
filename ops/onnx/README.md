@@ -36,6 +36,7 @@ Python 3.11, with `uv`:
     uv run python regress.py          # PyTorch against both graphs, with the gates
     uv run python export_decoder.py   # the FP32 attention-decoder step graph, checked
     uv run python bench_decoder.py    # decoder step latency + beam-search composition check
+    uv run python expose_memory.py    # add a `memory` output to an existing encoder graph
 
 Everything lands in `COMILLA_ONNX_DIR` (default `~/.cache/comilla-onnx`): the downloads, the
 upstream checkout, the checkpoint, the two graphs and the reports. Set the variable to put it on
@@ -98,6 +99,12 @@ agreement, like the encoder export. The report lands in `export_decoder.json`.
 
 There is no RNN-LM export because there is no RNN-LM: the checkpoint holds no LM tensors and
 the pinned upstream tree has no LM implementation (see `docs/decisions.md`, M1.1 verdict).
+
+**expose_memory.py** adds a `memory` output (`[1, T, 768]`, `encoder.after_norm`)
+to an existing encoder+CTC graph by inserting an Identity node. CTC `log_probs`
+do not change. Hybrid beam in `crates/decode` needs this tensor; re-exporting
+and re-quantizing is not required. The default output is
+`encoder_ctc.int8.with_memory.onnx` next to the int8 graph.
 
 **bench_decoder.py** measures `decoder_step.onnx` in onnxruntime on CPU and verifies it
 composes with CTC beam scores. Part one times single steps across batch sizes (1 = draft

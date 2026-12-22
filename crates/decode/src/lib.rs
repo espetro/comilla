@@ -1,11 +1,11 @@
-//! CTC decode for Comilla: greedy and beam search over ONNX Runtime logits.
+//! CTC and hybrid decode for Comilla, over ONNX Runtime logits.
 //!
-//! [`ctc`] is the decoder core: a line-for-line port of `Engine/Beam.h` plus
-//! the frame-paced beam driver that replaces the autoregressive loop in
-//! `Engine/main.cpp` (the attention decoder is not part of the ONNX export).
-//! [`session`] wraps the encoder+CTC ONNX graph from `ops/onnx/`.
+//! [`ctc`] ports `Engine/Beam.h` and the CTC-only beam. [`hybrid`] ports the
+//! `Engine/main.cpp` loop that scores `0.9 · decoder_step + 0.1 · CTC prefix`.
+//! [`session`] wraps the encoder+CTC graph and, optionally, `decoder_step.onnx`.
 //!
 //! See README.md for the I/O contract.
 
 pub mod ctc;
+pub mod hybrid;
 pub mod session;

@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.92"
 license = "MIT"
 publish = false
-description = "CTC decode for Comilla: greedy and beam over ONNX Runtime logits, ported from Engine/Beam.h."
+description = "CTC and hybrid decode for Comilla over ONNX Runtime, ported from Engine/Beam.h and Engine/main.cpp."
 repository = "https://github.com/espetro/comilla"
 readme = "README.md"
 

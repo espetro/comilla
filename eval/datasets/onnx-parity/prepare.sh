@@ -36,6 +36,28 @@ link_model "$onnx_dir/encoder_ctc.int8.onnx" encoder_ctc.int8.onnx
 if [[ ! -e $here/models/encoder_ctc.int8.onnx ]]; then
     link_model "$spike/lipread_ctc_comilla.int8.onnx" encoder_ctc.int8.onnx
 fi
+
+# Hybrid beam needs encoder memory [1, T, 768] as a second graph output.
+# expose_memory.py adds an Identity of after_norm; log_probs are unchanged.
+repo=$(cd "$here/../../.." && pwd)
+encoder_src=
+if [[ -f $onnx_dir/encoder_ctc.int8.onnx ]]; then
+    encoder_src=$onnx_dir/encoder_ctc.int8.onnx
+elif [[ -f $spike/lipread_ctc_comilla.int8.onnx ]]; then
+    encoder_src=$spike/lipread_ctc_comilla.int8.onnx
+fi
+if [[ -n $encoder_src ]]; then
+    with_memory=$onnx_dir/encoder_ctc.int8.with_memory.onnx
+    if [[ ! -f $with_memory ]]; then
+        (cd "$repo/ops/onnx" && uv run python expose_memory.py --in "$encoder_src" --out "$with_memory")
+    fi
+    link_model "$with_memory" encoder_ctc.int8.with_memory.onnx
+fi
+if [[ -f $HOME/.cache/comilla-onnx/decoder_step.onnx ]]; then
+    link_model "$HOME/.cache/comilla-onnx/decoder_step.onnx" decoder_step.onnx
+fi
+link_model "$onnx_dir/decoder_step.onnx" decoder_step.onnx
+
 link_model "$onnx_dir/tokens.json" tokens.json
 if [[ ! -e $here/models/tokens.json ]]; then
     link_model "$spike/tokens.json" tokens.json

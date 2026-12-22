@@ -1,22 +1,18 @@
 //! CTC decode, ported from `Engine/Beam.h` and the decode loop in `Engine/main.cpp`.
 //!
 //! The C++ engine is a hybrid: an autoregressive decoder scores each expansion
-//! (`model.step`) and the CTC matrix only scores the alignment of the token
-//! sequence (`Search::paths`, weight 0.1). The ONNX export carries the encoder
-//! and the CTC head only — the attention decoder and the language model stay
-//! server-side (roadmap M1.1) — so this module decodes from the CTC log-probs
-//! alone. Everything that is a pure function of the CTC matrix keeps the C++
-//! semantics exactly: `log_add`, the blank/symbol path split, `finish`,
-//! `boost`, `match` and the text rule in `Engine/main.cpp`.
+//! (`model.step`) and the CTC matrix scores the alignment of the token
+//! sequence (`Search::paths`, weight 0.1). This module is the CTC half:
+//! everything that is a pure function of the CTC matrix keeps the C++
+//! semantics exactly (`log_add`, the blank/symbol path split, `finish`,
+//! `boost`, `match` and the text rule in `Engine/main.cpp`). The hybrid loop
+//! that calls `decoder_step` lives in [`crate::hybrid`].
 //!
-//! What changes is the search driver. `Engine/main.cpp` extends every beam once
-//! per decoder step; with no decoder there is no per-step distribution, so
-//! [`beam_decode`] walks the frames instead: at each frame every live
-//! hypothesis may stay (emit blank) or take one of the frame's top tokens.
-//! Hypotheses are ranked by the same quantity `Beam.h` tracks — the CTC
-//! forward probability of the token sequence — restricted to the frames
-//! consumed so far (`paths[t + 1].total()`), which keeps partial scores
-//! comparable across hypotheses of different lengths.
+//! [`beam_decode`] is the CTC-only driver, paced by frames because it has no
+//! per-step decoder distribution. It remains `--mode beam`. At each frame every
+//! live hypothesis may stay (emit blank) or take one of the frame's top tokens.
+//! Hypotheses are ranked by the CTC forward of the token sequence over the
+//! frames consumed so far (`paths[t + 1].total()`).
 //!
 //! The personalization bonus is accepted and applied the way `Beam.h` intends
 //! (it can nudge the ranking but is capped per token), folded into the ranking

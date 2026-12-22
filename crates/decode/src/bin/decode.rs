@@ -1,7 +1,8 @@
 //! Command-line decoder: raw 88x88 mouth crops in, text out.
 //!
 //!     comilla-decode --model encoder_ctc.int8.onnx --tokens tokens.json \
-//!         --input crops.u8 [--mode greedy|beam|phrase] [--phrases phrases.txt] [--ids]
+//!         --input crops.u8 [--mode greedy|beam|hybrid|phrase] \
+//!         [--decoder decoder_step.onnx] [--phrases phrases.txt] [--ids]
 //!
 //! `crops.u8` is the `MouthFrame.gray` stream written back to back: 7744 bytes
 //! per frame, no header. Frames are normalised here as
@@ -10,7 +11,8 @@
 //! the model runs as a subprocess).
 //!
 //! `--eval` keeps the transcript on stdout and writes one `COMILLA_EVAL {…}`
-//! line on stderr (argmax, encode latency, T=37/73/151 window times).
+//! line on stderr (argmax, encode latency, T=37/73/151 window times). Hybrid
+//! mode also reports `decode_ms`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,6 +25,7 @@ use comilla_decode::session::{Decoder, SIDE};
 struct Args {
     model: PathBuf,
     tokens: PathBuf,
+    decoder: Option<PathBuf>,
     input: PathBuf,
     mode: String,
     phrases: Option<PathBuf>,
@@ -35,6 +38,7 @@ fn parse_args() -> Result<Args> {
     let mut args = Args {
         model: PathBuf::new(),
         tokens: PathBuf::new(),
+        decoder: None,
         input: PathBuf::new(),
         mode: "beam".to_string(),
         phrases: None,
@@ -49,6 +53,7 @@ fn parse_args() -> Result<Args> {
         match flag.as_str() {
             "--model" => args.model = PathBuf::from(value("--model")?),
             "--tokens" => args.tokens = PathBuf::from(value("--tokens")?),
+            "--decoder" => args.decoder = Some(PathBuf::from(value("--decoder")?)),
             "--input" => args.input = PathBuf::from(value("--input")?),
             "--mode" => args.mode = value("--mode")?,
             "--phrases" => args.phrases = Some(PathBuf::from(value("--phrases")?)),
@@ -93,44 +98,66 @@ fn main() -> Result<ExitCode> {
         .collect();
 
     let mut decoder = Decoder::load(&args.model, &args.tokens)?;
-    let encode_started = Instant::now();
-    let log_probs = decoder.log_probs(&video, frames)?;
-    let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
-
-    if args.eval {
-        write_eval_sidecar(&mut decoder, &video, frames, &log_probs, encode_ms)?;
+    if let Some(path) = &args.decoder {
+        decoder.attach_decoder(path)?;
     }
+    let encode_started = Instant::now();
+    let encoded = decoder.encode(&video, frames)?;
+    let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
+    let log_probs = encoded.log_probs;
+    let memory = encoded.memory;
 
-    match args.mode.as_str() {
+    let mut decode_ms = None;
+    let text_or_ids = match args.mode.as_str() {
         "greedy" => {
             let ids = decoder.greedy(&log_probs, frames);
             if args.ids {
-                println!("{}", ids.iter().map(i32::to_string).collect::<Vec<_>>().join(" "));
+                ids.iter().map(i32::to_string).collect::<Vec<_>>().join(" ")
             } else {
-                println!("{}", decoder.greedy_text(&log_probs, frames));
+                decoder.greedy_text(&log_probs, frames)
             }
         }
         "beam" => {
             let decode = decoder.beam(&log_probs, frames, args.width);
             if args.ids {
-                println!(
-                    "{}",
-                    decode
-                        .ids
-                        .iter()
-                        .map(i32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                );
+                decode
+                    .ids
+                    .iter()
+                    .map(i32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
             } else {
-                println!(
-                    "{}",
-                    comilla_decode::ctc::render(
-                        &decoder.tokens,
-                        &decode.ids,
-                        decoder.tokens.len() as i32 - 1
-                    )
-                );
+                comilla_decode::ctc::render(
+                    &decoder.tokens,
+                    &decode.ids,
+                    decoder.tokens.len() as i32 - 1,
+                )
+            }
+        }
+        "hybrid" => {
+            let memory = memory.as_ref().context(
+                "hybrid mode needs encoder memory: run ops/onnx/expose_memory.py on the encoder graph",
+            )?;
+            anyhow::ensure!(
+                decoder.has_decoder(),
+                "hybrid mode needs --decoder decoder_step.onnx"
+            );
+            let started = Instant::now();
+            let decode = decoder.hybrid(&log_probs, frames, args.width, memory)?;
+            decode_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+            if args.ids {
+                decode
+                    .ids
+                    .iter()
+                    .map(i32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                comilla_decode::ctc::render(
+                    &decoder.tokens,
+                    &decode.ids,
+                    decoder.tokens.len() as i32 - 1,
+                )
             }
         }
         "phrase" => {
@@ -153,10 +180,23 @@ fn main() -> Result<ExitCode> {
                 phrases.push(ids);
             }
             anyhow::ensure!(!phrases.is_empty(), "no phrases given");
-            println!("{}", decoder.match_phrase(&log_probs, frames, &phrases));
+            decoder.match_phrase(&log_probs, frames, &phrases).to_string()
         }
-        other => bail!("unknown mode {other} (greedy, beam, phrase)"),
+        other => bail!("unknown mode {other} (greedy, beam, hybrid, phrase)"),
+    };
+
+    if args.eval {
+        write_eval_sidecar(
+            &mut decoder,
+            &video,
+            frames,
+            &log_probs,
+            encode_ms,
+            decode_ms,
+            &args.mode,
+        )?;
     }
+    println!("{text_or_ids}");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -167,6 +207,8 @@ fn write_eval_sidecar(
     frames: usize,
     log_probs: &[f32],
     encode_ms: f64,
+    decode_ms: Option<f64>,
+    mode: &str,
 ) -> Result<()> {
     let vocab = decoder.tokens.len();
     let argmax = ctc::argmax_ids(log_probs, frames, vocab);
@@ -185,7 +227,7 @@ fn write_eval_sidecar(
             );
         }
     }
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "runtime": "onnx",
         "research_only": true,
         "frames": frames,
@@ -194,7 +236,11 @@ fn write_eval_sidecar(
         "greedy_text": greedy,
         "window_latency_ms": window,
         "empty": greedy.trim().is_empty(),
+        "mode": mode,
     });
+    if let Some(ms) = decode_ms {
+        payload["decode_ms"] = serde_json::json!((ms * 10.0).round() / 10.0);
+    }
     eprintln!("COMILLA_EVAL {payload}");
     Ok(())
 }

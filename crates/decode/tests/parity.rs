@@ -11,6 +11,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use comilla_decode::ctc::{self, Search};
+use comilla_decode::hybrid::{self, StubDecoder};
 
 fn beamref() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
@@ -147,6 +148,23 @@ fn check_case(name: &str, ctc: &[f32], frames: usize, vocab: usize) {
             parse_ids(&expected),
             decode.ids,
             "{name}: beam ids differ (width {width})"
+        );
+    }
+
+    for width_arg in [None, Some("3"), Some("9")] {
+        let mut args = vec!["hybrid"];
+        if let Some(w) = width_arg {
+            args.push(w);
+        }
+        let expected = run_beamref(&args, &input);
+        let width = width_arg.map_or_else(|| ctc::default_width(vocab), |w| w.parse().unwrap());
+        let search = Search::new(ctc, frames, vocab);
+        let mut decoder = StubDecoder::new(vocab);
+        let decode = hybrid::beam_decode(&search, width, &mut decoder).expect("hybrid decode");
+        assert_eq!(
+            parse_ids(&expected),
+            decode.ids,
+            "{name}: hybrid ids differ (width {width})"
         );
     }
 }

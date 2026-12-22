@@ -89,7 +89,7 @@ A `command` backend is an executable plus arguments. `{clip}` is replaced by the
 
 Clips may be video (`mp4`, `mov`, `webm`, `mkv`, `avi`) or pre-cropped mouth frames (`.gray`, 88x88 uint8, concatenated). The M1.4 suite uses `.gray` so capture is not in the comparison.
 
-A command backend may also write one stderr line `COMILLA_EVAL {…}` with JSON keys `argmax` (per-frame CTC ids), `encode_ms`, `window_latency_ms` (T=37/73/151), and `greedy_text`. The harness records those as extra columns. For a parity suite it computes mean frame argmax agreement and `greedy_wer_delta`. A clip whose reference text is empty is scored for those extras and kept out of corpus WER.
+A command backend may also write one stderr line `COMILLA_EVAL {…}` with JSON keys `argmax` (per-frame CTC ids), `encode_ms`, `decode_ms` (hybrid loop), `window_latency_ms` (T=37/73/151), and `greedy_text`. The harness records those as extra columns. For a parity suite it computes mean frame argmax agreement and `greedy_wer_delta`. A clip whose reference text is empty is scored for those extras and kept out of corpus WER.
 
 The backend is a separate process on purpose. The harness imports no torch, no onnxruntime and no numpy, so it runs anywhere with a Python interpreter and it always scores the shipped binary rather than a Python re-implementation of it.
 
