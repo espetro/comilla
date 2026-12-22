@@ -10,7 +10,7 @@ The Swift app talks to the bundled `lipread` helper over a private stdin/stdout 
 | stdout | One UTF-8 text line per window, terminated by `\n`. That line is the transcript, or a decimal phrase index in `--phrases` mode. The app must not parse it as anything else. |
 | stderr | Diagnostics only. The app copies this into a bounded ring for logs. It never joins the transcript path. |
 
-`--pack` and `--import` do not use this pipe. They take paths on argv and return.
+`--pack`, `--import` and `--eval` do not use this pipe. They take paths on argv and return. `--eval <model> <crops.gray>` is the M1.4 harness entry: one transcript line on stdout and one `COMILLA_EVAL` JSON line on stderr.
 
 ## Header
 

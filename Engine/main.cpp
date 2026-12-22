@@ -2,6 +2,9 @@
 #include "Beam.h"
 #include "Bonus.h"
 #include "Protocol.h"
+#include <chrono>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 
@@ -75,6 +78,103 @@ static string decode(Model& model, const std::vector<uint8_t>& pixels, const Phr
     }
     return text;
 }
+
+static string greedyCtc(const mlx::core::array& ctc, const std::vector<string>& vocabulary) {
+    int frames = ctc.shape(0), size = ctc.shape(1), eos = size - 1;
+    const float* data = ctc.data<float>();
+    string text;
+    int previous = -1;
+    for (int t = 0; t < frames; ++t) {
+        const float* row = data + t * size;
+        int best = 0;
+        for (int v = 1; v < size; ++v)
+            if (row[v] > row[best]) best = v;
+        if (best != previous && best > 0 && best < eos) {
+            auto& token = vocabulary.at(best);
+            if (token == "<space>") text += " ";
+            else if (token.starts_with("▁")) text += " " + token.substr(string("▁").size());
+            else text += token;
+        }
+        previous = best;
+    }
+    return text;
+}
+
+static void jsonEscape(std::ostream& out, const string& text) {
+    out << '"';
+    for (unsigned char c : text) {
+        if (c == '"' || c == '\\') out << '\\' << c;
+        else if (c == '\n') out << "\\n";
+        else out << c;
+    }
+    out << '"';
+}
+
+static int evalFile(const string& modelPath, const string& cropPath) {
+    Model model(modelPath);
+    std::ifstream in(cropPath, std::ios::binary);
+    if (!in) throw std::runtime_error("could not read " + cropPath);
+    in.seekg(0, std::ios::end);
+    auto bytes = static_cast<size_t>(in.tellg());
+    in.seekg(0);
+    if (bytes == 0 || bytes % (kMouthSide * kMouthSide) != 0)
+        throw std::runtime_error("input is not a whole number of 88x88 frames");
+    int frames = int(bytes / (kMouthSide * kMouthSide));
+    if (frames > int(kMaxFrames)) frames = int(kMaxFrames);
+    std::vector<uint8_t> pixels(size_t(frames) * kMouthSide * kMouthSide);
+    if (!in.read(reinterpret_cast<char*>(pixels.data()), pixels.size()))
+        throw std::runtime_error("short read of " + cropPath);
+
+    auto encodeMs = [&](int n) {
+        std::vector<uint8_t> prefix(pixels.begin(), pixels.begin() + n * kMouthSide * kMouthSide);
+        auto started = std::chrono::steady_clock::now();
+        auto ctc = model.encode(prefix, false);
+        mlx::core::eval(ctc);
+        auto elapsed = std::chrono::steady_clock::now() - started;
+        return std::chrono::duration<double, std::milli>(elapsed).count();
+    };
+
+    auto started = std::chrono::steady_clock::now();
+    auto ctc = model.encode(pixels, false);
+    mlx::core::eval(ctc);
+    double encode_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+    int size = ctc.shape(1);
+    const float* data = ctc.data<float>();
+    std::vector<int> argmax(frames);
+    for (int t = 0; t < frames; ++t) {
+        const float* row = data + t * size;
+        int best = 0;
+        for (int v = 1; v < size; ++v)
+            if (row[v] > row[best]) best = v;
+        argmax[t] = best;
+    }
+    string greedy = greedyCtc(ctc, model.vocabulary);
+    string text = decode(model, pixels, {}, {}, false);
+
+    std::cerr << "COMILLA_EVAL {\"runtime\":\"mlx\",\"research_only\":true,\"frames\":" << frames
+              << ",\"encode_ms\":" << std::fixed << std::setprecision(1) << encode_ms
+              << ",\"argmax\":[";
+    for (int t = 0; t < frames; ++t) {
+        if (t) std::cerr << ',';
+        std::cerr << argmax[t];
+    }
+    std::cerr << "],\"greedy_text\":";
+    jsonEscape(std::cerr, greedy);
+    std::cerr << ",\"window_latency_ms\":{";
+    bool first = true;
+    for (int t : {37, 73, 151}) {
+        if (frames < t) continue;
+        if (!first) std::cerr << ',';
+        first = false;
+        std::cerr << '"' << t << "\":" << std::fixed << std::setprecision(1) << encodeMs(t);
+    }
+    std::cerr << "},\"empty\":" << (greedy.find_first_not_of(" \t") == string::npos ? "true" : "false")
+              << "}\n";
+    std::cout << text << std::endl;
+    return 0;
+}
 } // namespace lip
 
 // Read one or more sequences of 88x88 grayscale mouth crops from a private pipe.
@@ -89,6 +189,9 @@ int main(int argc, char** argv) {
         if (argc == 5 && std::string(argv[1]) == "--import") {
             lip::pack(argv[2], argv[3], argv[4]);
             return 0;
+        }
+        if (argc == 4 && std::string(argv[1]) == "--eval") {
+            return lip::evalFile(argv[2], argv[3]);
         }
         if (argc != 2 && !(argc == 3 && (std::string(argv[2]) == "--phrases" ||
                                          std::string(argv[2]) == "--bonus"))) return 2;
