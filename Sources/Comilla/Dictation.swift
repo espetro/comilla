@@ -87,8 +87,15 @@ final class Dictation {
     private(set) var transcript = ""
     private(set) var draft = ""
     private(set) var pending = ""
+    /// Held words as the model produced them. Review edits `pending` only.
+    private var originalHeld = ""
     private(set) var destination: String?
     private(set) var previewOnly = false
+    /// True while untyped words are waiting for insert or discard.
+    var holdingForInsert: Bool { !originalHeld.isEmpty }
+    var pendingInsertable: Bool {
+        !pending.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     var chooseField: () -> Void = {}
     var changed: () -> Void = {}
     var openWindow: () -> Void = {}
@@ -159,9 +166,9 @@ final class Dictation {
         if setup == .practice || (setup == .camera && gainedCamera) {
             setup = next
         } else if (setup == .typing || setup == .repair) && gainedTyping {
-            setup = pending.isEmpty ? next : nil
+            setup = pending.isEmpty && !holdingForInsert ? next : nil
         }
-        if gainedTyping && !pending.isEmpty { changed() }
+        if gainedTyping && (!pending.isEmpty || holdingForInsert) { changed() }
     }
 
     @discardableResult
@@ -219,8 +226,11 @@ final class Dictation {
         case .recording: return (previewOnly ? "Stop preview" : "Stop dictation", "stop.fill", stop)
         case .reading: return ("Finishing…", nil, {})
         default:
-            if !pending.isEmpty && hasAccess {
-                return ("Insert in a field…", "text.cursor", insertPending)
+            if holdingForInsert {
+                if hasAccess {
+                    return ("Insert in a field…", "text.cursor", insertPending)
+                }
+                return ("Enable direct typing", "text.cursor", { self.showSetup(.typing) })
             }
             if cameraAccess != .authorized && pending.isEmpty {
                 return ("Set up camera", "video", { self.showSetup(.camera) })
@@ -228,7 +238,7 @@ final class Dictation {
             if !hasAccess { return ("Enable direct typing", "text.cursor", { self.showSetup(.typing) }) }
             return ("Start dictation", nil, {
                 // A menu click can leave another app's field in focus.
-                guard self.canConfigure, self.pending.isEmpty else { return }
+                guard self.canConfigure, !self.holdingForInsert else { return }
                 if fromMenuBar, self.externalApp != nil { self.toggle() }
                 else { self.startFromWindow() }
             })
@@ -243,8 +253,14 @@ final class Dictation {
     }
 
     func previewCamera() {
-        guard !phase.active, sheet == nil, pending.isEmpty else { return }
+        guard !phase.active, sheet == nil, pending.isEmpty, !holdingForInsert else { return }
         start(previewOnly: true)
+    }
+
+    /// Replace held words during review. Ignored unless words are waiting to insert.
+    func revisePending(_ text: String) {
+        guard holdingForInsert, !phase.active else { return }
+        pending = text
     }
 
     private var externalApp: NSRunningApplication? {
@@ -298,7 +314,12 @@ final class Dictation {
                 saveLog()
                 recognizer = nil
                 target = nil
-                phase = pending.isEmpty ? .inserted : .review
+                if pending.isEmpty {
+                    phase = .inserted
+                } else {
+                    originalHeld = pending
+                    phase = .review
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 let message = switch error {
@@ -361,7 +382,7 @@ final class Dictation {
     }
 
     func insertPending() {
-        guard !phase.active, !pending.isEmpty else { return }
+        guard !phase.active, pendingInsertable else { return }
         refreshAccess()
         guard hasAccess else { showSetup(.typing); return }
         guard let app = externalApp else { chooseField(); return }
@@ -369,21 +390,45 @@ final class Dictation {
         phase = .reading
         work = Task {
             let field = await TextTarget.capture(in: app.processIdentifier)
-            guard !Task.isCancelled, !pending.isEmpty else { return }
+            guard !Task.isCancelled, pendingInsertable else { return }
             guard AXIsProcessTrusted(), await field?.insert(pending) == true else {
                 guard !Task.isCancelled else { return }
                 if held != nil { history.insertFailed(insertFailure(hadField: field != nil)) }
                 phase = .problem("Choose an editable field")
                 return
             }
-            // Review cannot edit held words yet, so both texts are the same.
-            if let held {
-                history.inserted(held, held: pending, reviewed: pending, app: app.bundleIdentifier)
-            }
-            held = nil
-            pending = ""
-            destination = app.localizedName
-            phase = .inserted
+            finishHeldInsert(app: app.bundleIdentifier, name: app.localizedName)
+        }
+    }
+
+    /// Completes a successful insert of held words. The field receives `pending`
+    /// (the edited text). History records `from` = original held words, `to` =
+    /// the edited text when they differ.
+    func finishHeldInsert(app: String? = nil, name: String? = nil) {
+        guard holdingForInsert else { return }
+        if originalHeld != pending, let range = transcript.range(of: originalHeld, options: .backwards) {
+            transcript.replaceSubrange(range, with: pending)
+        }
+        if let held {
+            history.inserted(held, held: originalHeld, reviewed: pending, app: app)
+        }
+        held = nil
+        originalHeld = ""
+        pending = ""
+        destination = name
+        phase = .inserted
+    }
+
+    /// Same state as a finished dictation whose words were not typed.
+    func enterReview(holding text: String, transcript: String? = nil) {
+        reset()
+        self.transcript = transcript ?? text
+        pending = text
+        originalHeld = text
+        phase = .review
+        if history.enabled {
+            let log = DictationLog(language: language, modelVersion: modelVersion)
+            held = log.save(to: history, text: self.transcript, held: true)
         }
     }
 
@@ -448,7 +493,11 @@ final class Dictation {
         target = nil
         preview = nil
         draft = ""
-        if reason == .idle { reset() }
+        if reason == .idle {
+            reset()
+        } else if !pending.isEmpty, originalHeld.isEmpty {
+            originalHeld = pending
+        }
         phase = reason
         Task { await camera.stop() }
     }
@@ -458,6 +507,7 @@ final class Dictation {
         draft = ""
         previewOnly = false
         pending = ""
+        originalHeld = ""
         destination = nil
         target = nil
         log = nil

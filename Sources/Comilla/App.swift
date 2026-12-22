@@ -89,7 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) {
-        if state.phase.active || state.phase == .waiting || !state.pending.isEmpty { updateStatus() }
+        if state.phase.active || state.phase == .waiting || state.holdingForInsert { updateStatus() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
