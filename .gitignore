@@ -12,3 +12,15 @@ eval/datasets/vsr-eval-grid/clips/
 eval/datasets/vsr-eval-grid/models/
 eval/datasets/vsr-eval-grid-mediapipe/clips/
 eval/datasets/vsr-eval-grid-mediapipe/models/
+eval/datasets/ablate-mp-trim2/clips/
+eval/datasets/ablate-mp-trim2/models/
+eval/datasets/ablate-mp-trim1/clips/
+eval/datasets/ablate-mp-trim1/models/
+eval/datasets/ablate-mp-bright/clips/
+eval/datasets/ablate-mp-bright/models/
+eval/datasets/ablate-mp-shiftx/clips/
+eval/datasets/ablate-mp-shiftx/models/
+eval/datasets/ablate-mp-shifty/clips/
+eval/datasets/ablate-mp-shifty/models/
+eval/datasets/ablate-mp-shifty-up/clips/
+eval/datasets/ablate-mp-shifty-up/models/
