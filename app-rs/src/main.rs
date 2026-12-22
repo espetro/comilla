@@ -300,12 +300,12 @@ fn main() {
             // The preview is polled faster than the shell, so it moves as the crops arrive.
             let preview_state = state.clone();
             cx.spawn(async move |cx| {
+                let mut wait = Duration::from_millis(40);
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(40))
-                        .await;
+                    cx.background_executor().timer(wait).await;
                     cx.update(|cx| {
                         preview_state.update(cx, |st, cx| {
+                            wait = st.preview_poll();
                             if st.pump_preview() {
                                 cx.notify();
                             }

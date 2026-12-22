@@ -151,6 +151,7 @@ mod tests {
                     FaceState::Detected
                 },
                 frames: speech.unwrap_or_default(),
+                crop: None,
                 anchors: None,
             }))
         }
@@ -222,6 +223,7 @@ mod tests {
                 timestamp: 0.0,
                 state: FaceState::Detected,
                 frames: speech.unwrap_or_default(),
+                crop: None,
                 anchors: None,
             }))
         }

@@ -326,6 +326,7 @@ mod tests {
                 };
                 frames
             ],
+            crop: None,
             anchors: None,
         }
     }

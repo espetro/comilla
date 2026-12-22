@@ -874,7 +874,18 @@ impl DictationState {
 
     /// Picks up a new picture, more often than `tick` runs. Returns true when there was one.
     pub fn pump_preview(&mut self) -> bool {
-        (self.setup_preview || self.phase == Phase::Recording) && self.take_preview()
+        self.previewing() && self.take_preview()
+    }
+
+    /// How long to wait before the next [`pump_preview`](Self::pump_preview). While a picture is
+    /// on screen the poll is well under a 30 fps frame interval, so crops are shown as they come
+    /// instead of bunching on a slower timer.
+    pub fn preview_poll(&self) -> Duration {
+        Duration::from_millis(if self.previewing() { 16 } else { 40 })
+    }
+
+    fn previewing(&self) -> bool {
+        self.setup_preview || self.phase == Phase::Recording
     }
 
     fn take_preview(&mut self) -> bool {

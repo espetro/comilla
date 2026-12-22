@@ -1,6 +1,8 @@
 //! BlazeFace short range plus Face Mesh V2 in ONNX Runtime, wired like MediaPipe's graph.
 
 
+use std::time::Instant;
+
 use anyhow::{ensure, Result};
 use ort::{environment::Environment, session::Session, value::Tensor};
 use sha2::{Digest, Sha256};
@@ -71,6 +73,10 @@ pub struct Landmarker {
     mesh: Session,
     /// Face crop for the next frame, from the previous frame's landmarks.
     tracked: Option<Roi>,
+    faces_us: u64,
+    mesh_us: u64,
+    mesh_sample_us: u64,
+    mesh_infer_us: u64,
 }
 
 fn session(env: &Environment, model: &[u8], expected: &str) -> Result<Session> {
@@ -90,6 +96,10 @@ fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x.clamp(-100.0, 100.0)).exp())
 }
 
+fn elapsed_us(start: Instant) -> u64 {
+    start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+}
+
 impl Landmarker {
     pub fn new() -> Result<Self> {
         let env = comilla_ort_env::environment()?;
@@ -97,17 +107,45 @@ impl Landmarker {
             detector: session(&env, DETECTOR, DETECTOR_SHA256)?,
             mesh: session(&env, MESH, MESH_SHA256)?,
             tracked: None,
+            faces_us: 0,
+            mesh_us: 0,
+            mesh_sample_us: 0,
+            mesh_infer_us: 0,
         })
+    }
+
+    pub(crate) fn last_faces_us(&self) -> u64 {
+        self.faces_us
+    }
+
+    pub(crate) fn last_mesh_us(&self) -> u64 {
+        self.mesh_us
+    }
+
+    pub(crate) fn last_mesh_sample_us(&self) -> u64 {
+        self.mesh_sample_us
+    }
+
+    pub(crate) fn last_mesh_infer_us(&self) -> u64 {
+        self.mesh_infer_us
     }
 
     /// The mesh for the only face in view. `None` when there is no face or more than one,
     /// like the Swift path's `results.count == 1`.
     pub fn detect(&mut self, image: &Image) -> Result<Option<Vec<Point>>> {
+        let started = Instant::now();
         let detections = self.faces(image)?;
+        self.faces_us = elapsed_us(started);
         if detections.len() > 1 {
             self.tracked = None;
+            self.mesh_us = 0;
+            self.mesh_sample_us = 0;
+            self.mesh_infer_us = 0;
             return Ok(None);
         }
+        self.mesh_sample_us = 0;
+        self.mesh_infer_us = 0;
+        let meshed = Instant::now();
         let mut points = None;
         if let Some(roi) = self.tracked {
             points = self.landmarks(image, roi)?;
@@ -124,6 +162,7 @@ impl Landmarker {
                 points = self.landmarks(image, roi)?;
             }
         }
+        self.mesh_us = elapsed_us(meshed);
         self.tracked = points.as_deref().map(roi_from_landmarks);
         Ok(points)
     }
@@ -184,6 +223,7 @@ impl Landmarker {
 
     fn landmarks(&mut self, image: &Image, roi: Roi) -> Result<Option<Vec<Point>>> {
         let side = MESH_SIDE as f64;
+        let sampled = Instant::now();
         let mut input = vec![0f32; MESH_SIDE * MESH_SIDE * 3];
         for row in 0..MESH_SIDE {
             for column in 0..MESH_SIDE {
@@ -197,8 +237,11 @@ impl Landmarker {
                 }
             }
         }
+        self.mesh_sample_us += elapsed_us(sampled);
+        let inferred = Instant::now();
         let input = Tensor::from_array(([1usize, MESH_SIDE, MESH_SIDE, 3], input))?;
         let outputs = self.mesh.run(ort::inputs!["input_12" => input])?;
+        self.mesh_infer_us += elapsed_us(inferred);
         let (_, raw) = outputs["Identity"].try_extract_tensor::<f32>()?;
         let (_, presence) = outputs["Identity_1"].try_extract_tensor::<f32>()?;
         ensure!(
