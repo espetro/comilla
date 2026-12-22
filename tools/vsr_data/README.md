@@ -49,6 +49,8 @@ Transcripts are uppercased and lose punctuation except apostrophes. Accented let
 
 `labels/*.csv` is written only with `--spm-model` and `--units`. There is no default vocabulary: the roadmap (M3.6) wants a new one built from accepted text, and auto_avsr's `unigram5000` is presumed to come from research corpora. auto_avsr's `TextTransform` hardcodes `unigram5000`, so a training run must point it at the same two files. Then use `OUT_DIR` as `root_dir` and pass `train.csv`, `val.csv` and `test.csv` as the label files.
 
+The M3.4a pilot (`python -m training.pilot`, `ops/training-pilot.md`) does not read this output yet. It looks for one dataset named `comilla`, with `comilla_video_seg16s/` folders and `labels/comilla_train_transcript_lengths_seg16s.csv`, and its reader only opens its own synthetic smoke crops, not MP4. Its contract also says 88x88 crops, where this tool stores 96x96 and leaves the 88x88 crop to the loader. Settle both when the real auto_avsr recipe lands.
+
 A clip is skipped when fewer than 90% of its frames show exactly one face (`--min-coverage`), when the face is lost for 0.32 s or more, or when it runs past 600 frames (`--max-frames`). The converter does not split clips, because it cannot split a transcript.
 
 ## Crop spec and parity with Comilla
