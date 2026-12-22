@@ -107,5 +107,32 @@ low resolution: on 360x288 (median IOD ~47 px vs ~64 px) every region's
 (~1.9% IOD). That is still inside the ±4 px slack of the random 88x88 crop
 augmentation training already applies, and the bias sign/magnitude varies
 with source resolution, so no constant correction is fitted — same reasoning
-as the first study. The eval-harness recognition check on both crop sets
-remains the real gate before the first training run.
+as the first study.
+
+The eval-harness recognition check ran 2026-12-22 on all 40 GRID clips
+(`vsr-eval-grid` Vision crops vs `vsr-eval-grid-mediapipe` MediaPipe crops,
+same references and backends): MediaPipe crops scored 5.8–7.5 WER points worse
+on the MLX and ONNX backends, so "crops transfer" does not fully hold at
+recognition level — see `docs/decisions.md` for the numbers and the options
+this leaves before the first training run.
+
+## Exporting eval-contract crops
+
+`export_eval_crops.sh` turns a directory of source videos into `.gray` clips
+in the eval contract (concatenated 88x88 uint8 frames at 25 fps) through the
+MediaPipe path — the same `capture-landmarks` output the shipping app's crop
+geometry uses:
+
+```bash
+# build the tool once
+cd crates/capture && ~/.forge/bin/forge build --release
+
+# one .gray per video, named after the video stem
+tools/offset-study/export_eval_crops.sh /path/to/videos out/eval-clips
+```
+
+Used for the `vsr-eval-grid-mediapipe` eval suite: the 40 GRID `.mpg` clips
+under `/Volumes/Sandisk/agents/tmp/comilla-grid/mpg/` were exported this way
+and scored against the same references as `vsr-eval-grid` (whose clips are
+the Vision/`MouthTracker` path). Per-clip landmarks and diagnostics stay in
+the per-clip output dirs; only `crops.gray` enters the eval set.

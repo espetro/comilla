@@ -526,5 +526,24 @@ class GridEvalSetTests(unittest.TestCase):
         self.assertEqual(speakers, {"s1", "s2", "s4", "s29"})
 
 
+class MediaPipeGridEvalSetTests(unittest.TestCase):
+    def test_manifest_mirrors_the_vision_grid_suite(self):
+        suite = suites.load_manifest(EVAL_DIR / "suites" / "vsr-eval-grid-mediapipe.json")
+        vision = suites.load_manifest(EVAL_DIR / "suites" / "vsr-eval-grid.json")
+        self.assertEqual(suite.id, "vsr-eval-grid-mediapipe")
+        self.assertEqual(suite.kind, vision.kind)
+        self.assertEqual(suite.provenance_status, vision.provenance_status)
+        self.assertEqual(suite.lang, vision.lang)
+        self.assertEqual(suite.thresholds, vision.thresholds)
+        self.assertIsNotNone(suite.compare)
+        self.assertEqual(suite.compare.describe(), vision.compare.describe())
+        # Same references, different clip directory: only the crop path differs.
+        vision_rows = suites.load_reference_rows(vision.references)
+        mp_rows = suites.load_reference_rows(suite.references)
+        self.assertEqual(vision_rows, mp_rows)
+        self.assertNotEqual(suite.clips_dir, vision.clips_dir)
+        self.assertTrue(suite.clips_dir.parent.name.endswith("mediapipe"))
+
+
 if __name__ == "__main__":
     unittest.main()
