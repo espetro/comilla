@@ -8,6 +8,9 @@ Turns a video plus its transcript into the layout auto_avsr trains on. Used by M
 uv run tools/vsr_data/crop_video.py manifest.jsonl OUT_DIR
 uv run tools/vsr_data/crop_video.py manifest.jsonl OUT_DIR --spm-model vocab.model --units vocab_units.txt
 uv run tools/vsr_data/export_history.py --history "$HOME/Library/Application Support/Comilla/history.jsonl" --out DIR
+uv run tools/vsr_data/to_auto_avsr.py convert EXPORT_DIR OUT_ROOT
+uv run tools/vsr_data/to_auto_avsr.py verify OUT_ROOT
+uv run tools/vsr_data/proof_auto_avsr.py
 uv run tools/vsr_data/test_vsr_data.py
 ```
 
@@ -49,9 +52,55 @@ Transcripts are uppercased and lose punctuation except apostrophes. Accented let
 
 `labels/*.csv` is written only with `--spm-model` and `--units`. There is no default vocabulary: the roadmap (M3.6) wants a new one built from accepted text, and auto_avsr's `unigram5000` is presumed to come from research corpora. auto_avsr's `TextTransform` hardcodes `unigram5000`, so a training run must point it at the same two files. Then use `OUT_DIR` as `root_dir` and pass `train.csv`, `val.csv` and `test.csv` as the label files.
 
-The M3.4a pilot (`python -m training.pilot`, `ops/training-pilot.md`) does not read this output yet. It looks for one dataset named `comilla`, with `comilla_video_seg16s/` folders and `labels/comilla_train_transcript_lengths_seg16s.csv`, and its reader only opens its own synthetic smoke crops, not MP4. Its contract also says 88x88 crops, where this tool stores 96x96 and leaves the 88x88 crop to the loader. Settle both when the real auto_avsr recipe lands.
+The M3.4a pilot (`python -m training.pilot`, `ops/training-pilot.md`) reads this output after `to_auto_avsr.py convert` renames the folders to the upstream names. Its reader also opens its own synthetic smoke crops, not MP4 pixels; the crop contract now says 96x96 stored and 88x88 at read time, the same as upstream.
 
 A clip is skipped when fewer than 90% of its frames show exactly one face (`--min-coverage`), when the face is lost for 0.32 s or more, or when it runs past 600 frames (`--max-frames`). The converter does not split clips, because it cannot split a transcript.
+
+## auto_avsr training tree (M3.4)
+
+`to_auto_avsr.py` converts an export bundle into the tree upstream's `train.py` reads. Upstream is `mpc001/auto_avsr` at pin `182b62837773ab01052d4ac21ef1d2203ea7d267` (Apache-2.0).
+
+```
+EXPORT_DIR/                                  OUT_ROOT/
+  <dataset>/<dataset>_video/<clip>.mp4   ->    <dataset>/<dataset>_video_seg16s/<clip>.mp4
+  <dataset>/<dataset>_text/<clip>.txt    ->    <dataset>/<dataset>_text_seg16s/<clip>.txt
+  labels/<split>.csv                     ->    labels/<dataset>_<split>_transcript_lengths_seg16s.csv
+```
+
+Field mapping, one row per label line:
+
+| auto_avsr field | Comes from | Upstream citation |
+|---|---|---|
+| `dataset` | the export's dataset directory name | `datamodule/av_dataset.py:56` |
+| `rel_path` | `<dataset>_video/<clip>.mp4` becomes `<dataset>_video_seg16s/<clip>.mp4` | `datamodule/av_dataset.py:62` joins `root_dir`, `dataset_name` and `rel_path`; `preparation/preprocess_lrs2lrs3.py:118` writes the `_video_seg16s` directory |
+| `input_length` | the export's frame count, unchanged | `datamodule/av_dataset.py:56` reads it as the frame count |
+| `token_id_str` | the export's space-separated token ids, unchanged | `datamodule/av_dataset.py:56` splits the field on whitespace |
+
+The row is four comma-separated fields and nothing else, because upstream splits it into four names. A quoted token field is stripped on the way in; a fifth comma is refused.
+
+The stored frames stay 96x96 because that is what upstream stores (`preparation/detectors/mediapipe/video_process.py:59-60`). Upstream crops to 88x88 when it reads them (`datamodule/transforms.py:94` random crop for train, `datamodule/transforms.py:102` centre crop for val and test). Nothing is resized or padded, and the centre 88x88 of our frame is exactly upstream's val and test crop, which is the device crop.
+
+A clip longer than one 16 s segment (400 frames at 25 fps, upstream's `seg_vid_len`) is refused. Upstream can split a long take because LRS transcripts carry word timings; ours do not, so the converter does not guess where to cut.
+
+`verify` re-reads a tree with upstream's rules and reports missing media, a `rel_path` outside the video directory and rows longer than a segment.
+
+### Proof
+
+`proof_auto_avsr.py` builds a synthetic export bundle with ffmpeg, converts it, and walks the result the way upstream's data pipeline does: label parse, path resolution, bucket batching under the `--max-frames` budget, and the padded collation (inputs 0.0, targets -1, a 1-D target becomes `[B, 1, T]` and the video `[B, T, C, H, W]`). It runs in CI in about a second and needs no torch.
+
+The authoritative check is upstream's own loader, which needs torch and an upstream checkout:
+
+```bash
+git clone https://github.com/mpc001/auto_avsr.git /Volumes/Sandisk/agents/avsr-upstream
+git -C /Volumes/Sandisk/agents/avsr-upstream checkout 182b62837773ab01052d4ac21ef1d2203ea7d267
+uv venv --python 3.11 /Volumes/Sandisk/agents/venvs/avsr-check
+uv pip install --python /Volumes/Sandisk/agents/venvs/avsr-check/bin/python \
+    torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 av sentencepiece pytorch-lightning
+/Volumes/Sandisk/agents/venvs/avsr-check/bin/python tools/vsr_data/check_upstream_loader.py \
+    --upstream /Volumes/Sandisk/agents/avsr-upstream
+```
+
+That script loads the converted tree with upstream's `AVDataset`, `CustomBucketDataset` and `collate_pad`, unmodified, and reports the tensor shapes. Both scripts agree: inputs `[3, 40, 1, 88, 88]`, targets `[3, 1, 4]` for the fixture.
 
 ## Crop spec and parity with Comilla
 
