@@ -60,7 +60,7 @@ Goal: an eventually fully permissively-licensed VSR stack — architecture Apach
 Goal: opt-in local history + corrections + metrics feed both personalization (decode-time) and the M3 dataset pipeline.
 
 - **M4.1 History store.** Opt-in SQLite/JSONL: `{id, ts, language, model_version, draft, final, corrections, destination_app, latency_ms}` — no video by default. Off by default, user-visible toggle, delete-all.
-- **M4.2 Corrections capture.** Review-phase edits + CLI reference transcripts (AX cannot see post-insert edits). Metrics counters: windows, drafts, finals, insert failures by reason, per-app success.
+- **M4.2 Corrections capture — DONE 2026-12-22.** Review-phase edits write `History.Correction` (`from` original held words, `to` edited text) and insert the edited text. Metrics counters already landed in PR #26. CLI reference transcripts remain M5. AX cannot see post-insert edits.
 - **M4.3 Personalization profile — DONE 2026-12-22.** Versioned local profile (names, jargon, saved phrases stats) feeding `Beam.h` shallow fusion / CTC beam bonuses. Reset button restores stock behavior.
 - **M4.4 Dataset export — text bundle landed 2026-12-22.** `History.export` and `tools/vsr_data/export_history.py` write a versioned local bundle (`manifest.json`, `entries.jsonl`, `labels/train.csv`). Every row is `no_crops` and labelled `research-only`: history stores no video, and uncorrected text is output of a research-only model. The labels CSV is empty until crop pairs exist. Those pairs wait on a future opt-in video-capture feature (not in this milestone). Consent-first, local-only; the Swift API refuses when Record history is off.
 

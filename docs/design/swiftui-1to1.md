@@ -54,11 +54,12 @@ All text is `.system` (SF Pro). No custom fonts. Sizes below are in points; trac
 - Idle (light scheme, no result): `ComillaBackdrop` — lemon @ 0.12 radial gradient centered (0.5, 0.4) r3→154 over lemon bg, plus dot-grid canvas (columns −24…24 step 8pt, rows −6…6 step 8pt, 1.5pt dots, alpha by radius; vermilion dots in light, lemon in dark). `ComillaMark` 84×84 in vermilion (light) / lemon (dark). Status 21 semibold + hint 13.
 - Camera preview frame: 142 × 84, radius 20, mirrored, white @ 0.18 stroke.
 - Recording with face: live text replaces status block.
-- Result: transcript 20 medium + caption; pending variant shows "These words have not been typed yet."
+- Result: transcript 20 medium + caption; pending/review shows an editable `TextEditor` (plain, white, coral caret) of the held words plus "These words have not been typed yet." Insert uses the edited text. Clear discards. Already-inserted result stays read-only.
 
 ### Controls block (below viewfinder)
 
 Three rows separated by `Divider` inset 30 leading, row heights 44/43/43:
+
 1. `globe` icon + "Language" | language picker (segmented if >1 language, else secondary text title)
 2. `text.quote` + "Saved phrases" | "N active"/"Off" + chevron.right, opens phrases sheet
 3. `keyboard` + "Shortcuts" | two small `.switch` toggles labeled "Ctrl P" and "⌘P" (12 medium); conflict state shows "Retry <label>" button
@@ -74,6 +75,7 @@ Primary action titles (`Dictation.primaryAction`): "Start dictation" (no icon �
 ### HUD (`Indicator`, 350 × 90)
 
 HStack spacing 11, padding leading 12 trailing 16, inner capsule 318 × 58:
+
 - Leading 36×36: camera preview circle, spinner (starting/reading), or ComillaMark lemon padded 3.
 - Title 13 semibold = `status` (or destination app while recording with field); detail 11 medium monospaced.
 - Recording: `m:ss` timer 12 medium + coral circle 34×34 with `stop.fill` graphite glyph.
@@ -95,6 +97,7 @@ Keycap: 19 semibold rounded, h-padding 12, min 48×48, controlBackground r12 + s
 ### Settings sheet (380 w)
 
 Title "Settings" title2 bold. Sections (headline ~13 semibold, spacing 14, dividers):
+
 - "Dictation shortcuts": two small switches "Ctrl P"/"⌘P"; conflict → secondary callout "A shortcut is in use. Release it in the other app and try again."
 - "Permissions": buttons "Camera…" and "Accessibility…" (open System Settings panes).
 - "History": "Record history" switch, "Learn from history" switch (disabled unless recording on), callout "Keeps dictated text, app identifiers and counts on this Mac. Never video.", "Reset…" button with destructive confirm "Delete all history and counts?" / "You cannot undo this." (added by M4.1).
@@ -103,7 +106,7 @@ Title "Settings" title2 bold. Sections (headline ~13 semibold, spacing 14, divid
 
 ### Phrases sheet (368 w)
 
-"Saved phrases" title2 bold + language title trailing. Explainer: "Enter one phrase per line. Keep each one under ten seconds. Pause between phrases when you dictate." TextEditor h148 r10 stroke quaternary, placeholder 2 lines (EN "I'll be right back.\nCan I call you later." / ES "Vuelvo enseguida.\n¿Te puedo llamar luego?"). Status line callout: problem (orange) or "Saved on this Mac only." (secondary) + "n / 50" monospacedDigit trailing. "Match only these phrases" label + switch (disabled when empty) + "Turn this off to dictate other words." Buttons: "Clear" (disabled when empty), "Cancel", "Save" (disabled on problem).
+"Saved phrases" title2 bold + language title trailing. Explainer: "Enter one phrase per line. Keep each one under ten seconds. Pause between phrases when you dictate." TextEditor h148 r10 stroke quaternary, placeholder 2 lines (EN "I'll be right back.\\nCan I call you later." / ES "Vuelvo enseguida.\\n¿Te puedo llamar luego?"). Status line callout: problem (orange) or "Saved on this Mac only." (secondary) + "n / 50" monospacedDigit trailing. "Match only these phrases" label + switch (disabled when empty) + "Turn this off to dictate other words." Buttons: "Clear" (disabled when empty), "Cancel", "Save" (disabled on problem).
 
 Phrase rules (`Phrases.swift`): ≤50 lines, ≤160 chars each, letters/punctuation only per language alphabet, no duplicates after normalization; English folds diacritics, Spanish allows áéíóúüñ.
 
