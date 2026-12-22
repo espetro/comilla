@@ -8,7 +8,7 @@ use gpui_kit::{
 
 use crate::state::DictationState;
 use crate::store::{Language, PhraseList};
-use crate::theme::{ERROR_TEXT, GRAPHITE, MUTED, PAPER, SWITCH_GREEN, WHITE};
+use crate::theme::{SWITCH_GREEN, palette};
 use crate::views::dashboard::DashboardView;
 
 pub struct PhrasesDraft {
@@ -44,6 +44,7 @@ pub fn render_phrases_sheet(
     draft: &PhrasesDraft,
     cx: &mut Context<DashboardView>,
 ) -> AnyElement {
+    let p = palette(cx);
     let lang = state.read(cx).language();
     let raw_text = draft.editor.read(cx).value().to_string();
     let candidate = PhraseList::from_text(&raw_text, draft.enabled);
@@ -56,8 +57,8 @@ pub fn render_phrases_sheet(
         .h(px(148.0))
         .rounded(px(10.0))
         .border_1()
-        .border_color(rgba(0x0000001a))
-        .bg(rgb(WHITE))
+        .border_color(p.tint(0x1a))
+        .bg(rgb(p.surface))
         .overflow_hidden()
         .child(Textarea::new(&draft.editor));
 
@@ -75,14 +76,14 @@ pub fn render_phrases_sheet(
                 .id("phrases-card")
                 .w(px(368.0))
                 .rounded(px(16.0))
-                .bg(rgb(PAPER))
+                .bg(rgb(p.sheet))
                 .border_1()
-                .border_color(rgba(0x0000001f))
+                .border_color(p.tint(0x1f))
                 .shadow_lg()
                 .p(px(22.0))
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(14.0))
                 // Header
                 .child(
                     div()
@@ -93,14 +94,14 @@ pub fn render_phrases_sheet(
                             div()
                                 .text_size(px(20.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(GRAPHITE))
+                                .text_color(rgb(p.text))
                                 .child("Saved phrases"),
                         )
                         .child(
                             div()
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(p.muted))
                                 .child(lang.title()),
                         ),
                 )
@@ -108,7 +109,7 @@ pub fn render_phrases_sheet(
                     div()
                         .text_size(px(13.0))
                         .line_height(px(18.0))
-                        .text_color(rgba(0x171616d1))
+                        .text_color(p.text_alpha(0xd1))
                         .child("Enter one phrase per line. Keep each one under ten seconds. Pause between phrases when you dictate."),
                 )
                 .child(body)
@@ -118,13 +119,13 @@ pub fn render_phrases_sheet(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(12.0))
+                        .text_size(px(13.0))
                         .child(
                             div()
                                 .text_color(if problem.is_some() {
-                                    rgb(ERROR_TEXT)
+                                    rgb(p.error)
                                 } else {
-                                    rgb(MUTED)
+                                    rgb(p.muted)
                                 })
                                 .child(SharedString::from(
                                     problem.unwrap_or_else(|| "Saved on this Mac only.".into()),
@@ -132,7 +133,7 @@ pub fn render_phrases_sheet(
                         )
                         .child(
                             div()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(p.muted))
                                 .child(format!("{line_count} / {}", PhraseList::MAX_LINES)),
                         ),
                 )
@@ -145,7 +146,7 @@ pub fn render_phrases_sheet(
                         .child(
                             div()
                                 .text_size(px(13.0))
-                                .text_color(rgb(if is_empty { MUTED } else { GRAPHITE }))
+                                .text_color(rgb(if is_empty { p.muted } else { p.text }))
                                 .child("Match only these phrases"),
                         )
                         .child(
@@ -162,8 +163,8 @@ pub fn render_phrases_sheet(
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(MUTED))
+                        .text_size(px(13.0))
+                        .text_color(rgb(p.muted))
                         .child("Turn this off to dictate other words."),
                 )
                 // Footer
@@ -179,12 +180,12 @@ pub fn render_phrases_sheet(
                                 .px(px(12.0))
                                 .py(px(5.0))
                                 .rounded(px(6.0))
-                                .bg(rgb(WHITE))
+                                .bg(rgb(p.surface))
                                 .border_1()
-                                .border_color(rgba(0x00000026))
+                                .border_color(p.tint(0x26))
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(if raw_text.is_empty() { MUTED } else { GRAPHITE }))
+                                .text_color(rgb(if raw_text.is_empty() { p.muted } else { p.text }))
                                 .when(!raw_text.is_empty(), |d| {
                                     d.cursor_pointer().on_click(cx.listener(|this, _, w, cx| {
                                         if let Some(d) = this.phrases_draft.as_ref() {
@@ -205,12 +206,12 @@ pub fn render_phrases_sheet(
                                         .px(px(14.0))
                                         .py(px(5.0))
                                         .rounded(px(6.0))
-                                        .bg(rgb(WHITE))
+                                        .bg(rgb(p.surface))
                                         .border_1()
-                                        .border_color(rgba(0x00000026))
+                                        .border_color(p.tint(0x26))
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(GRAPHITE))
+                                        .text_color(rgb(p.text))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.phrases_draft = None;
@@ -227,10 +228,10 @@ pub fn render_phrases_sheet(
                                         .px(px(16.0))
                                         .py(px(5.0))
                                         .rounded(px(6.0))
-                                        .bg(rgb(GRAPHITE))
+                                        .bg(rgb(p.pill_bg))
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(WHITE))
+                                        .text_color(rgb(p.pill_fg))
                                         .when(!can_save, |d| d.opacity(0.45))
                                         .when(can_save, |d| {
                                             d.cursor_pointer().on_click(cx.listener(

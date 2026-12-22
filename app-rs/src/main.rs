@@ -1,8 +1,10 @@
 mod backends;
+mod models;
 mod platform;
 mod services;
 mod state;
 mod store;
+mod swift_prefs;
 mod theme;
 mod views;
 
@@ -12,9 +14,12 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, AppContext, Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    KeyBinding, TitlebarOptions, actions, point, px, size,
+    KeyBinding, TitlebarOptions, Window, actions, point, px, size,
 };
+use gpui_kit::component::{Theme, ThemeMode};
 
+use crate::backends::StubModelDownloader;
+use crate::models::ModelFiles;
 use crate::services::hotkeys::HotkeyService;
 use crate::services::tray::{TrayAction, TrayService};
 use crate::state::{DictationState, Phase, SetupStep};
@@ -37,7 +42,11 @@ struct Services {
 actions!(comilla, [Quit, OpenSettings]);
 
 fn sync_hotkeys_into_state(services: &Rc<RefCell<Services>>, state: &gpui_kit::Entity<DictationState>, cx: &mut App) {
-    let capturing = state.read(cx).capturing_shortcut;
+    let capturing = {
+        let s = state.read(cx);
+        // Shortcuts are not registered until a model is installed.
+        s.capturing_shortcut || s.model_setup.is_some()
+    };
     let prefs: Vec<_> = state
         .read(cx)
         .shortcuts
@@ -60,6 +69,15 @@ fn sync_hotkeys_into_state(services: &Rc<RefCell<Services>>, state: &gpui_kit::E
     });
 }
 
+/// Follows the system appearance. `COMILLA_APPEARANCE=light|dark` forces one for checks.
+fn sync_appearance(window: Option<&mut Window>, cx: &mut App) {
+    match std::env::var("COMILLA_APPEARANCE").as_deref() {
+        Ok("dark") => Theme::change(ThemeMode::Dark, window, cx),
+        Ok("light") => Theme::change(ThemeMode::Light, window, cx),
+        _ => Theme::sync_system_appearance(window, cx),
+    }
+}
+
 fn main() {
     let main_handle_slot: Rc<RefCell<Option<gpui_kit::AnyWindowHandle>>> =
         Rc::new(RefCell::new(None));
@@ -76,9 +94,23 @@ fn main() {
     app.run(move |cx: &mut App| {
             gpui_kit::component::init(cx);
             platform::set_accessory_policy();
+            sync_appearance(None, cx);
 
+            let demo = std::env::var("COMILLA_DEMO").ok();
             let store = LocalStore::load_default();
-            let state = cx.new(|_| DictationState::new(store));
+            // Demos other than `model` pretend every model is installed and never touch disk.
+            let models = match demo.as_deref() {
+                None => ModelFiles::load_default(),
+                Some("model") => ModelFiles::new(&std::env::temp_dir().join(format!(
+                    "comilla-demo-{}",
+                    std::process::id()
+                ))),
+                Some(_) => ModelFiles::preinstalled(),
+            };
+            let state = cx.new(|_| {
+                DictationState::new(store)
+                    .with_models(models, Box::new(StubModelDownloader::from_env()))
+            });
 
             let services = Rc::new(RefCell::new(Services {
                 tray: TrayService::new(),
@@ -117,6 +149,11 @@ fn main() {
                 },
                 move |window, cx| {
                     *main_handle_slot_init.borrow_mut() = Some(window.window_handle());
+                    window
+                        .observe_window_appearance(|window, cx| {
+                            sync_appearance(Some(window), cx)
+                        })
+                        .detach();
                     // Closing keeps the menu-bar app running, as in the Swift app.
                     let close_state = main_state.clone();
                     window.on_window_should_close(cx, move |window, cx| {
@@ -131,15 +168,17 @@ fn main() {
                     });
                     let s_sync = main_state.clone();
                     let svc_sync = main_services.clone();
-                    let view = cx.new(|_| {
+                    let view = cx.new(|cx| {
                         DashboardView::new(
                             main_state.clone(),
                             move |cx| {
                                 sync_hotkeys_into_state(&svc_sync, &s_sync, cx);
                             },
                             |cx| cx.quit(),
+                            cx,
                         )
                     });
+                    view.update(cx, |v, cx| v.focus_model_setup(window, cx));
                     *main_view_slot_init.borrow_mut() = Some(view.clone());
                     view
                 },
@@ -203,8 +242,8 @@ fn main() {
             )
             .detach();
 
-            // `COMILLA_DEMO=recording|review|settings|phrases` opens one surface for screenshots.
-            if let Ok(demo) = std::env::var("COMILLA_DEMO") {
+            // `COMILLA_DEMO=model|recording|review|settings|phrases` opens one surface.
+            if let Some(demo) = demo {
                 match demo.as_str() {
                     "recording" => state.update(cx, |st, _| st.toggle()),
                     "review" => state.update(cx, |st, _| st.simulate_pending_review()),
@@ -240,6 +279,22 @@ fn main() {
                         .timer(Duration::from_millis(100))
                         .await;
                     cx.update(|cx| {
+                        // 0. Advance the model download; register shortcuts once ready.
+                        let downloading = loop_state
+                            .read(cx)
+                            .model_setup
+                            .as_ref()
+                            .is_some_and(|s| s.stage.is_some());
+                        if downloading {
+                            let ready = loop_state.update(cx, |st, cx| {
+                                cx.notify();
+                                st.tick_download()
+                            });
+                            if ready {
+                                sync_hotkeys_into_state(&loop_services, &loop_state, cx);
+                            }
+                        }
+
                         // 1. Poll global hotkeys.
                         let triggered = loop_services.borrow().hotkeys.poll_triggered();
                         if !triggered.is_empty() {

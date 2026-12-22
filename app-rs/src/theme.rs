@@ -1,7 +1,8 @@
 use gpui_kit::assets::Assets;
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
-    AssetSource, IntoElement, ParentElement, Result, SharedString, Styled, Svg, div, px, rgb,
-    rgba, svg,
+    App, AssetSource, Bounds, IntoElement, Result, Rgba, SharedString, Styled, Svg, canvas, fill,
+    point, px, rgb, rgba, size, svg,
 };
 use std::borrow::Cow;
 
@@ -18,6 +19,90 @@ pub const SWITCH_GREEN: u32 = 0x34c759;
 pub const ERROR_TEXT: u32 = 0xc93400;
 pub const KEYCAP_BG: u32 = 0xe8e4de;
 pub const KEYCAP_EDGE: u32 = 0xc9c4bc;
+
+/// Appearance-dependent colors. Brand colors above do not change; these do.
+/// Values follow `docs/design/dashboard-idle-dark.html` and the SwiftUI semantic colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    pub dark: bool,
+    /// Window background (`Color(white: 0.145)` in dark).
+    pub window: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub icon_muted: u32,
+    pub disabled: u32,
+    /// Sheet cards.
+    pub sheet: u32,
+    /// White controls, cards and the options menu.
+    pub surface: u32,
+    /// The primary capsule and default buttons.
+    pub pill_bg: u32,
+    pub pill_fg: u32,
+    pub selected_segment: u32,
+    pub unselected_segment_text: u32,
+    pub error: u32,
+    pub keycap_bg: u32,
+    pub keycap_edge: u32,
+}
+
+impl Palette {
+    pub const LIGHT: Palette = Palette {
+        dark: false,
+        window: PAPER,
+        text: GRAPHITE,
+        muted: MUTED,
+        icon_muted: ICON_MUTED,
+        disabled: 0xa1a1a6,
+        sheet: PAPER,
+        surface: WHITE,
+        pill_bg: GRAPHITE,
+        pill_fg: WHITE,
+        selected_segment: WHITE,
+        unselected_segment_text: MUTED,
+        error: ERROR_TEXT,
+        keycap_bg: KEYCAP_BG,
+        keycap_edge: KEYCAP_EDGE,
+    };
+
+    pub const DARK: Palette = Palette {
+        dark: true,
+        window: 0x252525,
+        text: WHITE,
+        muted: 0xa8a8a8,
+        icon_muted: ICON_MUTED,
+        disabled: 0x6e6e72,
+        sheet: 0x2c2c2e,
+        surface: 0x3a3a3c,
+        pill_bg: 0xf7f7f7,
+        pill_fg: GRAPHITE,
+        selected_segment: 0x59595b,
+        unselected_segment_text: 0xb3b3b3,
+        error: 0xff8a5c,
+        keycap_bg: 0x48484a,
+        keycap_edge: 0x1c1c1e,
+    };
+
+    pub fn for_dark(dark: bool) -> Self {
+        if dark { Self::DARK } else { Self::LIGHT }
+    }
+
+    /// A hairline or hover wash: black over light surfaces, white over dark ones.
+    pub fn tint(&self, alpha: u8) -> Rgba {
+        let base: u32 = if self.dark { WHITE } else { 0 };
+        rgba((base << 8) | u32::from(alpha))
+    }
+
+    /// Body text at reduced opacity.
+    pub fn text_alpha(&self, alpha: u8) -> Rgba {
+        rgba((self.text << 8) | u32::from(alpha))
+    }
+}
+
+/// The palette for the current appearance. `gpui-component`'s theme is the single source of
+/// truth, so switches, radios and the text area always agree with our own views.
+pub fn palette(cx: &App) -> Palette {
+    Palette::for_dark(cx.theme().is_dark())
+}
 
 pub const COMILLA_MARK_PATH: &str = "comilla/mark.svg";
 const COMILLA_MARK_SVG: &[u8] = include_bytes!("../assets/ComillaMark.svg");
@@ -142,32 +227,67 @@ pub fn ui_icon(path: &'static str, size_px: f32, color: u32) -> Svg {
         .flex_shrink_0()
 }
 
-/// Halftone dot-grid backdrop matching `ComillaBackdrop` in `Dashboard.swift` and `docs/design/*.html`.
-/// `light`: lemon field with vermilion dots (idle/setup). Dark: graphite field with lemon dots (recording).
-pub fn dot_grid(light: bool, center_x: f32, center_y: f32) -> impl IntoElement {
+/// Halftone dot-grid backdrop matching `ComillaBackdrop` in `Dashboard.swift`.
+/// `light`: vermilion dots for a lemon field. Otherwise lemon dots for a graphite field.
+/// Fills its (relatively positioned) parent; dots are centred at 40% of the height.
+pub fn dot_grid(light: bool) -> impl IntoElement {
     let dot_rgb = if light { VERMILION } else { LEMON };
-    let mut dots = div().absolute().inset_0();
-    for c in (-24i32..=24).step_by(2) {
-        for r in (-6i32..=6).step_by(2) {
-            let rad = ((c as f32 / 23.0).powi(2) + (r as f32 / 6.0).powi(2)).sqrt();
-            if rad >= 1.0 {
-                continue;
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let center_x = bounds.origin.x + bounds.size.width / 2.0;
+            let center_y = bounds.origin.y + bounds.size.height * 0.4;
+            for (column, row, alpha) in dots() {
+                let origin = point(
+                    center_x + px(column as f32 * 8.0),
+                    center_y + px(row as f32 * 8.0),
+                );
+                let color = rgba((dot_rgb << 8) | u32::from(alpha));
+                window.paint_quad(
+                    fill(Bounds::new(origin, size(px(1.5), px(1.5))), color)
+                        .corner_radii(px(0.75)),
+                );
             }
-            let alpha = (1.0 - rad) * if c.abs() < 6 { 0.08 } else { 0.36 };
-            let x = center_x + (c as f32) * 8.0 - 0.75;
-            let y = center_y + (r as f32) * 8.0 - 0.75;
-            let color = (dot_rgb << 8) | ((alpha.clamp(0.0, 1.0) * 255.0) as u32);
-            dots = dots.child(
-                div()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(2.0))
-                    .h(px(2.0))
-                    .rounded_full()
-                    .bg(rgba(color)),
-            );
-        }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+/// `(column, row, alpha)` for every visible dot, same falloff as the Swift canvas.
+fn dots() -> impl Iterator<Item = (i32, i32, u8)> {
+    (-24i32..=24).flat_map(|column| {
+        (-6i32..=6).filter_map(move |row| {
+            let radius = ((column as f32 / 23.0).powi(2) + (row as f32 / 6.0).powi(2)).sqrt();
+            if radius >= 1.0 {
+                return None;
+            }
+            let alpha = (1.0 - radius) * if column.abs() < 6 { 0.08 } else { 0.36 };
+            Some((column, row, (alpha * 255.0) as u8))
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_palette_uses_the_design_tokens() {
+        let dark = Palette::for_dark(true);
+        assert_eq!(dark.window, 0x252525);
+        assert_eq!(dark.text, WHITE);
+        // Idle dark capsule is Color(white: 0.97) with graphite text.
+        assert_eq!((dark.pill_bg, dark.pill_fg), (0xf7f7f7, GRAPHITE));
+        assert_eq!(Palette::for_dark(false).window, PAPER);
+        assert_eq!(dark.tint(0x14), rgba(0xffffff14));
+        assert_eq!(Palette::LIGHT.tint(0x14), rgba(0x00000014));
     }
-    dots
+
+    #[test]
+    fn dot_grid_stays_inside_the_ellipse() {
+        assert!(dots().count() > 300);
+        assert!(dots().all(|(c, r, _)| c.abs() < 23 && r.abs() < 6));
+    }
 }

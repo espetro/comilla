@@ -239,7 +239,29 @@ impl LocalStore {
     }
 
     pub fn load_default() -> Self {
-        Self::load_from(Self::default_path())
+        Self::load_or_import(
+            Self::default_path(),
+            crate::swift_prefs::defaults_path().as_deref(),
+        )
+    }
+
+    /// Loads the shell's own file. On first launch only, seeds it from the Swift app's
+    /// preferences; after that the shell's choices win.
+    pub fn load_or_import(path: PathBuf, swift_plist: Option<&std::path::Path>) -> Self {
+        if path.exists() {
+            return Self::load_from(path);
+        }
+        let imported = swift_plist
+            .and_then(|plist| crate::swift_prefs::read(plist, dirs::data_dir().as_deref()));
+        let Some(data) = imported else {
+            return Self::load_from(path);
+        };
+        let store = Self { path, data };
+        match store.save() {
+            Ok(()) => eprintln!("comilla: imported settings from the Swift app"),
+            Err(err) => eprintln!("comilla: could not save imported settings: {err}"),
+        }
+        store
     }
 
     pub fn load_from(path: PathBuf) -> Self {
@@ -295,6 +317,28 @@ mod tests {
 
         let es = PhraseList::from_text("Vuelvo enseguida.\n¿Te puedo llamar luego?", true);
         assert_eq!(es.validate(Language::Spanish), None);
+    }
+
+    #[test]
+    fn swift_settings_are_imported_only_on_first_launch() {
+        let dir = std::env::temp_dir().join(format!("comilla-import-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let swift = dir.join("swift.plist");
+        fs::write(
+            &swift,
+            r#"<plist version="1.0"><dict><key>language</key><string>es</string></dict></plist>"#,
+        )
+        .unwrap();
+        let path = dir.join("prefs.json");
+
+        let mut store = LocalStore::load_or_import(path.clone(), Some(&swift));
+        assert_eq!(store.data.language, Language::Spanish);
+        store.data.language = Language::English;
+        store.save().unwrap();
+        let reloaded = LocalStore::load_or_import(path, Some(&swift));
+        assert_eq!(reloaded.data.language, Language::English);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

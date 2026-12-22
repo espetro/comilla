@@ -1,7 +1,7 @@
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, rgb, rgba,
+    SharedString, StatefulInteractiveElement, Styled, div, px, rgb,
 };
 
 use crate::backends::CameraAccess;
@@ -9,8 +9,8 @@ use crate::platform::{self, PrivacyPane};
 use crate::services::hotkeys::shortcut_parts;
 use crate::state::{DictationState, SetupStep};
 use crate::theme::{
-    GRAPHITE, KEYCAP_BG, KEYCAP_EDGE, LEMON, MUTED, SWITCH_GREEN, VERMILION, WHITE, comilla_mark,
-    dot_grid, icons, ui_icon,
+    GRAPHITE, LEMON, Palette, SWITCH_GREEN, VERMILION, comilla_mark, dot_grid, icons, palette,
+    ui_icon,
 };
 use crate::views::dashboard::{DashboardView, render_language_picker};
 
@@ -20,7 +20,11 @@ pub fn render_setup_body(
     word_count: usize,
     cx: &mut Context<DashboardView>,
 ) -> AnyElement {
+    let p = palette(cx);
+    let light = !p.dark;
+    let accent = if light { VERMILION } else { LEMON };
     let s = state.read(cx);
+    let languages = s.languages.clone();
     let lang = s.language();
     let example = lang.example();
     let words: Vec<&str> = example.split_whitespace().collect();
@@ -110,7 +114,7 @@ pub fn render_setup_body(
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .child(comilla_mark(76.0, VERMILION))
+                .child(comilla_mark(76.0, accent))
                 .child(
                     div()
                         .flex()
@@ -118,15 +122,15 @@ pub fn render_setup_body(
                         .gap(px(3.0))
                         .text_size(px(17.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(div().text_color(rgb(GRAPHITE)).child(SharedString::from(shown_text)))
+                        .child(div().text_color(rgb(p.text)).child(SharedString::from(shown_text)))
                         .when(!remaining.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .text_color(rgba(0x17161673))
+                                    .text_color(p.text_alpha(0x73))
                                     .child(SharedString::from(remaining)),
                             )
                         })
-                        .child(div().w(px(2.0)).h(px(20.0)).rounded(px(1.0)).bg(rgb(VERMILION))),
+                        .child(div().w(px(2.0)).h(px(20.0)).rounded(px(1.0)).bg(rgb(accent))),
                 )
                 .into_any_element()
         }
@@ -141,10 +145,10 @@ pub fn render_setup_body(
                     .w(px(260.0))
                     .p(px(15.0))
                     .rounded(px(16.0))
-                    .bg(rgb(WHITE))
+                    .bg(rgb(p.surface))
                     .shadow_md()
                     .border_1()
-                    .border_color(rgba(0x00000014))
+                    .border_color(p.tint(0x14))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -155,11 +159,11 @@ pub fn render_setup_body(
                             .gap(px(7.0))
                             .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(GRAPHITE))
-                            .child(ui_icon(icons::ACCESSIBILITY, 15.0, GRAPHITE))
+                            .text_color(rgb(p.text))
+                            .child(ui_icon(icons::ACCESSIBILITY, 15.0, p.text))
                             .child("Accessibility"),
                     )
-                    .child(div().h(px(1.0)).bg(rgba(0x00000014)))
+                    .child(div().h(px(1.0)).bg(p.tint(0x14)))
                     .child(
                         div()
                             .flex()
@@ -185,7 +189,7 @@ pub fn render_setup_body(
                                         div()
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(GRAPHITE))
+                                            .text_color(rgb(p.text))
                                             .child("Comilla"),
                                     ),
                             )
@@ -196,7 +200,7 @@ pub fn render_setup_body(
                                     .gap(px(4.0))
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if has_access { SWITCH_GREEN } else { MUTED }))
+                                    .text_color(rgb(if has_access { SWITCH_GREEN } else { p.muted }))
                                     .when(has_access, |d| {
                                         d.child(ui_icon(icons::CHECK_CIRCLE, 13.0, SWITCH_GREEN))
                                     })
@@ -208,14 +212,14 @@ pub fn render_setup_body(
         SetupStep::Practice => {
             let mut key_row = div().flex().items_center().gap(px(10.0));
             if active_keys.is_empty() {
-                key_row = key_row.child(keycap("Start dictation"));
+                key_row = key_row.child(keycap(p, "Start dictation"));
             } else {
                 for (i, (symbols, key)) in active_keys.iter().enumerate() {
                     if i > 0 {
                         key_row = key_row.child(
                             div()
                                 .text_size(px(13.0))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(p.muted))
                                 .child("or"),
                         );
                     }
@@ -224,8 +228,8 @@ pub fn render_setup_body(
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .when(!symbols.is_empty(), |el| el.child(keycap(symbols.clone())))
-                            .child(keycap(key.clone())),
+                            .when(!symbols.is_empty(), |el| el.child(keycap(p, symbols.clone())))
+                            .child(keycap(p, key.clone())),
                     );
                 }
             }
@@ -245,7 +249,7 @@ pub fn render_setup_body(
                         .gap(px(6.0))
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(GRAPHITE))
+                        .text_color(rgb(p.text))
                         .child(ui_icon(icons::CHECK_CIRCLE, 15.0, SWITCH_GREEN))
                         .child("Direct typing is on"),
                 )
@@ -257,7 +261,7 @@ pub fn render_setup_body(
         SetupStep::Camera => div()
             .flex()
             .justify_center()
-            .child(render_language_picker(lang, false, cx, |this, l, cx| {
+            .child(render_language_picker(lang, &languages, false, cx, |this, l, cx| {
                 this.state.update(cx, |st, cx| {
                     st.set_language(l);
                     cx.notify();
@@ -267,7 +271,7 @@ pub fn render_setup_body(
         SetupStep::Typing if !has_access => div()
             .id("setup-repair-link")
             .text_size(px(13.0))
-            .text_color(rgb(GRAPHITE))
+            .text_color(rgb(p.text))
             .underline()
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
@@ -284,14 +288,14 @@ pub fn render_setup_body(
             .px(px(12.0))
             .py(px(5.0))
             .rounded(px(6.0))
-            .bg(rgb(WHITE))
+            .bg(rgb(p.surface))
             .border_1()
-            .border_color(rgba(0x00000026))
+            .border_color(p.tint(0x26))
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(GRAPHITE))
+            .text_color(rgb(p.text))
             .cursor_pointer()
-            .hover(|d| d.bg(rgba(0x00000008)))
+            .hover(move |d| d.bg(p.tint(0x08)))
             .on_click(cx.listener(|_, _, _, _| {
                 platform::reveal_current_app();
             }))
@@ -304,7 +308,7 @@ pub fn render_setup_body(
             .gap(px(6.0))
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(GRAPHITE))
+            .text_color(rgb(p.text))
             .child(ui_icon(icons::SEARCH, 15.0, SWITCH_GREEN))
             .child("Check the words before you send them.")
             .into_any_element(),
@@ -340,9 +344,9 @@ pub fn render_setup_body(
             .id("setup-try-without")
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(MUTED))
+            .text_color(rgb(p.muted))
             .cursor_pointer()
-            .hover(|d| d.text_color(rgb(GRAPHITE)))
+            .hover(move |d| d.text_color(rgb(p.text)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
                     st.finish_setup();
@@ -357,9 +361,9 @@ pub fn render_setup_body(
             .id("setup-check-again")
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(MUTED))
+            .text_color(rgb(p.muted))
             .cursor_pointer()
-            .hover(|d| d.text_color(rgb(GRAPHITE)))
+            .hover(move |d| d.text_color(rgb(p.text)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
                     st.refresh_access();
@@ -384,7 +388,7 @@ pub fn render_setup_body(
         div()
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(MUTED))
+            .text_color(rgb(p.muted))
             .child("Practice uses the camera and keeps the text here.")
             .into_any_element()
     } else {
@@ -394,8 +398,8 @@ pub fn render_setup_body(
             .gap(px(5.0))
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(MUTED))
-            .child(ui_icon(icons::VIDEO_OFF, 13.0, MUTED))
+            .text_color(rgb(p.muted))
+            .child(ui_icon(icons::VIDEO_OFF, 13.0, p.muted))
             .child("Camera off")
             .into_any_element()
     };
@@ -412,16 +416,16 @@ pub fn render_setup_body(
                 .h(px(154.0))
                 .rounded(px(22.0))
                 .overflow_hidden()
-                .bg(rgb(LEMON))
+                .bg(rgb(if light { LEMON } else { GRAPHITE }))
                 .mb(px(12.0))
-                .child(dot_grid(true, 185.0, 77.0))
+                .child(dot_grid(light))
                 .child(illustration),
         )
         .child(
             div()
                 .text_size(px(24.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(GRAPHITE))
+                .text_color(rgb(p.text))
                 .child(title),
         )
         .child(
@@ -430,7 +434,7 @@ pub fn render_setup_body(
                 .pt(px(8.0))
                 .text_size(px(14.0))
                 .line_height(px(20.0))
-                .text_color(rgba(0x171616d1))
+                .text_color(p.text_alpha(0xd1))
                 .child(SharedString::from(detail)),
         )
         .child(div().pt(px(14.0)).child(supplement))
@@ -441,8 +445,8 @@ pub fn render_setup_body(
                 .w_full()
                 .h(px(46.0))
                 .rounded(px(23.0))
-                .bg(rgb(GRAPHITE))
-                .text_color(rgb(WHITE))
+                .bg(rgb(p.pill_bg))
+                .text_color(rgb(p.pill_fg))
                 .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .flex()
@@ -500,7 +504,7 @@ pub fn render_setup_body(
                 }))
                 .child(action_title)
                 .when(opens_settings, |d| {
-                    d.child(ui_icon(icons::ARROW_UP_RIGHT, 14.0, WHITE))
+                    d.child(ui_icon(icons::ARROW_UP_RIGHT, 14.0, p.pill_fg))
                 }),
         )
         .child(
@@ -514,21 +518,21 @@ pub fn render_setup_body(
         .into_any_element()
 }
 
-fn keycap(label: impl Into<SharedString>) -> impl IntoElement {
+fn keycap(p: Palette, label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .min_w(px(48.0))
         .h(px(48.0))
         .px(px(12.0))
         .rounded(px(12.0))
-        .bg(rgb(KEYCAP_BG))
+        .bg(rgb(p.keycap_bg))
         .border_b_4()
-        .border_color(rgb(KEYCAP_EDGE))
+        .border_color(rgb(p.keycap_edge))
         .shadow_md()
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(19.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(GRAPHITE))
+        .text_color(rgb(p.text))
         .child(label.into())
 }

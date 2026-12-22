@@ -11,7 +11,7 @@ use crate::platform::{self, PrivacyPane};
 use crate::services::hotkeys::{capture_shortcut, format_shortcut_label};
 use crate::state::DictationState;
 use crate::store::ShortcutPref;
-use crate::theme::{CORAL, ERROR_TEXT, GRAPHITE, MUTED, PAPER, SWITCH_GREEN, WHITE};
+use crate::theme::{CORAL, Palette, SWITCH_GREEN, WHITE, palette};
 use crate::views::dashboard::DashboardView;
 
 pub struct SettingsDraft {
@@ -104,6 +104,7 @@ pub fn render_settings_sheet(
     draft: &SettingsDraft,
     cx: &mut Context<DashboardView>,
 ) -> AnyElement {
+    let p = palette(cx);
     let s = state.read(cx);
     let shortcuts = s.shortcuts.clone();
     let any_conflict = shortcuts.iter().any(|sc| sc.conflict);
@@ -131,17 +132,18 @@ pub fn render_settings_sheet(
                     div()
                         .flex_1()
                         .text_size(px(13.0))
-                        .text_color(rgb(GRAPHITE))
+                        .text_color(rgb(p.text))
                         .child(title),
                 )
                 .child(
                     div()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(p.muted))
                         .child(SharedString::from(sc.pref.label.clone())),
                 )
                 .child(secondary_button(
+                    p,
                     SharedString::from(format!("record-sc-{idx}")),
                     if recording { "Press a key…" } else { "Record…" },
                     cx.listener(move |this, _, window, cx| {
@@ -161,7 +163,7 @@ pub fn render_settings_sheet(
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(section_heading(match active_lang {
+            .child(section_heading(p, match active_lang {
                 crate::store::Language::English => "English model",
                 crate::store::Language::Spanish => "Spanish model",
             }));
@@ -186,21 +188,22 @@ pub fn render_settings_sheet(
         model_sec = model_sec
             .child(
                 div()
-                    .text_size(px(12.0))
-                    .line_height(px(17.0))
-                    .text_color(rgb(MUTED))
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .text_color(rgb(p.muted))
                     .child("Use a trusted Auto-AVSR Base .safetensors file (ONNX path lands in M1). Comilla keeps a local path reference."),
             )
             .when_some(draft.model_error.clone(), |el, err| {
                 el.child(
                     div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(ERROR_TEXT))
+                        .text_size(px(13.0))
+                        .text_color(rgb(p.error))
                         .child(SharedString::from(err)),
                 )
             })
             .child(
                 div().flex().child(secondary_button(
+                    p,
                     "btn-choose-model",
                     if custom_name.is_some() {
                         "Replace custom model…"
@@ -274,23 +277,23 @@ pub fn render_settings_sheet(
                 .id("settings-card")
                 .track_focus(&draft.focus)
                 .on_key_down(cx.listener(|this, event, _, cx| record_key(this, event, cx)))
-                .w(px(374.0))
+                .w(px(380.0))
                 .max_h(px(470.0))
                 .overflow_y_scroll()
                 .rounded(px(16.0))
-                .bg(rgb(PAPER))
+                .bg(rgb(p.sheet))
                 .border_1()
-                .border_color(rgba(0x0000001f))
+                .border_color(p.tint(0x1f))
                 .shadow_lg()
-                .p(px(20.0))
+                .p(px(22.0))
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(14.0))
                 .child(
                     div()
-                        .text_size(px(20.0))
+                        .text_size(px(22.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(GRAPHITE))
+                        .text_color(rgb(p.text))
                         .child("Settings"),
                 )
                 // Shortcuts
@@ -299,13 +302,13 @@ pub fn render_settings_sheet(
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .child(section_heading("Shortcuts"))
+                        .child(section_heading(p, "Shortcuts"))
                         .child(shortcut_rows)
                         .when_some(draft.capture_message.clone(), |el, err| {
                             el.child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(rgb(ERROR_TEXT))
+                                    .text_color(rgb(p.error))
                                     .child(SharedString::from(err)),
                             )
                         })
@@ -313,18 +316,19 @@ pub fn render_settings_sheet(
                             el.child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(rgb(ERROR_TEXT))
+                                    .text_color(rgb(p.error))
                                     .child("A shortcut is in use. Release it in the other app and try again."),
                             )
                         })
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .line_height(px(17.0))
-                                .text_color(rgb(MUTED))
+                                .text_size(px(13.0))
+                                .line_height(px(18.0))
+                                .text_color(rgb(p.muted))
                                 .child("A letter, number or punctuation key needs Control, Option, Shift or Command. The two shortcuts cannot be the same."),
                         )
                         .child(div().flex().child(secondary_button(
+                            p,
                             "restore-shortcuts",
                             "Restore defaults",
                             cx.listener(|this, _, _, cx| {
@@ -344,19 +348,20 @@ pub fn render_settings_sheet(
                             }),
                         ))),
                 )
-                .child(divider())
+                .child(divider(p))
                 // Permissions
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .child(section_heading("Permissions"))
+                        .child(section_heading(p, "Permissions"))
                         .child(
                             div()
                                 .flex()
                                 .gap(px(8.0))
                                 .child(secondary_button(
+                                    p,
                                     "set-perm-cam",
                                     "Camera…",
                                     cx.listener(|_, _, _, _| {
@@ -364,6 +369,7 @@ pub fn render_settings_sheet(
                                     }),
                                 ))
                                 .child(secondary_button(
+                                    p,
                                     "set-perm-ax",
                                     "Accessibility…",
                                     cx.listener(|_, _, _, _| {
@@ -372,21 +378,21 @@ pub fn render_settings_sheet(
                                 )),
                         ),
                 )
-                .child(divider())
+                .child(divider(p))
                 // History (placeholders matching M4 contract: opt-in, off by default, never video)
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(7.0))
-                        .child(section_heading("History"))
+                        .gap(px(8.0))
+                        .child(section_heading(p, "History"))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .text_size(px(13.0))
-                                .text_color(rgb(GRAPHITE))
+                                .text_color(rgb(p.text))
                                 .child("Record history")
                                 .child(
                                     Switch::new("set-hist-rec")
@@ -411,7 +417,7 @@ pub fn render_settings_sheet(
                                 .items_center()
                                 .justify_between()
                                 .text_size(px(13.0))
-                                .text_color(rgb(if history_on { GRAPHITE } else { MUTED }))
+                                .text_color(rgb(if history_on { p.text } else { p.muted }))
                                 .child("Learn from history")
                                 .child(
                                     Switch::new("set-hist-learn")
@@ -432,16 +438,16 @@ pub fn render_settings_sheet(
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .line_height(px(17.0))
-                                .text_color(rgb(MUTED))
+                                .text_size(px(13.0))
+                                .line_height(px(18.0))
+                                .text_color(rgb(p.muted))
                                 .child("Keeps dictated text, app identifiers and counts on this Mac. Never video."),
                         )
                         .when_some(draft.reset_error.clone(), |el, err| {
                             el.child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(rgb(ERROR_TEXT))
+                                    .text_color(rgb(p.error))
                                     .child(SharedString::from(err)),
                             )
                         })
@@ -453,7 +459,7 @@ pub fn render_settings_sheet(
                                 .child(
                                     div()
                                         .text_size(px(12.0))
-                                        .text_color(rgb(ERROR_TEXT))
+                                        .text_color(rgb(p.error))
                                         .child("Delete all history and counts? You cannot undo this."),
                                 )
                                 .child(
@@ -482,6 +488,7 @@ pub fn render_settings_sheet(
                                         .child("Delete"),
                                 )
                                 .child(secondary_button(
+                                    p,
                                     "set-reset-cancel",
                                     "Cancel",
                                     cx.listener(|this, _, _, cx| {
@@ -496,6 +503,7 @@ pub fn render_settings_sheet(
                             div()
                                 .flex()
                                 .child(secondary_button(
+                                    p,
                                     "set-reset-btn",
                                     "Reset…",
                                     cx.listener(|this, _, _, cx| {
@@ -508,7 +516,7 @@ pub fn render_settings_sheet(
                                 .into_any_element()
                         }),
                 )
-                .child(divider())
+                .child(divider(p))
                 // Advanced disclosure
                 .child(
                     div()
@@ -530,10 +538,10 @@ pub fn render_settings_sheet(
                                 .child(
                                     div()
                                         .text_size(px(11.0))
-                                        .text_color(rgb(MUTED))
+                                        .text_color(rgb(p.muted))
                                         .child(if draft.advanced_open { "▾" } else { "▸" }),
                                 )
-                                .child(section_heading("Advanced")),
+                                .child(section_heading(p, "Advanced")),
                         )
                         .when_some(advanced_content, |el, content| el.child(content)),
                 )
@@ -549,10 +557,10 @@ pub fn render_settings_sheet(
                                 .px(px(16.0))
                                 .py(px(6.0))
                                 .rounded(px(7.0))
-                                .bg(rgb(GRAPHITE))
+                                .bg(rgb(p.pill_bg))
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(WHITE))
+                                .text_color(rgb(p.pill_fg))
                                 .cursor_pointer()
                                 .hover(|d| d.opacity(0.9))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -570,19 +578,20 @@ pub fn render_settings_sheet(
         .into_any_element()
 }
 
-fn section_heading(text: &'static str) -> impl IntoElement {
+fn section_heading(p: Palette, text: &'static str) -> impl IntoElement {
     div()
         .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(GRAPHITE))
+        .text_color(rgb(p.text))
         .child(text)
 }
 
-fn divider() -> impl IntoElement {
-    div().h(px(1.0)).bg(rgba(0x00000017))
+fn divider(p: Palette) -> impl IntoElement {
+    div().h(px(1.0)).bg(p.tint(0x17))
 }
 
 fn secondary_button(
+    p: Palette,
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
@@ -592,14 +601,14 @@ fn secondary_button(
         .px(px(11.0))
         .py(px(4.0))
         .rounded(px(6.0))
-        .bg(rgb(WHITE))
+        .bg(rgb(p.surface))
         .border_1()
-        .border_color(rgba(0x00000026))
+        .border_color(p.tint(0x26))
         .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(GRAPHITE))
+        .text_color(rgb(p.text))
         .cursor_pointer()
-        .hover(|d| d.bg(rgba(0x00000008)))
+        .hover(move |d| d.bg(p.tint(0x08)))
         .on_click(on_click)
         .child(label.into())
 }
