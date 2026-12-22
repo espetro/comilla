@@ -1,0 +1,605 @@
+use gpui_kit::component::radio::{Radio, RadioGroup};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, rgb, rgba,
+};
+
+use crate::platform::{self, PrivacyPane};
+use crate::services::hotkeys::{capture_shortcut, format_shortcut_label};
+use crate::state::DictationState;
+use crate::store::ShortcutPref;
+use crate::theme::{CORAL, ERROR_TEXT, GRAPHITE, MUTED, PAPER, SWITCH_GREEN, WHITE};
+use crate::views::dashboard::DashboardView;
+
+pub struct SettingsDraft {
+    pub advanced_open: bool,
+    pub confirming_reset: bool,
+    pub recording_slot: Option<usize>,
+    pub capture_message: Option<String>,
+    pub focus: FocusHandle,
+    pub model_error: Option<String>,
+    pub reset_error: Option<String>,
+}
+
+impl SettingsDraft {
+    pub fn open(cx: &mut Context<DashboardView>) -> Self {
+        Self {
+            advanced_open: false,
+            confirming_reset: false,
+            recording_slot: None,
+            capture_message: None,
+            focus: cx.focus_handle(),
+            model_error: None,
+            reset_error: None,
+        }
+    }
+}
+
+fn set_capturing(view: &mut DashboardView, slot: Option<usize>, cx: &mut Context<DashboardView>) {
+    if let Some(d) = view.settings_draft.as_mut() {
+        d.recording_slot = slot;
+    }
+    view.state.update(cx, |st, cx| {
+        st.capturing_shortcut = slot.is_some();
+        cx.notify();
+    });
+    view.sync_shortcuts(cx);
+    cx.notify();
+}
+
+fn record_key(view: &mut DashboardView, event: &KeyDownEvent, cx: &mut Context<DashboardView>) {
+    let Some(slot) = view.settings_draft.as_ref().and_then(|d| d.recording_slot) else {
+        return;
+    };
+    cx.stop_propagation();
+    let key = event.keystroke.key.as_str();
+    if key == "escape" {
+        set_capturing(view, None, cx);
+        return;
+    }
+    let other = view
+        .state
+        .read(cx)
+        .shortcuts
+        .iter()
+        .enumerate()
+        .find(|(i, _)| *i != slot)
+        .map(|(_, s)| s.pref.spec.clone());
+    let m = event.keystroke.modifiers;
+    let result = capture_shortcut(
+        (m.control, m.alt, m.shift, m.platform),
+        key,
+        other.as_deref(),
+    );
+    match result {
+        Ok(spec) => {
+            view.state.update(cx, |st, cx| {
+                if let Some(s) = st.shortcuts.get_mut(slot) {
+                    s.pref.label = format_shortcut_label(&spec);
+                    s.pref.spec = spec;
+                    s.pref.enabled = true;
+                }
+                st.sync_shortcuts_to_store();
+                cx.notify();
+            });
+            if let Some(d) = view.settings_draft.as_mut() {
+                d.capture_message = None;
+            }
+            set_capturing(view, None, cx);
+        }
+        Err(message) => {
+            if let Some(d) = view.settings_draft.as_mut() {
+                d.capture_message = Some(message);
+            }
+            cx.notify();
+        }
+    }
+}
+
+pub fn render_settings_sheet(
+    state: &Entity<DictationState>,
+    draft: &SettingsDraft,
+    cx: &mut Context<DashboardView>,
+) -> AnyElement {
+    let s = state.read(cx);
+    let shortcuts = s.shortcuts.clone();
+    let any_conflict = shortcuts.iter().any(|sc| sc.conflict);
+    let history_on = s.store.data.history.record_enabled;
+    let learn_on = s.store.data.history.learn_enabled;
+    let use_custom = s.store.data.model.use_custom;
+    let custom_name = s.store.data.model.custom_name.clone();
+    let active_lang = s.language();
+
+    let mut shortcut_rows = div().flex().flex_col().gap(px(8.0));
+    for (idx, sc) in shortcuts.iter().enumerate() {
+        let title = if idx == 0 {
+            "Start/stop dictation"
+        } else {
+            "Secondary"
+        };
+        let recording = draft.recording_slot == Some(idx);
+        shortcut_rows = shortcut_rows.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(13.0))
+                        .text_color(rgb(GRAPHITE))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(MUTED))
+                        .child(SharedString::from(sc.pref.label.clone())),
+                )
+                .child(secondary_button(
+                    SharedString::from(format!("record-sc-{idx}")),
+                    if recording { "Press a key…" } else { "Record…" },
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(d) = this.settings_draft.as_mut() {
+                            d.capture_message = None;
+                            d.focus.focus(window, cx);
+                        }
+                        set_capturing(this, Some(idx), cx);
+                    }),
+                )),
+        );
+    }
+
+    let advanced_content = if draft.advanced_open {
+        let mut model_sec = div()
+            .pt(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_heading(match active_lang {
+                crate::store::Language::English => "English model",
+                crate::store::Language::Spanish => "Spanish model",
+            }));
+
+        if let Some(name) = &custom_name {
+            model_sec = model_sec.child(
+                RadioGroup::vertical("model-radio-group")
+                    .selected_index(Some(if use_custom { 1 } else { 0 }))
+                    .on_change(cx.listener(|this, idx, _, cx| {
+                        let custom = *idx == 1;
+                        this.state.update(cx, |st, cx| {
+                            st.store.data.model.use_custom = custom;
+                            let _ = st.store.save();
+                            cx.notify();
+                        });
+                    }))
+                    .child(Radio::new("model-default").label("Default · Auto-AVSR Base"))
+                    .child(Radio::new("model-custom").label(name.clone())),
+            );
+        }
+
+        model_sec = model_sec
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(rgb(MUTED))
+                    .child("Use a trusted Auto-AVSR Base .safetensors file (ONNX path lands in M1). Comilla keeps a local path reference."),
+            )
+            .when_some(draft.model_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(ERROR_TEXT))
+                        .child(SharedString::from(err)),
+                )
+            })
+            .child(
+                div().flex().child(secondary_button(
+                    "btn-choose-model",
+                    if custom_name.is_some() {
+                        "Replace custom model…"
+                    } else {
+                        "Choose custom model…"
+                    },
+                    cx.listener(|_, _, _, cx| {
+                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Choose .safetensors model".into()),
+                        });
+                        cx.spawn(async move |view, cx| {
+                            if let Ok(Ok(Some(paths))) = rx.await {
+                                if let Some(path) = paths.into_iter().next() {
+                                    let _ = view.update(cx, |this, cx| {
+                                        let is_st = path
+                                            .extension()
+                                            .and_then(|e| e.to_str())
+                                            .map(|e| e.eq_ignore_ascii_case("safetensors"))
+                                            .unwrap_or(false);
+                                        if !is_st {
+                                            if let Some(d) = this.settings_draft.as_mut() {
+                                                d.model_error = Some(
+                                                    "Select a .safetensors model file.".into(),
+                                                );
+                                            }
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let name = path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| "custom.safetensors".into());
+                                        if let Some(d) = this.settings_draft.as_mut() {
+                                            d.model_error = None;
+                                        }
+                                        this.state.update(cx, |st, cx| {
+                                            st.store.data.model.custom_path =
+                                                Some(path.to_string_lossy().to_string());
+                                            st.store.data.model.custom_name = Some(name);
+                                            st.store.data.model.use_custom = true;
+                                            let _ = st.store.save();
+                                            cx.notify();
+                                        });
+                                    });
+                                }
+                            }
+                        })
+                        .detach();
+                    }),
+                )),
+            );
+        Some(model_sec)
+    } else {
+        None
+    };
+
+    div()
+        .id("sheet-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x0000004d))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(10.0))
+        .child(
+            div()
+                .id("settings-card")
+                .track_focus(&draft.focus)
+                .on_key_down(cx.listener(|this, event, _, cx| record_key(this, event, cx)))
+                .w(px(374.0))
+                .max_h(px(470.0))
+                .overflow_y_scroll()
+                .rounded(px(16.0))
+                .bg(rgb(PAPER))
+                .border_1()
+                .border_color(rgba(0x0000001f))
+                .shadow_lg()
+                .p(px(20.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(20.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(GRAPHITE))
+                        .child("Settings"),
+                )
+                // Shortcuts
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(section_heading("Shortcuts"))
+                        .child(shortcut_rows)
+                        .when_some(draft.capture_message.clone(), |el, err| {
+                            el.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(ERROR_TEXT))
+                                    .child(SharedString::from(err)),
+                            )
+                        })
+                        .when(any_conflict, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(ERROR_TEXT))
+                                    .child("A shortcut is in use. Release it in the other app and try again."),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .text_color(rgb(MUTED))
+                                .child("A letter, number or punctuation key needs Control, Option, Shift or Command. The two shortcuts cannot be the same."),
+                        )
+                        .child(div().flex().child(secondary_button(
+                            "restore-shortcuts",
+                            "Restore defaults",
+                            cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |st, cx| {
+                                    for (slot, pref) in
+                                        st.shortcuts.iter_mut().zip(ShortcutPref::default_slots())
+                                    {
+                                        slot.pref = pref;
+                                    }
+                                    st.sync_shortcuts_to_store();
+                                    cx.notify();
+                                });
+                                if let Some(d) = this.settings_draft.as_mut() {
+                                    d.capture_message = None;
+                                }
+                                set_capturing(this, None, cx);
+                            }),
+                        ))),
+                )
+                .child(divider())
+                // Permissions
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(section_heading("Permissions"))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child(secondary_button(
+                                    "set-perm-cam",
+                                    "Camera…",
+                                    cx.listener(|_, _, _, _| {
+                                        platform::open_privacy_settings(PrivacyPane::Camera);
+                                    }),
+                                ))
+                                .child(secondary_button(
+                                    "set-perm-ax",
+                                    "Accessibility…",
+                                    cx.listener(|_, _, _, _| {
+                                        platform::open_privacy_settings(PrivacyPane::Accessibility);
+                                    }),
+                                )),
+                        ),
+                )
+                .child(divider())
+                // History (placeholders matching M4 contract: opt-in, off by default, never video)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.0))
+                        .child(section_heading("History"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(13.0))
+                                .text_color(rgb(GRAPHITE))
+                                .child("Record history")
+                                .child(
+                                    Switch::new("set-hist-rec")
+                                        .checked(history_on)
+                                        .color(rgb(SWITCH_GREEN))
+                                        .on_click(cx.listener(|this, checked, _, cx| {
+                                            let val = *checked;
+                                            this.state.update(cx, |st, cx| {
+                                                st.store.data.history.record_enabled = val;
+                                                if !val {
+                                                    st.store.data.history.learn_enabled = false;
+                                                }
+                                                let _ = st.store.save();
+                                                cx.notify();
+                                            });
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(13.0))
+                                .text_color(rgb(if history_on { GRAPHITE } else { MUTED }))
+                                .child("Learn from history")
+                                .child(
+                                    Switch::new("set-hist-learn")
+                                        .checked(learn_on)
+                                        .color(rgb(SWITCH_GREEN))
+                                        .on_click(cx.listener(|this, checked, _, cx| {
+                                            if !this.state.read(cx).store.data.history.record_enabled {
+                                                return;
+                                            }
+                                            let val = *checked;
+                                            this.state.update(cx, |st, cx| {
+                                                st.store.data.history.learn_enabled = val;
+                                                let _ = st.store.save();
+                                                cx.notify();
+                                            });
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .text_color(rgb(MUTED))
+                                .child("Keeps dictated text, app identifiers and counts on this Mac. Never video."),
+                        )
+                        .when_some(draft.reset_error.clone(), |el, err| {
+                            el.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(ERROR_TEXT))
+                                    .child(SharedString::from(err)),
+                            )
+                        })
+                        .child(if draft.confirming_reset {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(ERROR_TEXT))
+                                        .child("Delete all history and counts? You cannot undo this."),
+                                )
+                                .child(
+                                    div()
+                                        .id("set-reset-confirm")
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(CORAL))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(WHITE))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let res = this.state.update(cx, |st, cx| {
+                                                let r = st.store.reset_history();
+                                                cx.notify();
+                                                r
+                                            });
+                                            if let Some(d) = this.settings_draft.as_mut() {
+                                                d.confirming_reset = false;
+                                                d.reset_error = res.err().map(|e| e.to_string());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Delete"),
+                                )
+                                .child(secondary_button(
+                                    "set-reset-cancel",
+                                    "Cancel",
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(d) = this.settings_draft.as_mut() {
+                                            d.confirming_reset = false;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .child(secondary_button(
+                                    "set-reset-btn",
+                                    "Reset…",
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(d) = this.settings_draft.as_mut() {
+                                            d.confirming_reset = true;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .into_any_element()
+                        }),
+                )
+                .child(divider())
+                // Advanced disclosure
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id("set-adv-toggle")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(d) = this.settings_draft.as_mut() {
+                                        d.advanced_open = !d.advanced_open;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(MUTED))
+                                        .child(if draft.advanced_open { "▾" } else { "▸" }),
+                                )
+                                .child(section_heading("Advanced")),
+                        )
+                        .when_some(advanced_content, |el, content| el.child(content)),
+                )
+                // Footer
+                .child(
+                    div()
+                        .pt(px(6.0))
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("set-done")
+                                .px(px(16.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(rgb(GRAPHITE))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(WHITE))
+                                .cursor_pointer()
+                                .hover(|d| d.opacity(0.9))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    set_capturing(this, None, cx);
+                                    this.settings_draft = None;
+                                    this.state.update(cx, |st, cx| {
+                                        st.close_sheet();
+                                        cx.notify();
+                                    });
+                                }))
+                                .child("Done"),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn section_heading(text: &'static str) -> impl IntoElement {
+    div()
+        .text_size(px(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(GRAPHITE))
+        .child(text)
+}
+
+fn divider() -> impl IntoElement {
+    div().h(px(1.0)).bg(rgba(0x00000017))
+}
+
+fn secondary_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .px(px(11.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .bg(rgb(WHITE))
+        .border_1()
+        .border_color(rgba(0x00000026))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(GRAPHITE))
+        .cursor_pointer()
+        .hover(|d| d.bg(rgba(0x00000008)))
+        .on_click(on_click)
+        .child(label.into())
+}
