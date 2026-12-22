@@ -12,23 +12,14 @@ struct ComillaSettings: View {
     @State private var error: String?
     @State private var confirmingReset = false
     @State private var resetError: String?
+    @State private var recorder = ShortcutRecorder()
+    @State private var recording: Shortcut.Slot?
+    @State private var captureMessage: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Settings").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Dictation shortcuts").font(.headline)
-                HStack(spacing: 22) {
-                    ForEach(state.shortcuts, id: \.key) { shortcut in
-                        Toggle(shortcut.key.label, isOn: state.binding(for: shortcut))
-                            .toggleStyle(.switch).controlSize(.small)
-                    }
-                }
-                if state.shortcuts.contains(where: \.conflict) {
-                    Text("A shortcut is in use. Release it in the other app and try again.")
-                        .foregroundStyle(.secondary).font(.callout)
-                }
-            }
+            shortcutSettings
             Divider()
             VStack(alignment: .leading, spacing: 9) {
                 Text("Permissions").font(.headline)
@@ -59,7 +50,70 @@ struct ComillaSettings: View {
             do { try importFile(result.get()) } catch { self.error = error.localizedDescription }
         }
         .interactiveDismissDisabled(importing != nil)
-        .onDisappear { importing?.cancel() }
+        .onDisappear {
+            importing?.cancel()
+            recorder.stop()
+        }
+    }
+
+    private var shortcutSettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Shortcuts").font(.headline)
+            ForEach(state.shortcuts, id: \.slot) { shortcut in
+                HStack {
+                    Text(shortcut.slot.title)
+                    Spacer()
+                    Text(shortcut.label).foregroundStyle(.secondary)
+                    Button(recording == shortcut.slot ? "Press a key…" : "Record…") {
+                        if recording == shortcut.slot {
+                            recorder.stop()
+                            recording = nil
+                            captureMessage = nil
+                        } else {
+                            beginRecording(shortcut)
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            }
+            if let captureMessage {
+                Text(captureMessage).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            if state.shortcuts.contains(where: \.conflict) {
+                Text("A shortcut is in use. Release it in the other app and try again.")
+                    .foregroundStyle(.secondary).font(.callout)
+            }
+            Text("A letter, number or punctuation key needs Control, Option, Shift or Command. The two shortcuts cannot be the same.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button("Restore defaults") {
+                recorder.stop()
+                recording = nil
+                captureMessage = nil
+                state.restoreDefaultShortcuts()
+            }
+        }
+    }
+
+    private func beginRecording(_ shortcut: Shortcut) {
+        captureMessage = nil
+        recording = shortcut.slot
+        recorder.start { stroke in
+            switch state.assign(stroke, to: shortcut) {
+            case .ok:
+                captureMessage = nil
+                recording = nil
+                return true
+            case .missingModifier:
+                captureMessage = "Add Control, Option, Shift or Command."
+                return false
+            case .conflict:
+                captureMessage = "That combination is already used."
+                return false
+            }
+        } cancel: {
+            captureMessage = nil
+            recording = nil
+        }
     }
 
     private var historySettings: some View {
