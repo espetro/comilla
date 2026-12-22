@@ -5,6 +5,10 @@ extension Dictation {
     func binding(for shortcut: Shortcut) -> Binding<Bool> {
         Binding(get: { shortcut.isRegistered }, set: { self.setShortcut(shortcut, enabled: $0) })
     }
+
+    var reviewedText: Binding<String> {
+        Binding(get: { self.pending }, set: { self.revisePending($0) })
+    }
 }
 
 struct Dashboard: View {
@@ -158,7 +162,7 @@ struct Dashboard: View {
                 .frame(maxWidth: .infinity, minHeight: 46).contentShape(Capsule())
             }
             .buttonStyle(ActionStyle(recording: state.phase == .recording))
-            .disabled(state.phase == .reading)
+            .disabled(state.phase == .reading || (state.holdingForInsert && !state.pendingInsertable))
         }
     }
 }
@@ -190,7 +194,7 @@ struct ComillaOptions: View {
                 if inMenuBar { state.openWindow() }
                 state.previewCamera()
             }
-            .disabled(!state.canConfigure || state.cameraBlocked || !state.pending.isEmpty)
+            .disabled(!state.canConfigure || state.cameraBlocked || state.holdingForInsert)
             Divider()
         }
         Button("About Comilla") { NSApp.orderFrontStandardAboutPanel(nil) }
@@ -313,7 +317,7 @@ private struct Viewfinder: View {
             } else if state.phase == .starting {
                 Label("Starting…", systemImage: "video")
             } else if hasResult {
-                Image(systemName: state.pending.isEmpty ? "checkmark.circle.fill" : "text.cursor")
+                Image(systemName: state.holdingForInsert ? "text.cursor" : "checkmark.circle.fill")
                     .foregroundStyle(Color.coral)
                 Text(state.status)
             } else {
@@ -340,12 +344,25 @@ private struct Viewfinder: View {
 
     private var result: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ScrollView {
-                Text(state.pending.isEmpty ? state.transcript : state.pending)
-                    .font(.system(size: 20, weight: .medium)).lineSpacing(3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            if state.holdingForInsert {
+                TextEditor(text: state.reviewedText)
+                    .font(.system(size: 20, weight: .medium))
+                    .lineSpacing(3)
+                    .foregroundStyle(.white)
+                    .scrollContentBackground(.hidden)
+                    .textEditorStyle(.plain)
+                    .tint(.coral)
+                    .scrollIndicators(.hidden)
+                    .accessibilityLabel("Transcript")
+                    .accessibilityHint("Edit before inserting")
+            } else {
+                ScrollView {
+                    Text(state.transcript)
+                        .font(.system(size: 20, weight: .medium)).lineSpacing(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-            Text(state.pending.isEmpty ? "Check the text in your field." : "These words have not been typed yet.")
+            Text(state.holdingForInsert ? "These words have not been typed yet." : "Check the text in your field.")
                 .font(.callout).foregroundStyle(.white.opacity(0.68))
         }
         .padding(.horizontal, 18).padding(.top, 47).padding(.bottom, 16)
@@ -476,9 +493,10 @@ struct Indicator: View {
             } else if state.phase == .waiting {
                 Button("Start") { state.toggle() }.foregroundStyle(Color.coral)
             } else if !state.phase.active {
-                if !state.pending.isEmpty {
+                if state.holdingForInsert {
                     Button(state.hasAccess ? "Insert" : "Enable") { state.insertPending() }
                         .foregroundStyle(Color.coral)
+                        .disabled(!state.pendingInsertable)
                 } else if state.cameraBlocked {
                     Button("Settings") { state.showSetup(.camera) }.foregroundStyle(Color.coral)
                 } else {
