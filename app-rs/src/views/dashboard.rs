@@ -4,8 +4,10 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, FocusHandle, Subscription, relative, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    ObjectFit, Render, RenderImage, SharedString, StyledImage, StatefulInteractiveElement, Styled, Window, div, img, px, rgb, rgba,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ObjectFit, ParentElement, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, div, img, px, relative,
+    rgb, rgba,
 };
 
 use crate::state::{DictationState, Phase, PrimaryAction, SetupStep, Sheet, format_duration};
@@ -248,54 +250,105 @@ impl DashboardView {
             .flex()
             .flex_col()
             .gap(px(1.0))
-            .child(self.menu_item("opt-settings", "Settings…", Some("⌘,"), can_cfg, cx, |this, w, cx| {
-                this.open_settings(w, cx);
-            }))
-            .child(self.menu_item("opt-phrases", "Saved phrases…", None, can_cfg, cx, |this, w, cx| {
-                this.open_phrases(w, cx);
-            }))
-            .child(self.menu_item("opt-setup", "Setup…", None, can_cfg, cx, |this, _, cx| {
-                this.options_open = false;
-                this.setup_word_count = 1;
-                this.state.update(cx, |st, cx| {
-                    st.show_setup(SetupStep::Camera);
-                    cx.notify();
-                });
-            }))
-            .child(self.menu_item("opt-preview", "Preview camera", None, can_preview, cx, |this, _, cx| {
-                this.options_open = false;
-                this.state.update(cx, |st, cx| {
-                    st.preview_camera();
-                    cx.notify();
-                });
-            }))
+            .child(self.menu_item(
+                "opt-settings",
+                "Settings…",
+                Some("⌘,"),
+                can_cfg,
+                cx,
+                |this, w, cx| {
+                    this.open_settings(w, cx);
+                },
+            ))
+            .child(self.menu_item(
+                "opt-phrases",
+                "Saved phrases…",
+                None,
+                can_cfg,
+                cx,
+                |this, w, cx| {
+                    this.open_phrases(w, cx);
+                },
+            ))
+            .child(
+                self.menu_item("opt-setup", "Setup…", None, can_cfg, cx, |this, _, cx| {
+                    this.options_open = false;
+                    this.setup_word_count = 1;
+                    this.state.update(cx, |st, cx| {
+                        st.show_setup(SetupStep::Camera);
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(self.menu_item(
+                "opt-preview",
+                "Preview camera",
+                None,
+                can_preview,
+                cx,
+                |this, _, cx| {
+                    this.options_open = false;
+                    this.state.update(cx, |st, cx| {
+                        st.preview_camera();
+                        cx.notify();
+                    });
+                },
+            ))
             .when(std::env::var_os("COMILLA_DEMO").is_some(), |menu| {
                 menu.child(div().h(px(1.0)).mx(px(10.0)).my(px(4.0)).bg(p.tint(0x18)))
-                    .child(self.menu_item("opt-demo-review", "Demo: Review pending", None, !active, cx, |this, _, cx| {
-                        this.options_open = false;
-                        this.state.update(cx, |st, cx| {
-                            st.simulate_pending_review();
-                            cx.notify();
-                        });
-                    }))
-                    .child(self.menu_item("opt-demo-problem", "Demo: Error state", None, !active, cx, |this, _, cx| {
-                        this.options_open = false;
-                        this.state.update(cx, |st, cx| {
-                            st.show_demo_problem("Face the camera");
-                            cx.notify();
-                        });
-                    }))
+                    .child(self.menu_item(
+                        "opt-demo-review",
+                        "Demo: Review pending",
+                        None,
+                        !active,
+                        cx,
+                        |this, _, cx| {
+                            this.options_open = false;
+                            this.state.update(cx, |st, cx| {
+                                st.simulate_pending_review();
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(self.menu_item(
+                        "opt-demo-problem",
+                        "Demo: Error state",
+                        None,
+                        !active,
+                        cx,
+                        |this, _, cx| {
+                            this.options_open = false;
+                            this.state.update(cx, |st, cx| {
+                                st.show_demo_problem("Face the camera");
+                                cx.notify();
+                            });
+                        },
+                    ))
             })
             .child(div().h(px(1.0)).mx(px(10.0)).my(px(4.0)).bg(p.tint(0x18)))
-            .child(self.menu_item("opt-about", "About Comilla", None, true, cx, |this, _, cx| {
-                this.options_open = false;
-                crate::platform::show_about_panel();
-                cx.notify();
-            }))
-            .child(self.menu_item("opt-quit", "Quit Comilla", Some("⌘Q"), true, cx, |this, _, cx| {
-                this.options_open = false;
-                (this.on_quit)(cx);
-            }))
+            .child(self.menu_item(
+                "opt-about",
+                "About Comilla",
+                None,
+                true,
+                cx,
+                |this, _, cx| {
+                    this.options_open = false;
+                    crate::platform::show_about_panel();
+                    cx.notify();
+                },
+            ))
+            .child(self.menu_item(
+                "opt-quit",
+                "Quit Comilla",
+                Some("⌘Q"),
+                true,
+                cx,
+                |this, _, cx| {
+                    this.options_open = false;
+                    (this.on_quit)(cx);
+                },
+            ))
             .into_any_element()
     }
 
@@ -329,13 +382,31 @@ impl DashboardView {
             })
             .child(label)
             .when_some(kbd, |el, k| {
-                el.child(div().text_size(px(12.0)).text_color(rgb(p.icon_muted)).child(k))
+                el.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(p.icon_muted))
+                        .child(k),
+                )
             })
             .into_any_element()
     }
 
     fn render_viewfinder(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (phase, has_result, active, status, hint, seconds, has_preview, camera_blocked, transcript, draft, holding, preview) = {
+        let (
+            phase,
+            has_result,
+            active,
+            status,
+            hint,
+            seconds,
+            has_preview,
+            camera_blocked,
+            transcript,
+            draft,
+            holding,
+            preview,
+        ) = {
             let s = self.state.read(cx);
             (
                 s.phase.clone(),
@@ -378,24 +449,22 @@ impl DashboardView {
                 .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(LEMON)))
                 .child("Finishing…")
                 .into_any_element(),
-            _ if has_result => {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_color(rgb(CORAL))
-                    .child(ui_icon(
-                        if holding {
-                            icons::CURSOR
-                        } else {
-                            icons::CHECK_CIRCLE
-                        },
-                        13.0,
-                        CORAL,
-                    ))
-                    .child(SharedString::from(status.clone()))
-                    .into_any_element()
-            }
+            _ if has_result => div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_color(rgb(CORAL))
+                .child(ui_icon(
+                    if holding {
+                        icons::TEXT_CURSOR
+                    } else {
+                        icons::CHECK_CIRCLE
+                    },
+                    13.0,
+                    CORAL,
+                ))
+                .child(SharedString::from(status.clone()))
+                .into_any_element(),
             _ => div()
                 .flex()
                 .items_center()
@@ -731,7 +800,7 @@ impl DashboardView {
                                 this.open_phrases(w, cx);
                             }))
                     })
-                    .child(setting_label(pal, icons::QUOTES, "Saved phrases"))
+                    .child(setting_label(pal, icons::QUOTE, "Saved phrases"))
                     .child(
                         div()
                             .flex()
@@ -772,7 +841,8 @@ impl DashboardView {
         let icon = match action {
             PrimaryAction::Cancel => Some(icons::CLOSE),
             PrimaryAction::Stop { .. } => Some(icons::STOP),
-            PrimaryAction::Insert | PrimaryAction::EnableTyping => Some(icons::CURSOR),
+            PrimaryAction::Insert => Some(icons::TEXT_CURSOR),
+            PrimaryAction::EnableTyping => Some(icons::KEYBOARD),
             PrimaryAction::SetUpCamera => Some(icons::VIDEO),
             PrimaryAction::Finishing | PrimaryAction::Start => None,
         };
@@ -849,11 +919,7 @@ impl DashboardView {
     }
 }
 
-pub fn setting_label(
-    p: Palette,
-    icon: &'static str,
-    title: &'static str,
-) -> impl IntoElement {
+pub fn setting_label(p: Palette, icon: &'static str, title: &'static str) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -908,9 +974,10 @@ pub fn render_language_picker<T: 'static>(
                 }))
                 .when(is_on, |d| d.bg(rgb(p.selected_segment)).shadow_sm())
                 .when(!disabled, |d| {
-                    d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                        cb(this, lang, cx);
-                    }))
+                    d.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cb(this, lang, cx);
+                        }))
                 })
                 .child(lang.title()),
         );

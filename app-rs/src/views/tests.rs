@@ -18,7 +18,7 @@ use crate::history::{Correction, Entry, History};
 use crate::models::ModelFiles;
 use crate::state::{DictationState, Phase, SetupStep};
 use crate::store::LocalStore;
-use crate::theme::{Palette, palette};
+use crate::theme::{Palette, SHEET_SAFE_TOP, palette};
 use crate::views::dashboard::DashboardView;
 use crate::views::hud::HudView;
 
@@ -228,7 +228,10 @@ fn recording_previews_and_stopping_hides_it(cx: &mut TestAppContext) {
     let (state, _, cx) = open(cx, state);
     let hud_state = state.clone();
 
-    for end in [DictationState::stop as fn(&mut DictationState), DictationState::cancel] {
+    for end in [
+        DictationState::stop as fn(&mut DictationState),
+        DictationState::cancel,
+    ] {
         state.update(cx, |st, _| st.toggle());
         pump(&state, true, cx);
         state.read_with(cx, |st, _| assert_eq!(st.phase, Phase::Recording));
@@ -266,6 +269,80 @@ fn settings_history_toggles_redraw(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn settings_sheet_keeps_done_below_the_traffic_lights(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, ready());
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_settings(window, cx)));
+    redraw(cx);
+    let card = cx.debug_bounds("settings-card").expect("settings-card");
+    let footer = cx.debug_bounds("settings-footer").expect("settings-footer");
+    let body = cx.debug_bounds("settings-body").expect("settings-body");
+    let card_top = f32::from(card.origin.y);
+    assert!(
+        card_top >= SHEET_SAFE_TOP - 0.5,
+        "card top {card_top} under the traffic-light inset"
+    );
+    assert!(footer.origin.y > body.origin.y);
+    let before = footer.origin.y;
+    cx.simulate_event(ScrollEvent {
+        position: body.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        ..Default::default()
+    });
+    redraw(cx);
+    let after = cx.debug_bounds("settings-footer").expect("settings-footer");
+    assert_eq!(after.origin.y, before, "Done scrolled with the body");
+}
+
+#[gpui::test]
+fn phrases_sheet_keeps_save_in_the_footer(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, ready());
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_phrases(window, cx)));
+    redraw(cx);
+    let card = cx.debug_bounds("phrases-card").expect("phrases-card");
+    assert!(f32::from(card.origin.y) >= SHEET_SAFE_TOP - 0.5);
+    let footer = cx.debug_bounds("phrases-footer").expect("phrases-footer");
+    let save = cx.debug_bounds("phr-save").expect("phr-save");
+    assert!(save.origin.y >= footer.origin.y);
+}
+
+#[gpui::test]
+fn setup_keeps_cta_when_the_body_scrolls(cx: &mut TestAppContext) {
+    let (state, _, cx) = open(cx, ready());
+    state.update(cx, |st, _| st.show_setup(SetupStep::Camera));
+    redraw(cx);
+    let body = cx.debug_bounds("setup-body").expect("setup-body");
+    let cta = cx.debug_bounds("setup-cta").expect("setup-cta");
+    assert!(cta.origin.y > body.origin.y);
+    let before = cta.origin.y;
+    cx.simulate_event(ScrollEvent {
+        position: body.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        ..Default::default()
+    });
+    redraw(cx);
+    let after = cx.debug_bounds("setup-cta").expect("setup-cta");
+    assert_eq!(after.origin.y, before, "setup CTA scrolled with the body");
+}
+
+#[gpui::test]
+fn model_setup_keeps_cta_below_the_body(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("comilla-model-cta-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let missing = ready().with_models(
+        ModelFiles::new(&dir),
+        Box::new(StubModelDownloader::default()),
+    );
+    let (_, view, cx) = open(cx, missing);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.focus_model_setup(window, cx)));
+    redraw(cx);
+    let body = cx
+        .debug_bounds("model-setup-body")
+        .expect("model-setup-body");
+    let cta = cx.debug_bounds("model-cta").expect("model-cta");
+    assert!(cta.origin.y > body.origin.y);
+}
+
 /// Settings open on a store that holds files, with one dictation recorded.
 fn exporting<'a>(
     cx: &'a mut TestAppContext,
@@ -298,10 +375,10 @@ fn exporting<'a>(
     let (state, view, cx) = open(cx, DictationState::new(store));
     cx.update(|window, cx| view.update(cx, |v, cx| v.open_settings(window, cx)));
     redraw(cx);
-    // The History section starts below the card's fold.
-    let card = cx.debug_bounds("settings-card").expect("settings-card");
+    // History lives in the scrolling body; the Done footer stays put.
+    let body = cx.debug_bounds("settings-body").expect("settings-body");
     cx.simulate_event(ScrollEvent {
-        position: card.center(),
+        position: body.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
         ..Default::default()
     });
@@ -420,7 +497,10 @@ fn insert(state: &Entity<DictationState>, cx: &mut VisualTestContext) {
 }
 
 fn entry(dir: &Path) -> Entry {
-    History::new(dir.into()).entries().pop().expect("a history entry")
+    History::new(dir.into())
+        .entries()
+        .pop()
+        .expect("a history entry")
 }
 
 #[gpui::test]

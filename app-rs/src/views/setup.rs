@@ -129,7 +129,11 @@ pub fn render_setup_body(
                         .gap(px(3.0))
                         .text_size(px(17.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(div().text_color(rgb(p.text)).child(SharedString::from(shown_text)))
+                        .child(
+                            div()
+                                .text_color(rgb(p.text))
+                                .child(SharedString::from(shown_text)),
+                        )
                         .when(!remaining.is_empty(), |el| {
                             el.child(
                                 div()
@@ -137,7 +141,13 @@ pub fn render_setup_body(
                                     .child(SharedString::from(remaining)),
                             )
                         })
-                        .child(div().w(px(2.0)).h(px(20.0)).rounded(px(1.0)).bg(rgb(accent))),
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h(px(20.0))
+                                .rounded(px(1.0))
+                                .bg(rgb(accent)),
+                        ),
                 )
                 .into_any_element()
         }
@@ -207,7 +217,11 @@ pub fn render_setup_body(
                                     .gap(px(4.0))
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if has_access { SWITCH_GREEN } else { p.muted }))
+                                    .text_color(rgb(if has_access {
+                                        SWITCH_GREEN
+                                    } else {
+                                        p.muted
+                                    }))
                                     .when(has_access, |d| {
                                         d.child(ui_icon(icons::CHECK_CIRCLE, 13.0, SWITCH_GREEN))
                                     })
@@ -235,7 +249,9 @@ pub fn render_setup_body(
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .when(!symbols.is_empty(), |el| el.child(keycap(p, symbols.clone())))
+                            .when(!symbols.is_empty(), |el| {
+                                el.child(keycap(p, symbols.clone()))
+                            })
                             .child(keycap(p, key.clone())),
                     );
                 }
@@ -268,12 +284,18 @@ pub fn render_setup_body(
         SetupStep::Camera => div()
             .flex()
             .justify_center()
-            .child(render_language_picker(lang, &languages, false, cx, |this, l, cx| {
-                this.state.update(cx, |st, cx| {
-                    st.set_language(l);
-                    cx.notify();
-                });
-            }))
+            .child(render_language_picker(
+                lang,
+                &languages,
+                false,
+                cx,
+                |this, l, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.set_language(l);
+                        cx.notify();
+                    });
+                },
+            ))
             .into_any_element(),
         SetupStep::Typing if !has_access => div()
             .id("setup-repair-link")
@@ -407,7 +429,11 @@ pub fn render_setup_body(
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.muted))
             .child(ui_icon(
-                if camera_on { icons::VIDEO } else { icons::VIDEO_OFF },
+                if camera_on {
+                    icons::VIDEO
+                } else {
+                    icons::VIDEO_OFF
+                },
                 13.0,
                 p.muted,
             ))
@@ -419,40 +445,53 @@ pub fn render_setup_body(
         .flex_1()
         .flex()
         .flex_col()
-        .items_center()
+        .min_h_0()
         .child(
             div()
-                .relative()
+                .id("setup-body")
+                .debug_selector(|| "setup-body".into())
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .w_full()
-                .h(px(154.0))
-                .rounded(px(22.0))
-                .overflow_hidden()
-                .bg(rgb(if light { LEMON } else { GRAPHITE }))
-                .mb(px(12.0))
-                .child(dot_grid(light))
-                .child(illustration),
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(154.0))
+                        .rounded(px(22.0))
+                        .overflow_hidden()
+                        .bg(rgb(if light { LEMON } else { GRAPHITE }))
+                        .mb(px(12.0))
+                        .child(dot_grid(light))
+                        .child(illustration),
+                )
+                .child(
+                    div()
+                        .text_size(px(24.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .max_w(px(338.0))
+                        .pt(px(8.0))
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .text_color(p.text_alpha(0xd1))
+                        .child(SharedString::from(detail)),
+                )
+                .child(div().pt(px(14.0)).child(supplement)),
         )
-        .child(
-            div()
-                .text_size(px(24.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(p.text))
-                .child(title),
-        )
-        .child(
-            div()
-                .max_w(px(338.0))
-                .pt(px(8.0))
-                .text_size(px(14.0))
-                .line_height(px(20.0))
-                .text_color(p.text_alpha(0xd1))
-                .child(SharedString::from(detail)),
-        )
-        .child(div().pt(px(14.0)).child(supplement))
-        .child(div().flex_1())
         .child(
             div()
                 .id("setup-cta")
+                .debug_selector(|| "setup-cta".into())
+                .flex_shrink_0()
                 .w_full()
                 .h(px(46.0))
                 .rounded(px(23.0))
@@ -469,9 +508,7 @@ pub fn render_setup_body(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.update(cx, |st, cx| {
                         match step {
-                            SetupStep::Camera
-                                if st.camera_access == CameraAccess::Restricted =>
-                            {
+                            SetupStep::Camera if st.camera_access == CameraAccess::Restricted => {
                                 st.finish_setup();
                             }
                             SetupStep::Camera if st.camera_blocked() => {
@@ -488,11 +525,12 @@ pub fn render_setup_body(
                             }
                             SetupStep::Typing | SetupStep::Repair => {
                                 if st.has_access {
-                                    st.setup = Some(if st.camera_access == CameraAccess::Authorized {
-                                        SetupStep::Practice
-                                    } else {
-                                        SetupStep::Camera
-                                    });
+                                    st.setup =
+                                        Some(if st.camera_access == CameraAccess::Authorized {
+                                            SetupStep::Practice
+                                        } else {
+                                            SetupStep::Camera
+                                        });
                                 } else {
                                     platform::open_privacy_settings(PrivacyPane::Accessibility);
                                 }
@@ -515,11 +553,12 @@ pub fn render_setup_body(
                 }))
                 .child(action_title)
                 .when(opens_settings, |d| {
-                    d.child(ui_icon(icons::ARROW_UP_RIGHT, 14.0, p.pill_fg))
+                    d.child(ui_icon(icons::EXTERNAL_LINK, 14.0, p.pill_fg))
                 }),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .h(px(36.0))
                 .flex()
                 .items_center()

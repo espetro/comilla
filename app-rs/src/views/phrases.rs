@@ -3,13 +3,14 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
 use crate::state::DictationState;
 use crate::store::{Language, PhraseList};
 use crate::theme::{SWITCH_GREEN, palette};
 use crate::views::dashboard::DashboardView;
+use crate::views::sheet::{sheet_backdrop, sheet_body, sheet_card, sheet_footer, sheet_header};
 
 pub struct PhrasesDraft {
     pub editor: Entity<TextareaState>,
@@ -32,10 +33,7 @@ impl PhrasesDraft {
                 .placeholder(placeholder)
         });
         let enabled = list.enabled || list.lines.is_empty();
-        Self {
-            editor,
-            enabled,
-        }
+        Self { editor, enabled }
     }
 }
 
@@ -62,30 +60,10 @@ pub fn render_phrases_sheet(
         .overflow_hidden()
         .child(Textarea::new(&draft.editor));
 
-    div()
-        .id("phrases-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(rgba(0x0000004d))
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(px(12.0))
+    sheet_backdrop("phrases-backdrop")
         .child(
-            div()
-                .id("phrases-card")
-                .w(px(368.0))
-                .rounded(px(16.0))
-                .bg(rgb(p.sheet))
-                .border_1()
-                .border_color(p.tint(0x1f))
-                .shadow_lg()
-                .p(px(22.0))
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                // Header
-                .child(
+            sheet_card(p, "phrases-card", 368.0)
+                .child(sheet_header(
                     div()
                         .flex()
                         .items_center()
@@ -104,7 +82,14 @@ pub fn render_phrases_sheet(
                                 .text_color(rgb(p.muted))
                                 .child(lang.title()),
                         ),
-                )
+                ))
+                .child(sheet_body(
+                    "phrases-body",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .pb(px(8.0))
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -166,11 +151,12 @@ pub fn render_phrases_sheet(
                         .text_size(px(13.0))
                         .text_color(rgb(p.muted))
                         .child("Turn this off to dictate other words."),
-                )
-                // Footer
-                .child(
+                ),
+                ))
+                .child(sheet_footer(
+                    p,
+                    "phrases-footer",
                     div()
-                        .pt(px(4.0))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -225,6 +211,7 @@ pub fn render_phrases_sheet(
                                 .child(
                                     div()
                                         .id("phr-save")
+                                        .debug_selector(|| "phr-save".into())
                                         .px(px(16.0))
                                         .py(px(5.0))
                                         .rounded(px(6.0))
@@ -253,7 +240,7 @@ pub fn render_phrases_sheet(
                                         .child("Save"),
                                 ),
                         ),
-                ),
+                )),
         )
         .into_any_element()
 }
