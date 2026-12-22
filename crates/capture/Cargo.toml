@@ -12,6 +12,7 @@ description = "Camera to face landmarks to 88x88 mouth crops at 25 fps"
 
 [dependencies]
 anyhow = "1"
+comilla-ort-env = { path = "../ort-env" }
 ort = "=2.0.0-rc.15"
 sha2 = "0.10"
 

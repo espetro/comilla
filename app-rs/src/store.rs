@@ -119,7 +119,7 @@ impl PhraseList {
     }
 }
 
-fn normalize_phrase(language: Language, line: &str) -> Option<String> {
+pub(crate) fn normalize_phrase(language: Language, line: &str) -> Option<String> {
     let english = language == Language::English;
     let lowered = line.replace('’', "'").to_lowercase();
     let mut words = String::with_capacity(lowered.len());
@@ -272,7 +272,7 @@ impl LocalStore {
         Self { path, data }
     }
 
-    #[cfg(test)]
+    /// Preferences that are never read or written.
     pub fn in_memory() -> Self {
         Self {
             path: PathBuf::from("/dev/null/comilla-test-prefs.json"),

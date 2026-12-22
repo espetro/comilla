@@ -1,8 +1,10 @@
 //! Trait boundaries for capture, recognition, and text insertion.
 //!
-//! Real implementations arrive from sibling workers (`crates/capture`, `crates/insert`) and M1
-//! (ONNX Runtime decoder). The shell ships deterministic stub/mock backends so every UI surface
-//! and state transition is drivable end-to-end without camera, model weights, or Accessibility.
+//! The real implementations are in `crate::real`, over `crates/capture`, `crates/decode` and
+//! `crates/insert`. The deterministic stubs here keep every UI surface and state transition
+//! drivable without camera, model weights or Accessibility (`COMILLA_BACKEND=stub`).
+
+use comilla_capture::MouthFrame;
 
 use crate::models::{DownloadStage, ModelFailure};
 use crate::store::{Language, PhraseList};
@@ -15,10 +17,25 @@ pub enum CameraAccess {
     Restricted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the camera produced since the previous poll.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MouthFrameMeta {
     pub seq: u64,
     pub face_visible: bool,
+    /// 25 fps mouth crops. Empty from the stubs.
+    pub frames: Vec<MouthFrame>,
+    /// The capture failed; no more frames will arrive.
+    pub error: Option<String>,
+    /// A recording reached its end. Cameras never set this.
+    pub ended: bool,
+}
+
+/// The final text of a dictation, which a real model produces off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transcript {
+    Pending,
+    /// Empty text means no words were recognized.
+    Ready(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,14 +65,25 @@ pub trait CaptureSource {
 
 pub trait Recognizer {
     fn prepare(&mut self, language: Language, phrases: &PhraseList) -> Result<(), String>;
-    fn start_stream(&mut self, language: Language, phrases: &PhraseList);
+    fn start_stream(&mut self, language: Language, phrases: &PhraseList) -> Result<(), String>;
+    /// Never blocks. Returns the newest draft, if there is one.
     fn feed_frame(&mut self, frame: &MouthFrameMeta) -> Option<RecognitionStep>;
-    fn finish(&mut self) -> Option<String>;
+    fn finish(&mut self) -> Transcript;
+    /// Polled after `finish` returned [`Transcript::Pending`].
+    fn poll_transcript(&mut self) -> Transcript {
+        Transcript::Pending
+    }
+    /// Discards the current stream.
+    fn cancel(&mut self) {}
 }
 
 pub trait TextInserter {
     fn has_access(&self) -> bool;
     fn frontmost_app_name(&self) -> Option<String>;
+    /// Remembers the focused field, so later text goes there and nowhere else.
+    fn begin(&mut self) {}
+    /// Forgets that field; the next insert uses whatever has focus then.
+    fn release(&mut self) {}
     fn insert_text(&mut self, text: &str) -> InsertOutcome;
 }
 
@@ -112,6 +140,7 @@ impl CaptureSource for StubCaptureSource {
         Some(MouthFrameMeta {
             seq: self.seq,
             face_visible: true,
+            ..MouthFrameMeta::default()
         })
     }
 }
@@ -162,7 +191,7 @@ impl Recognizer for StubRecognizer {
         Ok(())
     }
 
-    fn start_stream(&mut self, language: Language, phrases: &PhraseList) {
+    fn start_stream(&mut self, language: Language, phrases: &PhraseList) -> Result<(), String> {
         self.language = Some(language);
         self.phrase_hint = if phrases.enabled {
             phrases.lines.first().cloned()
@@ -170,6 +199,7 @@ impl Recognizer for StubRecognizer {
             None
         };
         self.ticks = 0;
+        Ok(())
     }
 
     fn feed_frame(&mut self, _frame: &MouthFrameMeta) -> Option<RecognitionStep> {
@@ -192,12 +222,12 @@ impl Recognizer for StubRecognizer {
         })
     }
 
-    fn finish(&mut self) -> Option<String> {
+    fn finish(&mut self) -> Transcript {
         if let Some(phrase) = self.phrase_hint.take() {
-            return Some(phrase);
+            return Transcript::Ready(Ok(phrase));
         }
         let (_, final_text) = self.sample_words();
-        Some(final_text.to_string())
+        Transcript::Ready(Ok(final_text.to_string()))
     }
 }
 

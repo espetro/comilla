@@ -1,6 +1,8 @@
 # Comilla GPUI shell
 
-The cross-platform shell for roadmap M2.1 and M2.2. It runs against stub capture, recognition and typing backends; the Swift app in `Sources/` is still what ships.
+The cross-platform shell for roadmap M2. On macOS a plain launch dictates with the real crates: camera and mouth crops from `crates/capture`, the ONNX model from `crates/decode`, and typing into the focused field from `crates/insert`. The Swift app in `Sources/` is still what ships.
+
+**Research only.** The English ONNX weights are derivatives of checkpoints trained on LRS2, LRS3, VoxCeleb2 and AVSpeech. Do not ship or redistribute them, and do not read anything here as a recognition quality claim.
 
 ```sh
 ~/.forge/bin/forge build   # plain `cargo build` works where forge is not installed
@@ -8,11 +10,49 @@ The cross-platform shell for roadmap M2.1 and M2.2. It runs against stub capture
 ./bundle.sh                # target/Comilla GPUI.app, a menu-bar app (LSUIElement)
 ```
 
-`COMILLA_DEMO=recording|review|settings|phrases|model` opens one surface at launch, and any value adds demo states to the options menu. `model` opens first-run model setup against an empty temporary folder. `COMILLA_APPEARANCE=light|dark` overrides the system appearance. `COMILLA_STUB_DOWNLOAD=checksum|unavailable|conversion` makes the stub model download fail that way. Preferences live in `~/Library/Application Support/Comilla/gpui-shell-prefs.json`.
+## Model files
+
+Put them in `~/Library/Application Support/Comilla/Models/onnx-en-v1/`, or point `COMILLA_MODEL_DIR` somewhere else. The app only reads that folder. Until the files are there it shows the model setup screen with a "Check again" button.
+
+| File | Needed for | Made by |
+| --- | --- | --- |
+| `encoder_ctc.int8.onnx` | every mode except hybrid | `ops/onnx/export.py`, then `quantize.py` |
+| `tokens.json` | every mode | `ops/onnx/convert.py` |
+| `encoder_ctc.int8.with_memory.onnx` | hybrid; used instead of the plain encoder when present | `ops/onnx/expose_memory.py` |
+| `decoder_step.onnx` | hybrid | `ops/onnx/export_decoder.py` |
+
+The two MediaPipe models (face detector and landmarks) are built into the binary from `crates/capture/models`. Only English has been exported, so Spanish is unavailable in the real backends.
+
+`COMILLA_DECODE=greedy|beam|hybrid` picks the decoder. Greedy CTC is the default: the CTC-only beam did worse than greedy on the labelled clip, and hybrid takes seconds per utterance (see `docs/decisions.md`, M1.4).
+
+## Permissions
+
+The app asks for Camera access on the first dictation and needs Accessibility to type. `bundle.sh` signs ad hoc, so macOS may forget both grants after a rebuild. A bare `cargo run` binary has no usage description and cannot ask for the camera; use the bundle.
+
+```sh
+open "target/Comilla GPUI.app"
+open --env COMILLA_DECODE=hybrid "target/Comilla GPUI.app"
+```
+
+## Checking without a camera
+
+```sh
+COMILLA_MODEL_DIR=/path/to/onnx target/debug/comilla-app --transcribe clip.mpg
+```
+
+This runs the recording through the same capture, segmentation, model and state machine code as a dictation and prints the words. It needs `ffmpeg` on PATH. The camera and the Accessibility write are not part of it.
+
+## What differs from the Swift app
+
+Text is inserted once, when you stop, into the field that had focus when you started. The Swift app types each utterance as it is read. The lip-movement thresholds that split utterances were tuned on Apple Vision points and have not been recalibrated for MediaPipe. The camera preview is still a placeholder drawing, and personalization is not wired up.
+
+## Flags
+
+`COMILLA_BACKEND=stub` runs the deterministic stubs, with no camera, model or Accessibility. `COMILLA_DEMO=recording|review|settings|phrases|model` opens one surface at launch, and any value adds demo states to the options menu and also selects the stubs. `model` opens first-run model setup against an empty temporary folder. `COMILLA_APPEARANCE=light|dark` overrides the system appearance. `COMILLA_STUB_DOWNLOAD=checksum|unavailable|conversion` makes the stub model download fail that way. Preferences live in `~/Library/Application Support/Comilla/gpui-shell-prefs.json`.
 
 On the first launch, when that file does not exist yet, the shell imports the Swift app's settings from `~/Library/Preferences/app.silentprompt.mac.plist`: language, setup state, history toggles, saved phrases, the custom English model and both dictation shortcuts. The import only reads; later changes in either app are not synced.
 
-The shell reads models the Swift app installed under `~/Library/Application Support/Comilla/Models/` and never writes there. Its download is a stub that writes placeholder files to `~/Library/Application Support/Comilla/gpui-shell-stub-models`.
+With the stubs, the shell reads models the Swift app installed under `~/Library/Application Support/Comilla/Models/` and never writes there. The stub download is a stub that writes placeholder files to `~/Library/Application Support/Comilla/gpui-shell-stub-models`.
 
 View tests in `src/views/tests.rs` run on gpui's headless test platform, so they check layout, paint and keyboard handling without opening a window. They do not check how anything looks.
 
