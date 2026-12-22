@@ -73,10 +73,10 @@ A manifest is JSON. See `eval/suites/fixture-smoke.json` for a complete working 
   "metric": "wer",
   "clips_dir": "../datasets/shipping-permissive-v1/clips",
   "references": "../datasets/shipping-permissive-v1/references.jsonl",
-  "backend": {"kind": "command", "command": [".build/lipread"], "args": ["--model", "{model}", "{clip}"],
-              "env": {"COMILLA_EVAL_MODEL_PATH": "models/lipread.onnx"}},
-  "compare": {"kind": "command", "command": [".build/lipread"], "args": ["--mlx", "--model", "{model}", "{clip}"],
-              "env": {"COMILLA_EVAL_MODEL_PATH": "models/lipread.mlx"}},
+  "backend": {"kind": "command", "command": [".build/lipread"], "args": ["--eval", "{model}", "{clip}"],
+              "env": {"COMILLA_EVAL_MODEL_PATH": "models/en"}},
+  "compare": {"kind": "command", "command": [".build/lipread"], "args": ["--eval", "{model}", "{clip}"],
+              "env": {"COMILLA_EVAL_MODEL_PATH": "models/en-baseline"}},
   "thresholds": {"max_wer": 0.6},
   "notes": "why this suite exists"
 }

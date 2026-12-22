@@ -168,6 +168,57 @@ coordinate enqueue --cwd /path/to/comilla --max-runtime 6h --max-attempts 2 -- \
 
 `--resume` is the checkpoint: report and manifest rows are appended per video, so a killed or timed-out job loses at most the in-flight video; rerun the same command and it skips every `video_id` already in `WORK_DIR/fetch_report.jsonl` (`done`/`skipped` always, `failed` only with `--retry-failed`). `--dry-run` prints the pending plan without network. After the run, `crop_video.py WORK_DIR/manifest.jsonl OUT_DIR` is unchanged, and `WORK_DIR/fetch_report.jsonl` is the per-video outcome ledger for yield analysis.
 
+## Accepted-dataset manifest and the M3.5 suite
+
+`dataset_manifest.py` turns cropped clips plus the provenance register into `dataset-manifest.json`, and fills the held-out eval suite from it. Both are generated; do not edit them by hand. It needs only the standard library, plus `ffmpeg` once the suite has enough clips to be written.
+
+```bash
+python3 tools/vsr_data/dataset_manifest.py DATA_ROOT --suite eval/suites/shipping-permissive-v1.json
+```
+
+`DATA_ROOT` holds any number of `crop_video.py` output directories. Run `crop_video.py` once per fetch batch into its own directory under it:
+
+```
+DATA_ROOT/
+  <batch>/manifest.jsonl                        read; rows carry crop_path, text, frames, provenance_id, license
+  <batch>/<dataset>/<dataset>_video/<clip>.mp4  96x96 crops
+  dataset-manifest.json                         written (--out to move it)
+```
+
+Manifest rows without `crop_path` (a `youtube_fetch.py` work directory) are counted in `uncropped_rows` and otherwise ignored.
+
+A clip gets in only if its `provenance_id` names a `## Corpora` row with status `accepted` or `accepted (...)`, and its own licence has no NC, SA, ND, GPL or research-only wording. Everything else is listed in `excluded` with the reason, including crops on disk that no manifest row names, and duplicates. User history exports stay out until their register row is accepted.
+
+Manifest (`schema_version` 1):
+
+```
+version         hash of the clip list; same data and register give the same file
+split_policy    {unit, salt, test_share, val_share}
+totals          {clips, speakers, frames, hours, splits}
+sources         {register row name: same shape as totals}
+uncropped_rows
+clips[]         {id "<dataset>/<clip_id>", source, license, provenance_row {name, status}, language,
+                 speaker_id, video_id, caption_kind, frames, split, path (under DATA_ROOT), sha256, text}
+excluded[]      {where, clip_id, source, reason}
+```
+
+### Split policy
+
+Whole speakers are held out: a salted hash of source and speaker id puts about 10% of speakers in `test` and 5% in `val`. Clips that share a source video are joined into one group, and a group is held out if any of its speakers hashes that way. Adding data never moves a clip out of `test`. Speaker identity is not matched across corpora, and on YouTube it means the channel.
+
+Training must take splits from this manifest. The `split` field in input manifests, and so `labels/<split>.csv` from `crop_video.py`, is ignored here and does not protect the held-out set.
+
+### M3.5 suite
+
+The suite gets the `test` clips in its language, leaving out sources marked bootstrap-only (GRID's fixed grammar) and references that are not manual captions: YouTube-Commons clips need `caption_kind: "subs"`, so clips fetched before that field existed are held back. Until there are 50 eligible clips from 10 speakers (`min_clips` and `min_speakers` in the suite's `data` block) the suite has no clips directory, `data.status` is `insufficient-data`, and `eval/run.py run` fails without writing a record. Once over both floors, the centre 88x88 of each crop is written as `.gray` into `eval/datasets/shipping-permissive-v1/clips/` (local, gitignored) with `references.jsonl` (committed). `data.held_back` counts why other accepted clips stayed out.
+
+On the three pilot clips:
+
+```
+dataset-manifest.json: version 993c3ba6464bc054, 3 clips, 0.0111 h, splits {'train': 3}, 0 excluded
+eval/suites/shipping-permissive-v1.json: insufficient-data, 0/50 clips, 0/10 speakers
+```
+
 ## M4 history exports
 
 `export_history.py`, `History.export` and the GPUI shell (`app-rs/src/export.rs`) write a versioned bundle (`schema_version` 1):
