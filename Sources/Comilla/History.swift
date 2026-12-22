@@ -68,11 +68,17 @@ final class History {
 
     /// Off until the user turns it on. While off, nothing is written.
     var enabled: Bool {
-        didSet { defaults.set(enabled, forKey: Self.recordPreference) }
+        didSet {
+            defaults.set(enabled, forKey: Self.recordPreference)
+            if !mayLearn { forgetProfile() }
+        }
     }
-    /// Permission for later personalization to read the history. Nothing reads it yet.
+    /// Permission for the personalization profile to read the history.
     var learns: Bool {
-        didSet { defaults.set(learns, forKey: Self.learnPreference) }
+        didSet {
+            defaults.set(learns, forKey: Self.learnPreference)
+            if !mayLearn { forgetProfile() }
+        }
     }
     var mayLearn: Bool { enabled && learns }
 
@@ -149,6 +155,14 @@ final class History {
                 try FileManager.default.removeItem(at: file)
             } catch CocoaError.fileNoSuchFile {}
         }
+        // The profile is derived from the history, so it goes with it.
+        forgetProfile()
+    }
+
+    /// The personalization profile never outlives the permission to keep the
+    /// history it was built from.
+    private func forgetProfile() {
+        try? FileManager.default.removeItem(at: folder.appending(path: "profile.json"))
     }
 
     private func append(_ entry: Entry) throws {
