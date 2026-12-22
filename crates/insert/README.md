@@ -33,9 +33,9 @@ Swift `Dictation.insertFailure(hadField:)` records a secure capture as `no_field
 | --- | --- | --- |
 | macOS | Done in this crate | `AXUIElement` via `accessibility-sys`, web editors via `CGEvent` Unicode to pid |
 | Windows | Implemented, **never run on Windows** | `WindowsInserter`: UI Automation to read, `SendInput` to type |
-| Linux | Compiles as `UnsupportedInserter` (`NoAccess`). Not started. | AT-SPI |
+| Linux | Implemented, **never run on Linux** | `AtSpiInserter`: AT-SPI over D-Bus to read and write, synthetic keys on X11 |
 
-Other targets compile a stub that returns `NoAccess`. `cargo test` covers the platform-neutral logic, including the Windows policy, without TCC or Windows.
+Other targets compile a stub that returns `NoAccess`. `cargo test` covers the platform-neutral logic, including the Windows and Linux policies, without TCC, Windows or a session bus.
 
 ## Windows (UI Automation)
 
@@ -73,6 +73,40 @@ None of this has been run. On a real Windows 10 and 11 machine, for each target 
 - [ ] A UWP app, an elevated app, the UAC prompt
 - [ ] An IME active (Japanese, Chinese), and a non-US keyboard layout
 - [ ] Push-to-talk with a modifier hotkey held
+
+## Linux (AT-SPI)
+
+`src/linux/` only makes D-Bus calls. The decisions are in `src/atspi_policy.rs`, which presents an AT-SPI element as a `TextElement`, the same way the Windows module does. AT-SPI counts offsets in characters, so they are converted to and from UTF-16 there.
+
+- AT-SPI has no query for the focused element. The inserter walks the applications on the accessibility bus, searches each active window for the focused element and gives up if two windows both have one. The last result is checked first, so the walk is not repeated before every write. A search stops after 3000 nodes per window or 2 seconds in total, and each call times out after 500 ms.
+- A chunk is written with `EditableText.InsertText` at the caret. A selection is deleted after the insert, so a refused insert leaves the field unchanged. The caret is then moved, because GTK does not move it.
+- Fields without `EditableText` (expected for terminals and Chromium) get the registry's `GenerateKeyboardEvent`. That synthesizes through X11, so it is only used when `DISPLAY` is set and the session is not Wayland. On Wayland those fields are refused.
+- `SetTextContents` is the fallback when a write is refused, only for single-line fields outside browsers and Electron. AT-SPI's `Value` interface is numeric and is not used.
+- An element is captured only with the `Editable` state (terminals excepted) and without `ReadOnly`.
+- The password role, an unreadable role and text made only of `•`, `●` or `*` are refused. The last rule catches hidden GTK entries that do not report the password role.
+
+The crate uses `atspi` 0.29.0 (Apache-2.0 OR MIT, maintained by the Odilia project) with `zbus`. 0.30.0 exists; 0.29.0 is what `app-rs/Cargo.lock` already had.
+
+Known limits:
+
+- A hidden GTK4 entry that does not declare a password purpose looks like an ordinary empty field, so the first chunk would be typed into it. It is refused once it holds mask characters.
+- There is no equivalent of secure keyboard input. A password prompt in a terminal cannot be detected.
+- The registry reports success even when X11 cannot synthesize a character, and it cannot report held modifiers. A terminal is not verified, so it would look like a success there.
+- Apps that are not on the accessibility bus are invisible. Qt and Chromium may need accessibility switched on (`org.a11y.Status` `IsEnabled`, `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`, `--force-renderer-accessibility`). The crate does not change these settings.
+- The calls block. Do not call the inserter from inside an async runtime.
+
+### Manual test checklist
+
+None of this has been run. On both an X11 and a Wayland session, for each target check capture, two consecutive chunks, insertion in the middle of text with non-ASCII characters before the caret, replacing a selection, and that focus moving away leaves the words pending.
+
+- [ ] GTK3 and GTK4 single-line entries and text views (gedit, GNOME Text Editor)
+- [ ] Qt 5 and Qt 6 line edits and text edits (Kate, a KDE dialog)
+- [ ] Firefox and Chromium: `<input>`, `<textarea>`, `contenteditable`, a page with no field focused
+- [ ] An Electron app and VS Code, including its integrated terminal
+- [ ] GNOME Terminal, Konsole and a terminal that is not on the bus
+- [ ] Password fields in GTK3, GTK4 (including a hidden `GtkEntry` with no password purpose), Qt and both browsers: refused, nothing typed
+- [ ] An accented character and an emoji through the key event path, and a non-US keyboard layout
+- [ ] An IME active
 
 ## TCC / permission notes
 
