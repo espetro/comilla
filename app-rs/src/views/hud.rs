@@ -6,7 +6,7 @@ use gpui_kit::{
 
 use crate::state::{DictationState, Phase, SetupStep, format_duration};
 use crate::theme::{CORAL, GRAPHITE, LEMON, WHITE, comilla_mark, icons, ui_icon};
-use crate::views::dashboard::render_stub_camera_preview;
+use crate::views::dashboard::{render_camera_preview, render_stub_camera_preview};
 
 pub const HUD_WIDTH: f32 = 350.0;
 pub const HUD_HEIGHT: f32 = 90.0;
@@ -31,6 +31,7 @@ impl Render for HudView {
         let phase = s.phase.clone();
         let active = phase.is_active();
         let has_preview = s.has_preview_frame;
+        let preview = s.preview.clone();
         let has_pending = !s.pending.is_empty();
         let has_access = s.has_access;
         let camera_blocked = s.camera_blocked();
@@ -75,7 +76,9 @@ impl Render for HudView {
             }
         };
 
-        let avatar: AnyElement = if has_preview && phase == Phase::Recording {
+        let avatar: AnyElement = if let Some(image) = preview.filter(|_| phase == Phase::Recording) {
+            render_camera_preview(image, 36.0, 36.0, 18.0).into_any_element()
+        } else if has_preview && phase == Phase::Recording {
             render_stub_camera_preview(36.0, 36.0, 18.0).into_any_element()
         } else if matches!(phase, Phase::Starting | Phase::Reading) {
             div()

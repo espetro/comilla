@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
+    ObjectFit, Render, RenderImage, SharedString, StyledImage, StatefulInteractiveElement, Styled, Window, div, img, px, rgb, rgba,
 };
 
 use crate::state::{DictationState, Phase, PrimaryAction, SetupStep, Sheet, format_duration};
@@ -299,7 +301,7 @@ impl DashboardView {
     }
 
     fn render_viewfinder(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (phase, has_result, active, status, hint, seconds, has_preview, camera_blocked, transcript, draft, pending) = {
+        let (phase, has_result, active, status, hint, seconds, has_preview, camera_blocked, transcript, draft, pending, preview) = {
             let s = self.state.read(cx);
             (
                 s.phase.clone(),
@@ -313,6 +315,7 @@ impl DashboardView {
                 s.transcript.clone(),
                 s.draft.clone(),
                 s.pending.clone(),
+                s.preview.clone(),
             )
         };
         let light = !palette(cx).dark && !active && !has_result;
@@ -452,10 +455,15 @@ impl DashboardView {
                 )
                 .into_any_element()
         } else {
-            let center_visual: AnyElement = if has_preview && phase == Phase::Recording {
-                render_stub_camera_preview(142.0, 84.0, 20.0).into_any_element()
-            } else {
-                comilla_mark(84.0, if light { VERMILION } else { LEMON }).into_any_element()
+            // The live feed shows with or without a face in it, so the user can find the frame.
+            let center_visual: AnyElement = match preview {
+                Some(image) if phase == Phase::Recording => {
+                    render_camera_preview(image, 142.0, 84.0, 20.0).into_any_element()
+                }
+                _ if has_preview && phase == Phase::Recording => {
+                    render_stub_camera_preview(142.0, 84.0, 20.0).into_any_element()
+                }
+                _ => comilla_mark(84.0, if light { VERMILION } else { LEMON }).into_any_element(),
             };
 
             let caption: AnyElement = if active && (!transcript.is_empty() || !draft.is_empty()) {
@@ -861,6 +869,27 @@ pub fn render_language_picker<T: 'static>(
     row
 }
 
+/// The live feed, cropped to fill the given shape.
+pub fn render_camera_preview(
+    image: Arc<RenderImage>,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> impl IntoElement {
+    div()
+        .debug_selector(|| "camera-preview".into())
+        .w(px(width))
+        .h(px(height))
+        .child(
+            img(image)
+                .w(px(width))
+                .h(px(height))
+                .rounded(px(radius))
+                .object_fit(ObjectFit::Cover),
+        )
+}
+
+/// Stands in for the feed with the stub backends, which have no pictures.
 pub fn render_stub_camera_preview(width: f32, height: f32, radius: f32) -> impl IntoElement {
     let face_size = (height * 0.66).round();
     let mouth_w = (face_size * 0.46).round();
