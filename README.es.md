@@ -71,6 +71,6 @@ El instalador descarga el modelo de inglés y firma la aplicación en el Mac. Pa
 
 ## Privacidad y licencia
 
-Después de descargar el modelo, Comilla funciona sin conexión. Procesa el vídeo en la memoria del Mac. No guarda vídeos ni un historial de dictados. Guarda los ajustes y las frases en las preferencias locales. Accesibilidad permite leer el campo activo y la selección. Comilla comprueba el foco antes de escribir y evita los campos de contraseña. El destino decide qué hacer con el texto que recibe.
+Después de descargar el modelo, Comilla funciona sin conexión. Procesa el vídeo en la memoria del Mac. No guarda vídeos. Tampoco guarda un historial de dictados salvo que actives **Settings… → Record history**, que viene desactivado. El historial contiene el texto reconocido, el identificador de la aplicación de destino, tiempos y contadores locales en `~/Library/Application Support/Comilla`, nunca vídeo. El botón **Reset…** lo borra todo. Guarda los ajustes y las frases en las preferencias locales. Accesibilidad permite leer el campo activo y la selección. Comilla comprueba el foco antes de escribir y evita los campos de contraseña. El destino decide qué hacer con el texto que recibe.
 
 El código original usa la [licencia MIT](LICENSE). Los modelos y las bibliotecas tienen [condiciones propias](docs/models.md). Consulta la [guía de uso y actualización](docs/guide.md) y la [guía de contribución](CONTRIBUTING.md) en inglés.
