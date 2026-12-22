@@ -24,6 +24,8 @@ Scripts/dmg.sh              # local disk image
 ~/.forge/bin/forge build|test|check    # run inside the crate dir; store lives on /Volumes/Sandisk
 ```
 
+UI verification for `app-rs` (GPUI): prefer `#[gpui::test]`/`VisualTestContext` headless tests and the app's own logs/state. OS-level GUI automation (screen capture, accessibility driving, synthetic clicks/keystrokes) is forbidden on this machine; tool-based UI flows through the app's own instrumentation are the sanctioned path.
+
 See `CONTRIBUTING.md` for the full check list and `docs/evaluation.md` for recognition eval.
 
 ## Hard rules
