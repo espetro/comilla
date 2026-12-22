@@ -13,13 +13,15 @@ use nokhwa::pixel_format::RgbFormat;
 
 use crate::camera_fmt::{choose_format, FormatCandidate};
 use crate::image::Image;
+use crate::mjpeg::decode_mjpeg;
 use crate::FrameSource;
 
-/// Formats `RgbFormat` can decode into RGB24 with `decoding` disabled: the
-/// uncompressed ones plus `BGR`. `GRAY` is excluded (the landmark path needs
-/// color) and `MJPEG` too, since it needs the `mjpeg` feature we left off.
+/// Formats the landmark path can use: everything `RgbFormat` decodes except
+/// `GRAY`, which has no color for the landmark model. `MJPEG` is included; its
+/// payload is decoded by `mjpeg.rs` (zune-jpeg) since nokhwa's own `decoding`
+/// feature stays off.
 fn decodable(format: FrameFormat) -> bool {
-    !matches!(format, FrameFormat::GRAY | FrameFormat::MJPEG)
+    !matches!(format, FrameFormat::GRAY)
 }
 
 /// Lists cameras without opening a stream. Permission prompts, when the OS has them,
@@ -55,12 +57,17 @@ fn default_index() -> CameraIndex {
 /// Picks the format closest to the 720p contract among decodable ones.
 fn pick_format(camera: &mut Device) -> Result<CameraFormat> {
     let formats = camera.compatible_camera_formats().context("list camera formats")?;
-    let mut candidates: Vec<FormatCandidate> = Vec::new();
+    let mut candidates = Vec::new();
     let mut decodable_formats = Vec::new();
     for format in formats {
         if decodable(format.format()) {
             let resolution = format.resolution();
-            candidates.push((resolution.width(), resolution.height(), format.frame_rate()));
+            candidates.push(FormatCandidate {
+                width: resolution.width(),
+                height: resolution.height(),
+                fps: format.frame_rate(),
+                mjpeg: format.format() == FrameFormat::MJPEG,
+            });
             decodable_formats.push(format);
         }
     }
@@ -78,14 +85,22 @@ fn push_frame(
         .capture_timestamp()
         .map(|d| d.as_secs_f64())
         .unwrap_or_else(|| started.elapsed().as_secs_f64());
-    let Ok(image) = buffer.decode_image::<RgbFormat>() else {
-        return;
+    let image = match buffer.source_frame_format() {
+        FrameFormat::MJPEG => match decode_mjpeg(buffer.buffer()) {
+            Ok((width, height, rgb)) => Image::from_rgb(width as usize, height as usize, rgb),
+            Err(_) => return,
+        },
+        _ => {
+            let Ok(image) = buffer.decode_image::<RgbFormat>() else {
+                return;
+            };
+            Image::from_rgb(
+                image.width() as usize,
+                image.height() as usize,
+                image.into_raw(),
+            )
+        }
     };
-    let image = Image::from_rgb(
-        image.width() as usize,
-        image.height() as usize,
-        image.into_raw(),
-    );
     // A full channel means the consumer is busy: drop, so latency never builds up.
     let _ = tx.try_send((time, image));
 }
