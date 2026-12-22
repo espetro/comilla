@@ -5,7 +5,7 @@ Camera or video frames to 88x88 grayscale mouth crops at 25 fps, with MediaPipe 
 ## Pipeline
 
 ```text
-camera (AVFoundation, 720p, about 30 fps)   or   video file (ffmpeg)
+camera (AVFoundation on macOS, nokhwa/Media Foundation or V4L2 elsewhere, about 720p)   or   video file (ffmpeg)
   |
   v
 BlazeFace short range, 128x128 letterbox      every frame; more than one face means no face
@@ -23,7 +23,7 @@ eye rings and lip rings                       3 anchors: image-left eye, image-r
 25 fps resampling (nearest frame)             MouthFrame { gray, openness, timestamp } + FaceState
 ```
 
-The API is `CaptureSource` (a stream of `Update { state, frames, .. }`), implemented by `Pipeline<S: FrameSource>`. `camera::Camera` (macOS) and `video::VideoFile` are the two frame sources. `FaceState` is `None`, `Detected` or `TrackingLost` (no face, but one was seen less than 0.5 s ago). Mean 0.421 / std 0.165 normalisation is not applied here; it stays with the model runner, as in `Engine/Model.cpp`.
+The API is `CaptureSource` (a stream of `Update { state, frames, .. }`), implemented by `Pipeline<S: FrameSource>`. `camera::Camera` and `video::VideoFile` are the two frame sources. On macOS the camera is AVFoundation; on Windows and Linux it is [`nokhwa`](https://crates.io/crates/nokhwa) 0.10.11 (Media Foundation / V4L2) behind the same `camera::Camera` name, with the same contract: closest-to-720p format, unmirrored RGB frames, a bounded channel that drops late frames, clean shutdown on drop. `nokhwa` is the only new dependency and only builds on those targets; its default `decoding` feature (MJPEG via `mozjpeg-sys`) is off because it is a C dependency we cannot verify cross-compiling and <=720p cameras expose uncompressed formats anyway, so MJPEG-only cameras are unsupported for now. `FaceState` is `None`, `Detected` or `TrackingLost` (no face, but one was seen less than 0.5 s ago). Mean 0.421 / std 0.165 normalisation is not applied here; it stays with the model runner, as in `Engine/Model.cpp`.
 
 ## Use
 
@@ -92,13 +92,13 @@ Known differences:
 
 - Landmarks are MediaPipe's, not Vision's. The mouth anchor averages 20 outer and 20 inner points, so both rings weigh the same; Vision's regions have different point counts.
 - Resampling happens inside the crate and frames carry the 25 fps slot time, not the camera time.
-- The camera accepts only `420f`. Swift also falls back to `420v` and BGRA.
+- On macOS the camera accepts only `420f`. Swift also falls back to `420v` and BGRA. On Windows and Linux the nokhwa source takes the closest decodable format to 1280x720 (uncompressed YUYV/NV12/RGB; MJPEG excluded while `decoding` is off).
 - Video files are decoded to RGB and converted with the cv2 gray weights, so their luma is not the camera's Y plane.
 
 Still to do:
 
-- [ ] Run `capture-camera` on a real webcam. The camera code compiles but has not been run.
+- [ ] Run `capture-camera` on real webcams. The macOS, Windows and Linux camera code compiles (`cargo check --target x86_64-pc-windows-msvc` green; Linux check is blocked locally by `v4l2-sys-mit` needing kernel headers, CI covers it) but no non-macOS path has run on hardware: real format lists, permission prompts and MF/v4l2 quirks are unverified.
 - [x] Compare crops and anchors against the Swift path on one public clip — done in `tools/offset-study/` on the NASA video above; landmark offset is small (decisions.md 2026-12-22). Repeat on 1-2 more clips before the first real training run.
 - [x] Recalibrate the openness thresholds in `Recording` (0.043 to start motion, 0.030 to sustain it). Measured on 8 GRID clips (2026-12-22, `tools/offset-study/openness.py`): the six-frame spread matches Vision (speech median ratio 1.031), so the Vision-tuned constants stay.
 - [ ] Check recognition output on both sets of crops through the eval harness.
-- [ ] Windows and Linux camera sources. `Pipeline` / `VideoFile` / landmarks already compile on those hosts; live camera stays AVFoundation.
+- [x] Windows and Linux camera sources via nokhwa (see the dependency note above). `app-rs` wiring to consume them is a separate change.

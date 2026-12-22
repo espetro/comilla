@@ -1,8 +1,10 @@
 //! Camera or video frames to 88x88 grayscale mouth crops at 25 fps.
 //!
 //! `Pipeline`, `VideoFile` and the MediaPipe landmark path are platform-neutral.
-//! Live camera (`camera::Camera`) is AVFoundation and compiles on macOS only.
+//! Live camera is `camera::Camera` on every desktop OS: AVFoundation on macOS,
+//! nokhwa (Media Foundation / V4L2) on Windows and Linux.
 
+pub mod camera_fmt;
 pub mod geometry;
 pub mod image;
 pub mod landmarks;
@@ -11,6 +13,14 @@ pub mod video;
 
 #[cfg(target_os = "macos")]
 pub mod camera;
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod camera_nokhwa;
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod camera {
+    pub use crate::camera_nokhwa::*;
+}
 
 use anyhow::Result;
 
