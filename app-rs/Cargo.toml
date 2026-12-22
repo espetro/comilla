@@ -52,6 +52,10 @@ opt-level = 2
 [profile.dev.package.comilla-decode]
 opt-level = 2
 
+[profile.release]
+lto = "thin"
+strip = true
+
 [dev-dependencies]
 # Headless `TestAppContext` for view tests; no window reaches the screen.
 gpui-kit = { version = "=1.1.0", features = ["test-support"] }

@@ -10,6 +10,14 @@ The cross-platform shell for roadmap M2. On macOS a plain launch dictates with t
 ./bundle.sh                # target/Comilla GPUI.app, a menu-bar app (LSUIElement)
 ```
 
+## Release builds
+
+```sh
+./bundle.sh --release    # optimized, hardened runtime, zip and sha256 in target/dist
+```
+
+`.github/workflows/release-app-rs.yml` builds the macOS archive and a Windows interface preview from a `release/vX.Y.Z` tag and leaves a draft release. Signing, secrets and what is missing are in [docs/releasing-app-rs.md](../docs/releasing-app-rs.md).
+
 ## Model files
 
 Put them in `~/Library/Application Support/Comilla/Models/onnx-en-v1/`, or point `COMILLA_MODEL_DIR` somewhere else. The app only reads that folder. Until the files are there it shows the model setup screen with a "Check again" button.
