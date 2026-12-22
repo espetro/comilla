@@ -30,6 +30,16 @@ pub struct MouthFrameMeta {
     pub ended: bool,
 }
 
+/// A small picture of the camera feed for the user to frame their face. It stays in memory:
+/// never written to disk, sent anywhere or given to a model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Mirrored, 4 bytes per pixel, as `gpui::RenderImage` expects.
+    pub bgra: Vec<u8>,
+}
+
 /// The final text of a dictation, which a real model produces off the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transcript {
@@ -61,6 +71,10 @@ pub trait CaptureSource {
     fn start(&mut self) -> Result<(), String>;
     fn stop(&mut self);
     fn next_frame(&mut self) -> Option<MouthFrameMeta>;
+    /// The newest preview picture since the last call. The stubs have none.
+    fn preview_frame(&mut self) -> Option<PreviewFrame> {
+        None
+    }
 }
 
 pub trait Recognizer {

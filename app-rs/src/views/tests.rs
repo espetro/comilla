@@ -1,12 +1,18 @@
 //! Headless view tests: real layout and paint on gpui's test platform, no screen.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit as gpui;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
-use crate::backends::StubModelDownloader;
+use crate::backends::{
+    CameraAccess, CaptureSource, MouthFrameMeta, PreviewFrame, StubModelDownloader,
+    StubRecognizer, StubTextInserter,
+};
 use crate::models::ModelFiles;
-use crate::state::{DictationState, SetupStep};
+use crate::state::{DictationState, Phase, SetupStep};
 use crate::store::LocalStore;
 use crate::theme::{Palette, palette};
 use crate::views::dashboard::DashboardView;
@@ -103,4 +109,138 @@ fn model_setup_follows_the_keyboard(cx: &mut TestAppContext) {
     redraw(cx);
     cx.simulate_keystrokes("escape");
     assert!(stage(cx).is_none());
+}
+
+/// A camera with pictures, counting how often it is on.
+struct PictureCamera {
+    access: CameraAccess,
+    on: Rc<Cell<bool>>,
+}
+
+impl CaptureSource for PictureCamera {
+    fn access_status(&self) -> CameraAccess {
+        self.access
+    }
+
+    fn request_access(&mut self) -> CameraAccess {
+        self.access
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        self.on.set(true);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.on.set(false);
+    }
+
+    fn next_frame(&mut self) -> Option<MouthFrameMeta> {
+        None
+    }
+
+    fn preview_frame(&mut self) -> Option<PreviewFrame> {
+        self.on.get().then(|| PreviewFrame {
+            width: 2,
+            height: 1,
+            bgra: vec![255; 8],
+        })
+    }
+}
+
+fn with_camera(access: CameraAccess) -> (DictationState, Rc<Cell<bool>>) {
+    let mut store = LocalStore::in_memory();
+    store.data.completed_setup = true;
+    let on = Rc::new(Cell::new(false));
+    let camera = PictureCamera {
+        access,
+        on: on.clone(),
+    };
+    let state = DictationState::with_backends(
+        store,
+        Box::new(camera),
+        Box::new(StubRecognizer::default()),
+        Box::new(StubTextInserter::default()),
+    );
+    (state, on)
+}
+
+/// What the shell does on each turn of its loop, then a paint.
+fn pump(state: &Entity<DictationState>, window_visible: bool, cx: &mut VisualTestContext) {
+    state.update(cx, |st, cx| {
+        st.sync_setup_preview(window_visible);
+        st.tick();
+        for image in st.take_retired_previews() {
+            cx.drop_image(image, None);
+        }
+        cx.notify();
+    });
+    redraw(cx);
+}
+
+fn shows_preview(cx: &mut VisualTestContext) -> bool {
+    cx.debug_bounds("camera-preview").is_some()
+}
+
+#[gpui::test]
+fn the_setup_camera_step_previews_only_while_on_screen(cx: &mut TestAppContext) {
+    let (state, on) = with_camera(CameraAccess::Authorized);
+    let (state, _, cx) = open(cx, state);
+    pump(&state, true, cx);
+    assert!(!on.get() && !shows_preview(cx), "nothing before setup");
+
+    state.update(cx, |st, _| st.show_setup(SetupStep::Camera));
+    pump(&state, true, cx);
+    pump(&state, true, cx);
+    assert!(on.get() && shows_preview(cx));
+
+    // Window hidden.
+    pump(&state, false, cx);
+    assert!(!on.get() && !shows_preview(cx));
+    pump(&state, true, cx);
+    assert!(on.get() && shows_preview(cx));
+
+    // Next step.
+    state.update(cx, |st, _| st.setup = Some(SetupStep::Typing));
+    pump(&state, true, cx);
+    assert!(!on.get() && !shows_preview(cx));
+    state.read_with(cx, |st, _| assert!(st.preview.is_none()));
+}
+
+#[gpui::test]
+fn an_unauthorized_camera_keeps_the_placeholder(cx: &mut TestAppContext) {
+    for access in [CameraAccess::NotDetermined, CameraAccess::Denied] {
+        let (state, on) = with_camera(access);
+        let (state, _, cx) = open(cx, state);
+        state.update(cx, |st, _| st.show_setup(SetupStep::Camera));
+        pump(&state, true, cx);
+        assert!(!on.get() && !shows_preview(cx), "{access:?}");
+    }
+}
+
+#[gpui::test]
+fn recording_previews_and_stopping_hides_it(cx: &mut TestAppContext) {
+    let (state, on) = with_camera(CameraAccess::Authorized);
+    let (state, _, cx) = open(cx, state);
+    let hud_state = state.clone();
+
+    for end in [DictationState::stop as fn(&mut DictationState), DictationState::cancel] {
+        state.update(cx, |st, _| st.toggle());
+        pump(&state, true, cx);
+        state.read_with(cx, |st, _| assert_eq!(st.phase, Phase::Recording));
+        assert!(on.get() && shows_preview(cx));
+
+        state.update(cx, |st, _| end(st));
+        pump(&state, true, cx);
+        assert!(!on.get() && !shows_preview(cx));
+        state.read_with(cx, |st, _| assert!(st.preview.is_none()));
+    }
+
+    let (_, cx) = cx.add_window_view(move |_, _| HudView::new(hud_state, |_| {}));
+    state.update(cx, |st, _| st.toggle());
+    pump(&state, false, cx);
+    assert!(shows_preview(cx), "the floating bar");
+    state.update(cx, |st, _| st.cancel());
+    pump(&state, false, cx);
+    assert!(!shows_preview(cx));
 }

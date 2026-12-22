@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
+use gpui_kit::RenderImage;
+
 use crate::backends::{
-    CameraAccess, CaptureSource, DownloadEvent, InsertOutcome, ModelDownloader, Recognizer,
+    CameraAccess, CaptureSource, DownloadEvent, InsertOutcome, ModelDownloader, PreviewFrame, Recognizer,
     StubCaptureSource, StubModelDownloader, StubRecognizer, StubTextInserter, TextInserter, Transcript,
 };
 use crate::models::{DownloadStage, ModelFailure, ModelFiles, ModelSetup};
@@ -96,6 +100,13 @@ pub struct DictationState {
     pub destination: Option<String>,
     pub preview_only: bool,
     pub has_preview_frame: bool,
+    /// The newest camera picture. Only set while the camera is on.
+    pub preview: Option<Arc<RenderImage>>,
+    /// Replaced pictures the shell still has to drop from GPU memory.
+    retired_previews: Vec<Arc<RenderImage>>,
+    /// The camera is on for the camera setup step, not for a dictation.
+    pub setup_preview: bool,
+    setup_preview_failed: bool,
     pub seconds: u32,
     pub camera_access: CameraAccess,
     pub has_access: bool,
@@ -155,6 +166,10 @@ impl DictationState {
             destination: None,
             preview_only: false,
             has_preview_frame: false,
+            preview: None,
+            retired_previews: Vec::new(),
+            setup_preview: false,
+            setup_preview_failed: false,
             seconds: 0,
             camera_access,
             has_access,
@@ -518,6 +533,9 @@ impl DictationState {
         }
         self.setup = None;
         self.refresh_access();
+        if self.setup_preview {
+            self.stop_camera();
+        }
         self.reset_output();
         self.preview_only = preview_only;
         self.seconds = 0;
@@ -550,7 +568,7 @@ impl DictationState {
         let lang = self.language();
         let phrases = self.phrases();
         if let Err(err) = self.recognizer.start_stream(lang, &phrases) {
-            self.capture.stop();
+            self.stop_camera();
             self.phase = Phase::Problem(err);
             return;
         }
@@ -561,13 +579,28 @@ impl DictationState {
     /// Moves frames from capture to recognition while recording, and collects the final text
     /// while reading.
     pub fn tick(&mut self) {
+        if self.setup_preview {
+            // Setup only looks at the picture; the crops are thrown away.
+            let failed = self
+                .capture
+                .next_frame()
+                .is_some_and(|frame| frame.error.is_some() || frame.ended);
+            if failed {
+                self.stop_camera();
+                self.setup_preview_failed = true;
+            } else {
+                self.take_preview();
+            }
+            return;
+        }
         match self.phase {
             Phase::Recording => {
                 if let Some(error) = self.pump_capture() {
-                    self.capture.stop();
+                    self.stop_camera();
                     self.recognizer.cancel();
-                    self.has_preview_frame = false;
                     self.phase = Phase::Problem(error);
+                } else {
+                    self.take_preview();
                 }
             }
             Phase::Reading => {
@@ -576,6 +609,53 @@ impl DictationState {
             }
             _ => {}
         }
+    }
+
+    /// Turns the camera on for the camera setup step while its window is on screen, and off
+    /// again on leaving either. Returns true when something visible changed.
+    pub fn sync_setup_preview(&mut self, window_visible: bool) -> bool {
+        let wanted = window_visible
+            && self.setup == Some(SetupStep::Camera)
+            && self.model_setup.is_none()
+            && self.camera_access == CameraAccess::Authorized
+            && !self.phase.is_active();
+        if !wanted {
+            self.setup_preview_failed = false;
+            let was_on = self.setup_preview;
+            if was_on {
+                self.stop_camera();
+            }
+            return was_on;
+        }
+        if self.setup_preview || self.setup_preview_failed {
+            return false;
+        }
+        match self.capture.start() {
+            Ok(()) => self.setup_preview = true,
+            Err(err) => {
+                eprintln!("camera preview: {err}");
+                self.setup_preview_failed = true;
+            }
+        }
+        true
+    }
+
+    pub fn take_retired_previews(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.retired_previews)
+    }
+
+    fn take_preview(&mut self) {
+        if let Some(image) = self.capture.preview_frame().and_then(render_image) {
+            self.retired_previews.extend(self.preview.replace(image));
+        }
+    }
+
+    /// Every way of turning the camera off goes through here, so no picture outlives it.
+    fn stop_camera(&mut self) {
+        self.capture.stop();
+        self.setup_preview = false;
+        self.has_preview_frame = false;
+        self.retired_previews.extend(self.preview.take());
     }
 
     /// Returns the capture error, if it failed.
@@ -597,8 +677,7 @@ impl DictationState {
         }
         // Frames that arrived since the last tick are still part of the sentence.
         let _ = self.pump_capture();
-        self.capture.stop();
-        self.has_preview_frame = false;
+        self.stop_camera();
         self.phase = Phase::Reading;
         let transcript = self.recognizer.finish();
         self.complete(transcript);
@@ -665,10 +744,9 @@ impl DictationState {
     }
 
     pub fn cancel(&mut self) {
-        self.capture.stop();
+        self.stop_camera();
         self.recognizer.cancel();
         self.inserter.release();
-        self.has_preview_frame = false;
         self.draft.clear();
         self.reset_output();
         self.phase = Phase::Idle;
@@ -681,9 +759,8 @@ impl DictationState {
 
     /// Cycle through visual states for shell verification / demo.
     pub fn show_demo_problem(&mut self, msg: impl Into<String>) {
-        self.capture.stop();
+        self.stop_camera();
         self.recognizer.cancel();
-        self.has_preview_frame = false;
         self.draft.clear();
         self.transcript.clear();
         self.pending.clear();
@@ -691,9 +768,8 @@ impl DictationState {
     }
 
     pub fn simulate_pending_review(&mut self) {
-        self.capture.stop();
+        self.stop_camera();
         self.recognizer.cancel();
-        self.has_preview_frame = false;
         self.draft.clear();
         let text = match self.language() {
             Language::English => "and send the revised contract by Friday".to_string(),
@@ -726,6 +802,11 @@ impl DictationState {
         self.has_preview_frame = false;
         self.seconds = 0;
     }
+}
+
+fn render_image(frame: PreviewFrame) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
 
 pub fn format_duration(seconds: u32) -> String {

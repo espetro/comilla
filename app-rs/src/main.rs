@@ -408,7 +408,11 @@ fn main() {
                             loop_services.borrow_mut().last_tick = now;
                         }
                         // Real backends are polled every turn; the stubs pace their drafts.
-                        if second || phase == Phase::Reading || (!stub && phase == Phase::Recording)
+                        let setup_preview = loop_state.read(cx).setup_preview;
+                        if second
+                            || phase == Phase::Reading
+                            || setup_preview
+                            || (!stub && phase == Phase::Recording)
                         {
                             loop_state.update(cx, |st, cx| {
                                 st.seconds += u32::from(second);
@@ -460,6 +464,17 @@ fn main() {
                                 h.update(cx, |_, w, _| platform::is_window_visible(w)).ok()
                             })
                             .unwrap_or(false);
+                        // The setup camera step shows the feed while its window is on screen.
+                        loop_state.update(cx, |st, cx| {
+                            let changed = st.sync_setup_preview(main_visible);
+                            let retired = st.take_retired_previews();
+                            if changed || !retired.is_empty() {
+                                cx.notify();
+                            }
+                            for image in retired {
+                                cx.drop_image(image, None);
+                            }
+                        });
                         let hud_wanted = {
                             let s = loop_state.read(cx);
                             let phase = s.phase.clone();
