@@ -32,10 +32,47 @@ Swift `Dictation.insertFailure(hadField:)` records a secure capture as `no_field
 | Platform | Status | Backend |
 | --- | --- | --- |
 | macOS | Done in this crate | `AXUIElement` via `accessibility-sys`, web editors via `CGEvent` Unicode to pid |
-| Windows | Compiles as `UnsupportedInserter` (`NoAccess`). UIA is M2.5. | UI Automation |
-| Linux | Compiles as `UnsupportedInserter` (`NoAccess`). AT-SPI is M2.5. | AT-SPI |
+| Windows | Implemented, **never run on Windows** | `WindowsInserter`: UI Automation to read, `SendInput` to type |
+| Linux | Compiles as `UnsupportedInserter` (`NoAccess`). Not started. | AT-SPI |
 
-Non-macOS builds compile a stub that returns `NoAccess`. `cargo test` covers the stub and the platform-neutral logic without TCC.
+Other targets compile a stub that returns `NoAccess`. `cargo test` covers the platform-neutral logic, including the Windows policy, without TCC or Windows.
+
+## Windows (UI Automation)
+
+`src/windows/` only makes COM and Win32 calls. The decisions are in `src/uia.rs`, which presents a UIA element as the `TextElement` that `TextTarget` already drives, so capture retry, secure refusal, focus and caret checks, settle and fallback are shared with macOS.
+
+UIA has no insert-at-caret call (`TextPattern` reads and selects, `ValuePattern::SetValue` replaces everything), so:
+
+- A chunk is typed as Unicode `SendInput` events with virtual key 0, then verified from the `TextPattern` text and selection. Line and paragraph separators are refused along with control characters. Nothing is typed while Ctrl, Alt or Win is held.
+- `SetValue` is the fallback when typing is refused, and only for a single-line `Edit` control outside Chrome and Firefox whose value equals its text.
+- An element is captured only if something says it is writable: `ValuePattern.IsReadOnly` or the `IsReadOnly` text attribute is false. A read-only web page is a focusable document too, and typing into it would fire shortcuts.
+- `IsPassword` true or unreadable means refused, and the value is never read.
+- Terminals are recognised by class name (`TermControl`, `ConsoleWindowClass`, `xterm-helper-textarea`), typed into without verification and never replaced.
+- The legacy `IAccessible` pattern is not used: it offers only a whole-value write, which `ValuePattern` and typing already cover.
+
+The crate uses `uiautomation` 0.25.3 (safe wrappers over the `windows` crate) for UIA and `windows` directly for `SendInput` and the foreground window.
+
+Known limits:
+
+- A process cannot reach a window of higher integrity, such as an elevated app. Windows does not report that `SendInput` was blocked, so a terminal there would look like a success.
+- There is no equivalent of secure keyboard input. A password prompt inside a terminal cannot be detected.
+- A field with no `TextPattern` has no readable caret, so it takes one chunk per capture.
+- UIA calls use the system default timeouts, so a hung app can block a call for several seconds.
+
+### Manual test checklist
+
+None of this has been run. On a real Windows 10 and 11 machine, for each target check capture, two consecutive chunks, insertion in the middle of text, replacing a selection, and that focus moving away leaves the words pending.
+
+- [ ] Notepad (classic and Windows 11), WordPad or Word
+- [ ] A WPF and a Win32 single-line text box, including the `SetValue` fallback (hold Ctrl while a chunk arrives)
+- [ ] Chrome, Edge and Firefox: `<input>`, `<textarea>`, `contenteditable`, an empty field with a placeholder
+- [ ] A web page with no field focused: capture must fail
+- [ ] VS Code editor and its integrated terminal (with and without screen reader mode), an Electron chat box
+- [ ] Windows Terminal, `conhost`, and whether their class names are what the code expects
+- [ ] Password boxes in Win32, WPF, UWP, Chrome and Firefox: refused, nothing typed
+- [ ] A UWP app, an elevated app, the UAC prompt
+- [ ] An IME active (Japanese, Chinese), and a non-US keyboard layout
+- [ ] Push-to-talk with a modifier hotkey held
 
 ## TCC / permission notes
 
