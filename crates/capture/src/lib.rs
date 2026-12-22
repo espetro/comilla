@@ -1,4 +1,7 @@
 //! Camera or video frames to 88x88 grayscale mouth crops at 25 fps.
+//!
+//! `Pipeline`, `VideoFile` and the MediaPipe landmark path are platform-neutral.
+//! Live camera (`camera::Camera`) is AVFoundation and compiles on macOS only.
 
 pub mod geometry;
 pub mod image;
