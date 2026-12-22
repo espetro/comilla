@@ -1,0 +1,32 @@
+[package]
+name = "comilla-capture"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+description = "Camera to face landmarks to 88x88 mouth crops at 25 fps"
+
+# Standalone crate: not a member of any other workspace.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+ort = "=2.0.0-rc.15"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-av-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+
+[dev-dependencies]
+png = "0.17"
+
+# Image sampling is far too slow unoptimized to run the model tests.
+[profile.dev]
+opt-level = 2
