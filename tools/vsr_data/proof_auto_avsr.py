@@ -65,6 +65,7 @@ CLIPS = (
     ("clip_002", 12, (9, 9, 9, 4)),
 )
 LONG_CLIP = ("clip_003", aa.MAX_SEGMENT_FRAMES + 5, (1, 2))
+MISMATCH_CLIP = ("clip_004", 30, (7, 8))
 
 
 def _run(command: list[str]) -> bytes:
@@ -91,12 +92,16 @@ def make_video(path: Path, frames: int) -> None:
 
 
 def build_export(
-    export_dir: Path, dataset: str = "comilla", with_long_clip: bool = True
+    export_dir: Path,
+    dataset: str = "comilla",
+    with_long_clip: bool = True,
+    with_mismatch: bool = False,
 ) -> dict:
     """Write an export bundle in the layout ``crop_video.py`` produces.
 
     ``with_long_clip`` adds a clip longer than one 16 s segment, which the converter
-    must refuse.
+    must refuse. ``with_mismatch`` adds a clip whose label frame count does not match
+    the video, which the converter must also refuse.
     """
     label_rows: list[str] = []
     clips = (*CLIPS, LONG_CLIP) if with_long_clip else CLIPS
@@ -107,6 +112,12 @@ def build_export(
         text_path.write_text(f"spoken words for {stem}\n", encoding="utf-8")
         label_rows.append(
             f"{dataset},{dataset}_video/{stem}.mp4,{frames},{' '.join(str(t) for t in tokens)}"
+        )
+    if with_mismatch:
+        stem, frames, tokens = MISMATCH_CLIP
+        make_video(export_dir / dataset / f"{dataset}_video" / f"{stem}.mp4", frames)
+        label_rows.append(
+            f"{dataset},{dataset}_video/{stem}.mp4,{frames - 5},{' '.join(str(t) for t in tokens)}"
         )
     labels = export_dir / "labels"
     labels.mkdir(parents=True, exist_ok=True)
@@ -268,10 +279,13 @@ def main(argv: list[str] | None = None) -> int:
     export_dir = work / "export"
     root = work / "auto_avsr_tree"
     try:
-        built = build_export(export_dir)
+        built = build_export(export_dir, with_mismatch=True)
         report = aa.convert_export(export_dir, root)
         expected_refusal = [
             error for error in report.errors if "more than one" in error
+        ]
+        expected_mismatch = [
+            error for error in report.errors if "frames but the label says" in error
         ]
         converted = {
             "clips": report.clips,
@@ -285,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
         ok = (
             report.clips == len(CLIPS)
             and len(expected_refusal) == 1
+            and len(expected_mismatch) == 1
             and tree.ok
             and not pipeline["problems"]
             and bool(pipeline["batches"])
@@ -296,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
                     "export": built,
                     "converted": converted,
                     "refused_long_clip": expected_refusal,
+                    "refused_frame_mismatch": expected_mismatch,
                     "tree": {
                         "rows": tree.rows,
                         "problems": [problem.__dict__ for problem in tree.problems],

@@ -277,6 +277,23 @@ def convert_export(
                 continue
             target_rel = f"{video_dirname(dataset)}/{source_rel.name}"
             target_media = out_root / dataset / target_rel
+            # The check runs on the source, so a refused clip leaves nothing behind.
+            if check_frames:
+                probed = _ffprobe_frame_count(source_media)
+                if probed is not None:
+                    frames, width, height = probed
+                    if frames != row.input_length:
+                        report.errors.append(
+                            f"{dataset}/{split}: {target_rel} holds {frames} frames but the "
+                            f"label says {row.input_length}"
+                        )
+                        continue
+                    if (width, height) != STORED_CROP_HW:
+                        report.errors.append(
+                            f"{dataset}/{split}: {target_rel} is {width}x{height}, "
+                            f"expected {STORED_CROP_HW[0]}x{STORED_CROP_HW[1]}"
+                        )
+                        continue
             if copy:
                 shutil.copy2(source_media, target_media)
             else:
@@ -292,23 +309,6 @@ def convert_export(
                 else:
                     shutil.move(str(source_text), str(target_text))
                 report.text.append(str(target_text))
-
-            if check_frames:
-                probed = _ffprobe_frame_count(target_media)
-                if probed is not None:
-                    frames, width, height = probed
-                    if frames != row.input_length:
-                        report.errors.append(
-                            f"{dataset}/{split}: {target_rel} holds {frames} frames but the "
-                            f"label says {row.input_length}"
-                        )
-                        continue
-                    if (width, height) != STORED_CROP_HW:
-                        report.errors.append(
-                            f"{dataset}/{split}: {target_rel} is {width}x{height}, "
-                            f"expected {STORED_CROP_HW[0]}x{STORED_CROP_HW[1]}"
-                        )
-                        continue
 
             written.append(
                 LabelRow(dataset, target_rel, row.input_length, row.token_ids)
