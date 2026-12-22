@@ -20,6 +20,9 @@ mod stub {
     }
     pub fn activate_app() {}
     pub fn deactivate_app() {}
+    /// No sleep notice on these platforms; the dictation watchdog ends a dictation whose camera
+    /// stops.
+    pub fn observe_sleep(_asleep: impl Fn() + 'static) {}
     pub fn show_about_panel() {}
     pub fn open_privacy_settings(_pane: PrivacyPane) {}
     pub fn reveal_current_app() {}

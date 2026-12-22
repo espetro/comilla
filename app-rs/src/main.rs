@@ -16,7 +16,7 @@ mod swift_prefs;
 mod theme;
 mod views;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -189,10 +189,8 @@ fn main() {
                     let close_state = main_state.clone();
                     window.on_window_should_close(cx, move |window, cx| {
                         close_state.update(cx, |st, cx| {
-                            if st.phase.is_active() || st.phase == Phase::Waiting {
-                                st.cancel();
-                                cx.notify();
-                            }
+                            st.interrupt();
+                            cx.notify();
                         });
                         platform::hide_main_window(window);
                         false
@@ -318,6 +316,11 @@ fn main() {
             })
             .detach();
 
+            // Sleep and fast user switching are flagged here and handled by the pump below.
+            let asleep = Rc::new(Cell::new(false));
+            let flag = asleep.clone();
+            platform::observe_sleep(move || flag.set(true));
+
             // 100ms shell pump: polls tray menu + global hotkeys, advances recording, syncs HUD.
             let loop_services = services.clone();
             let loop_state = state.clone();
@@ -331,6 +334,14 @@ fn main() {
                         .timer(Duration::from_millis(100))
                         .await;
                     cx.update(|cx| {
+                        // Before anything advances the dictation that was interrupted.
+                        if asleep.replace(false) {
+                            loop_state.update(cx, |st, cx| {
+                                st.interrupt();
+                                cx.notify();
+                            });
+                        }
+
                         // 0. Advance the model download; register shortcuts once ready.
                         let downloading = loop_state
                             .read(cx)
@@ -449,7 +460,6 @@ fn main() {
                             || (!stub && phase == Phase::Recording)
                         {
                             loop_state.update(cx, |st, cx| {
-                                st.seconds += u32::from(second);
                                 st.tick();
                                 cx.notify();
                             });

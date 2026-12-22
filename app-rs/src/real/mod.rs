@@ -78,6 +78,7 @@ pub fn transcribe(video: PathBuf) -> i32 {
         ModelFiles::onnx(models),
         Box::new(crate::backends::StubModelDownloader::default()),
     );
+    state.watchdog = false;
     state.toggle();
     let mut captured = None;
     while state.phase == Phase::Recording {

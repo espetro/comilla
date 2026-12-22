@@ -1,11 +1,16 @@
+use std::ptr::NonNull;
+use std::rc::Rc;
+
 use gpui_kit::Window;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSColor, NSEvent, NSFloatingWindowLevel,
     NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceScreensDidSleepNotification, NSWorkspaceSessionDidResignActiveNotification,
+    NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{NSArray, NSPoint, NSString, NSURL};
+use objc2_foundation::{NSArray, NSNotification, NSPoint, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +57,28 @@ pub fn deactivate_app() {
     if let Some(mtm) = MainThreadMarker::new() {
         let app = NSApplication::sharedApplication(mtm);
         app.deactivate();
+    }
+}
+
+/// Calls `asleep` when the Mac or its screens go to sleep, or the user session is switched
+/// away, like `App.swift`. The observers live as long as the process.
+pub fn observe_sleep(asleep: impl Fn() + 'static) {
+    let asleep = Rc::new(asleep);
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let names = unsafe {
+        [
+            NSWorkspaceWillSleepNotification,
+            NSWorkspaceScreensDidSleepNotification,
+            NSWorkspaceSessionDidResignActiveNotification,
+        ]
+    };
+    for name in names {
+        let asleep = asleep.clone();
+        let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| asleep());
+        // With no queue the block runs where the notification is posted: the main thread.
+        unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block);
+        }
     }
 }
 
@@ -174,4 +201,30 @@ pub fn is_window_visible(window: &Window) -> bool {
     ns_window_from_gpui(window)
         .map(|w| w.isVisible())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn sleep_and_session_notifications_are_observed() {
+        let count = Rc::new(Cell::new(0));
+        let seen = count.clone();
+        observe_sleep(move || seen.set(seen.get() + 1));
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        // Posted to this process only; nothing actually sleeps.
+        unsafe {
+            for name in [
+                NSWorkspaceWillSleepNotification,
+                NSWorkspaceScreensDidSleepNotification,
+                NSWorkspaceSessionDidResignActiveNotification,
+            ] {
+                center.postNotificationName_object(name, None);
+            }
+        }
+        assert_eq!(count.get(), 3);
+    }
 }
