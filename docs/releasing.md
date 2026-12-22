@@ -2,6 +2,8 @@
 
 The release recognizes English only. Keep the Spanish beta separate. The DMG contains no model weights or Python runtime. The app asks before downloading the English model. The source ZIP is for contributors.
 
+These steps are for the Swift app. The GPUI shell has a [separate release path](releasing-app-rs.md).
+
 ## Check the changes
 
 1. Set the version and build in [Info.plist](../Resources/Info.plist). Update the changelog and both READMEs. Check the minimum OS against the bundled MLX libraries.

@@ -69,7 +69,15 @@ impl TrayService {
             .with_tooltip("Comilla · Type with your lips")
             .with_autosave_name("Comilla");
         if let Some(icon) = icon {
-            builder = builder.with_icon_templated(icon);
+            // Template icons follow the menu bar's appearance, which only macOS has.
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder.with_icon_templated(icon);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                builder = builder.with_icon(icon);
+            }
         }
         let tray = builder.build().ok();
 
@@ -116,7 +124,10 @@ impl TrayService {
             self.last_recording = recording;
             if let Some(tray) = &self.tray {
                 if let Some(icon) = build_mark_icon(recording) {
+                    #[cfg(target_os = "macos")]
                     let _ = tray.set_icon_templated(Some(icon));
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = tray.set_icon(Some(icon));
                 }
             }
         }
