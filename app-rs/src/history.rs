@@ -389,7 +389,7 @@ fn new_id() -> String {
     )
 }
 
-fn now_iso8601() -> String {
+pub(crate) fn now_iso8601() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)

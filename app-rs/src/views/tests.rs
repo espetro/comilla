@@ -6,7 +6,9 @@ use std::rc::Rc;
 
 use gpui_kit as gpui;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+};
 
 use crate::backends::{
     CameraAccess, CaptureSource, InsertOutcome, MouthFrameMeta, PreviewFrame, StubCaptureSource,
@@ -262,6 +264,101 @@ fn settings_history_toggles_redraw(cx: &mut TestAppContext) {
         assert!(st.store.data.history.record_enabled);
         assert!(!st.store.data.history.learn_enabled);
     });
+}
+
+/// Settings open on a store that holds files, with one dictation recorded.
+fn exporting<'a>(
+    cx: &'a mut TestAppContext,
+    tag: &str,
+    record: bool,
+) -> (PathBuf, Entity<DictationState>, &'a mut VisualTestContext) {
+    let dir = std::env::temp_dir().join(format!("comilla-settings-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = LocalStore::load_from(dir.join("prefs.json"));
+    store.data.completed_setup = true;
+    store.data.history.record_enabled = record;
+    History::new(dir.clone()).record(
+        true,
+        Entry {
+            id: "A".into(),
+            ts: "2026-12-22T12:00:00Z".into(),
+            language: "en".into(),
+            model_version: "en-default@test".into(),
+            draft_text: "hello".into(),
+            final_text: "hello".into(),
+            corrections: Vec::new(),
+            destination_app: None,
+            latency_ms: 1,
+            insert_ok: true,
+        },
+        1,
+        1,
+        None,
+    );
+    let (state, view, cx) = open(cx, DictationState::new(store));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_settings(window, cx)));
+    redraw(cx);
+    // The History section starts below the card's fold.
+    let card = cx.debug_bounds("settings-card").expect("settings-card");
+    cx.simulate_event(ScrollEvent {
+        position: card.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
+        ..Default::default()
+    });
+    redraw(cx);
+    (dir, state, cx)
+}
+
+#[gpui::test]
+fn settings_export_writes_into_the_picked_folder(cx: &mut TestAppContext) {
+    let (dir, _, cx) = exporting(cx, "export", true);
+    let out = dir.join("picked");
+
+    // Cancelling the panel is silent.
+    click("set-export-btn", cx);
+    click("set-export-choose", cx);
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    redraw(cx);
+    assert!(cx.debug_bounds("set-export-status").is_none());
+
+    click("set-export-btn", cx);
+    click("set-export-choose", cx);
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec![out.clone()])
+    });
+    redraw(cx);
+    assert!(out.join("Comilla Dataset/manifest.json").is_file());
+    assert!(cx.debug_bounds("set-export-status").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn settings_export_is_disabled_while_history_is_off(cx: &mut TestAppContext) {
+    let (dir, state, cx) = exporting(cx, "export-off", false);
+    assert!(cx.debug_bounds("set-export-btn").is_none());
+    click("set-export-off", cx);
+    assert!(!cx.did_prompt_for_paths());
+    state.read_with(cx, |st, _| {
+        let out = dir.join("picked");
+        assert!(st.store.export_dataset(&out).contains("Record history"));
+        assert!(!out.exists());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn turning_history_off_while_the_panel_is_open_exports_nothing(cx: &mut TestAppContext) {
+    let (dir, state, cx) = exporting(cx, "export-race", true);
+    let out = dir.join("picked");
+    click("set-export-btn", cx);
+    click("set-export-choose", cx);
+    state.update(cx, |st, _| st.set_record_history(false));
+    cx.simulate_path_prompt_response(|_| Some(vec![out.clone()]));
+    redraw(cx);
+    assert!(!out.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A window showing words the field refused, with history on or off.

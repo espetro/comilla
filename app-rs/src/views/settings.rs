@@ -22,6 +22,8 @@ pub struct SettingsDraft {
     pub focus: FocusHandle,
     pub model_error: Option<String>,
     pub reset_error: Option<String>,
+    pub confirming_export: bool,
+    pub export_status: Option<String>,
 }
 
 impl SettingsDraft {
@@ -34,6 +36,8 @@ impl SettingsDraft {
             focus: cx.focus_handle(),
             model_error: None,
             reset_error: None,
+            confirming_export: false,
+            export_status: None,
         }
     }
 }
@@ -275,6 +279,7 @@ pub fn render_settings_sheet(
         .child(
             div()
                 .id("settings-card")
+                .debug_selector(|| "settings-card".into())
                 .track_focus(&draft.focus)
                 .on_key_down(cx.listener(|this, event, _, cx| record_key(this, event, cx)))
                 .w(px(380.0))
@@ -379,7 +384,7 @@ pub fn render_settings_sheet(
                         ),
                 )
                 .child(divider(p))
-                // History (placeholders matching M4 contract: opt-in, off by default, never video)
+                // History: opt-in, off by default, never video
                 .child(
                     div()
                         .flex()
@@ -438,6 +443,7 @@ pub fn render_settings_sheet(
                                 .text_color(rgb(p.muted))
                                 .child("Keeps dictated text, app identifiers and counts on this Mac. Never video."),
                         )
+                        .child(export_section(p, history_on, draft, cx))
                         .when_some(draft.reset_error.clone(), |el, err| {
                             el.child(
                                 div()
@@ -573,6 +579,122 @@ pub fn render_settings_sheet(
         .into_any_element()
 }
 
+fn export_section(
+    p: Palette,
+    history_on: bool,
+    draft: &SettingsDraft,
+    cx: &mut Context<DashboardView>,
+) -> AnyElement {
+    let mut section = div().flex().flex_col().gap(px(8.0)).when_some(
+        draft.export_status.clone(),
+        |el, status| {
+            el.child(
+                div()
+                    .debug_selector(|| "set-export-status".into())
+                    .text_size(px(12.0))
+                    .text_color(rgb(p.text))
+                    .child(SharedString::from(status)),
+            )
+        },
+    );
+    if !history_on {
+        section = section.child(
+            div().flex().child(
+                div()
+                    .id("set-export-off")
+                    .debug_selector(|| "set-export-off".into())
+                    .px(px(11.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.tint(0x17))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(p.muted))
+                    .child("Export dataset…"),
+            ),
+        );
+    } else if draft.confirming_export {
+        section = section
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(rgb(p.muted))
+                    .child("The folder stays on this Mac. It contains dictated text pairs only: the recognized words and any corrections. No video, frames or audio."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(secondary_button(
+                        p,
+                        "set-export-choose",
+                        "Choose folder…",
+                        cx.listener(|this, _, _, cx| choose_export_folder(this, cx)),
+                    ))
+                    .child(secondary_button(
+                        p,
+                        "set-export-cancel",
+                        "Cancel",
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(d) = this.settings_draft.as_mut() {
+                                d.confirming_export = false;
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            );
+    } else {
+        section = section.child(div().flex().child(secondary_button(
+            p,
+            "set-export-btn",
+            "Export dataset…",
+            cx.listener(|this, _, _, cx| {
+                if let Some(d) = this.settings_draft.as_mut() {
+                    d.confirming_export = true;
+                    d.export_status = None;
+                }
+                cx.notify();
+            }),
+        )));
+    }
+    section.into_any_element()
+}
+
+/// The open panel. Cancelling it says nothing.
+fn choose_export_folder(view: &mut DashboardView, cx: &mut Context<DashboardView>) {
+    if let Some(d) = view.settings_draft.as_mut() {
+        d.confirming_export = false;
+    }
+    cx.notify();
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Export".into()),
+    });
+    cx.spawn(async move |view, cx| {
+        let picked = match rx.await {
+            Ok(Ok(Some(paths))) => Ok(paths.into_iter().next()),
+            Ok(Err(err)) => Err(err.to_string()),
+            _ => Ok(None),
+        };
+        let _ = view.update(cx, |this, cx| {
+            let status = match picked {
+                Ok(Some(parent)) => this.state.read(cx).store.export_dataset(&parent),
+                Ok(None) => return,
+                Err(message) => message,
+            };
+            if let Some(d) = this.settings_draft.as_mut() {
+                d.export_status = Some(status);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
 fn section_heading(p: Palette, text: &'static str) -> impl IntoElement {
     div()
         .text_size(px(13.0))
@@ -591,8 +713,11 @@ fn secondary_button(
     label: impl Into<SharedString>,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
+    let id: SharedString = id.into();
+    let selector = id.to_string();
     div()
-        .id(id.into())
+        .id(id)
+        .debug_selector(move || selector)
         .px(px(11.0))
         .py(px(4.0))
         .rounded(px(6.0))
