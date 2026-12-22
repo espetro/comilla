@@ -3,6 +3,7 @@ mod platform;
 mod services;
 mod state;
 mod store;
+mod swift_prefs;
 mod theme;
 mod views;
 
