@@ -25,6 +25,27 @@ nonisolated enum DatasetExport {
         case destinationExists
     }
 
+    /// Folder name written inside the directory the Settings picker returns.
+    static let bundleFolderName = "Comilla Dataset"
+
+    static func bundleURL(in parent: URL) -> URL {
+        parent.appending(path: bundleFolderName, directoryHint: .isDirectory)
+    }
+
+    static func userMessage(for failure: Failure) -> String {
+        switch failure {
+        case .historyDisabled:
+            return "Turn on Record history first. Export copies stored text, so recording has to be on."
+        case .destinationExists:
+            return "A Comilla Dataset folder is already in that location. Choose a different folder."
+        }
+    }
+
+    static func successMessage(entries: Int, path: String) -> String {
+        let noun = entries == 1 ? "entry" : "entries"
+        return "Exported \(entries) \(noun) to \(path)."
+    }
+
     struct Manifest: Codable, Equatable {
         var schemaVersion: Int
         var exportedAt: Date
@@ -263,5 +284,19 @@ extension History {
         guard enabled else { throw DatasetExport.Failure.historyDisabled }
         return try DatasetExport.write(entries: entries(), learns: learns, speakerID: speakerID,
                                        to: directory, now: now)
+    }
+
+    /// Settings export after the user picks a parent folder. Cancellation never
+    /// reaches here. The returned string is the status line under the button.
+    func exportDataset(into parent: URL) -> String {
+        let dest = DatasetExport.bundleURL(in: parent)
+        do {
+            let manifest = try export(to: dest)
+            return DatasetExport.successMessage(entries: manifest.counts.entries, path: dest.path)
+        } catch let failure as DatasetExport.Failure {
+            return DatasetExport.userMessage(for: failure)
+        } catch {
+            return error.localizedDescription
+        }
     }
 }
