@@ -40,4 +40,5 @@
 - Background and delegated work is enqueued via `coordinate` jobs (`coordinate enqueue`) or seated Orca workers per `~/rules/delegation.md`; every job wakes the owning Orca bot on completion. Interactive user-watched work may run outside the queue.
 - Heavy compiles and test suites serialize through `coordinate run` or `flock /tmp/tsc.lock`.
 - Subagents get scoped goals, completion signals and time boxes; never polled.
+- Harness distribution (user directive 2026-12-22): worker dispatches are randomized across agent CLIs and model tiers (claude sonnet/haiku, devin swe-2-flash, opencode/opencode2 on bifrost codex-execute/codex-plan, agy/antigravity, codex, cursor, maki), at most 1-2 concurrent per harness+model pool. The dispatcher records which harness each worker uses and rotates on quota pressure rather than stacking one provider.
 - Each milestone ends with a decision-log entry and a status update on its GitHub milestone; blockers that need the user are filed as issues labelled `needs-user` with the question and the default being taken.
