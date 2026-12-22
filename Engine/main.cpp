@@ -1,6 +1,7 @@
 #include "Model.h"
 #include "Beam.h"
 #include "Bonus.h"
+#include "Protocol.h"
 #include <iostream>
 #include <sstream>
 
@@ -77,7 +78,8 @@ static string decode(Model& model, const std::vector<uint8_t>& pixels, const Phr
 } // namespace lip
 
 // Read one or more sequences of 88x88 grayscale mouth crops from a private pipe.
-// The high bit of the little-endian frame count marks a draft.
+// stdin starts with protocol v2 (magic CMLP + uint16 version). stdout is one
+// transcript line per window. stderr is diagnostics only. Spec: docs/protocol.md
 int main(int argc, char** argv) {
     try {
         if (argc == 4 && std::string(argv[1]) == "--pack") {
@@ -91,6 +93,7 @@ int main(int argc, char** argv) {
         if (argc != 2 && !(argc == 3 && (std::string(argv[2]) == "--phrases" ||
                                          std::string(argv[2]) == "--bonus"))) return 2;
         lip::Model model(argv[1]);
+        if (!lip::readProtocolHeader(std::cin)) return 2;
         lip::Phrases phrases;
         std::vector<int> bonus;
         if (argc == 3 && std::string(argv[2]) == "--phrases") {
@@ -111,15 +114,13 @@ int main(int argc, char** argv) {
             // line. The profile stays on the Mac; only the weights travel.
             if (!lip::readBonus(std::cin, bonus, int(model.vocabulary.size()))) return 2;
         }
-        uint32_t frames;
-        while (std::cin.read(reinterpret_cast<char*>(&frames), sizeof(frames))) {
-            constexpr uint32_t draftFlag = 1u << 31;
-            bool draft = (frames & draftFlag) != 0;
-            frames &= ~draftFlag;
-            if (frames == 0 || frames > 400) return 2;
-            std::vector<uint8_t> pixels(frames * 88 * 88);
+        uint32_t raw;
+        while (std::cin.read(reinterpret_cast<char*>(&raw), sizeof(raw))) {
+            lip::Window window;
+            if (!lip::parseFrameCount(raw, window)) return 2;
+            std::vector<uint8_t> pixels(window.frames * lip::kMouthSide * lip::kMouthSide);
             if (!std::cin.read(reinterpret_cast<char*>(pixels.data()), pixels.size())) return 2;
-            std::cout << lip::decode(model, pixels, phrases, bonus, draft) << std::endl;
+            std::cout << lip::decode(model, pixels, phrases, bonus, window.draft) << std::endl;
         }
         return std::cin.gcount() == 0 ? 0 : 2;
     } catch (const std::exception& e) {
