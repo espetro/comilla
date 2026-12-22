@@ -401,11 +401,7 @@ pub fn render_settings_sheet(
                                         .on_click(cx.listener(|this, checked, _, cx| {
                                             let val = *checked;
                                             this.state.update(cx, |st, cx| {
-                                                st.store.data.history.record_enabled = val;
-                                                if !val {
-                                                    st.store.data.history.learn_enabled = false;
-                                                }
-                                                let _ = st.store.save();
+                                                st.set_record_history(val);
                                                 cx.notify();
                                             });
                                         })),
@@ -429,8 +425,7 @@ pub fn render_settings_sheet(
                                             }
                                             let val = *checked;
                                             this.state.update(cx, |st, cx| {
-                                                st.store.data.history.learn_enabled = val;
-                                                let _ = st.store.save();
+                                                st.set_learn_history(val);
                                                 cx.notify();
                                             });
                                         })),

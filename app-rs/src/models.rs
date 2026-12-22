@@ -45,6 +45,14 @@ impl ModelFiles {
         }
     }
 
+    /// Token table from the ONNX pack, if one is wired.
+    pub fn token_table(&self) -> Vec<String> {
+        self.onnx
+            .as_ref()
+            .map(OnnxModels::token_table)
+            .unwrap_or_default()
+    }
+
     /// Lookup for the real recognizer. Only English has been exported to ONNX.
     pub fn onnx(models: OnnxModels) -> Self {
         Self {
@@ -171,6 +179,12 @@ impl OnnxModels {
 
     pub fn decoder_step(&self) -> PathBuf {
         self.dir.join("decoder_step.onnx")
+    }
+
+    /// Token table the personalization bonus is indexed against. Empty when
+    /// the files are missing so decode stays stock.
+    pub fn token_table(&self) -> Vec<String> {
+        crate::personalization::load_tokens(&self.tokens()).unwrap_or_default()
     }
 
     fn required(&self) -> Vec<&'static str> {
