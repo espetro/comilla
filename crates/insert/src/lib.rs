@@ -72,6 +72,27 @@ mod stub {
             Err(InsertFailure::NoAccess)
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn unsupported_inserter_denies_access() {
+            let inserter = UnsupportedInserter;
+            assert_eq!(inserter.access(), AccessState::Denied);
+            assert!(matches!(inserter.capture(), Err(InsertFailure::NoAccess)));
+            assert!(matches!(
+                inserter.capture_in_pid(1),
+                Err(InsertFailure::NoAccess)
+            ));
+            let mut target = UnsupportedTarget;
+            assert_eq!(
+                target.insert("hello"),
+                InsertOutcome::Pending(InsertFailure::NoAccess)
+            );
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -32,10 +32,10 @@ Swift `Dictation.insertFailure(hadField:)` records a secure capture as `no_field
 | Platform | Status | Backend |
 | --- | --- | --- |
 | macOS | Done in this crate | `AXUIElement` via `accessibility-sys`, web editors via `CGEvent` Unicode to pid |
-| Windows | Later (M2.5) | UI Automation |
-| Linux | Later (M2.5) | AT-SPI |
+| Windows | Compiles as `UnsupportedInserter` (`NoAccess`). UIA is M2.5. | UI Automation |
+| Linux | Compiles as `UnsupportedInserter` (`NoAccess`). AT-SPI is M2.5. | AT-SPI |
 
-Non-macOS builds compile a stub that returns `NoAccess`.
+Non-macOS builds compile a stub that returns `NoAccess`. `cargo test` covers the stub and the platform-neutral logic without TCC.
 
 ## TCC / permission notes
 
