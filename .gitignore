@@ -10,3 +10,5 @@ eval/datasets/onnx-parity/clips/
 eval/datasets/onnx-parity/models/
 eval/datasets/vsr-eval-grid/clips/
 eval/datasets/vsr-eval-grid/models/
+eval/datasets/vsr-eval-grid-mediapipe/clips/
+eval/datasets/vsr-eval-grid-mediapipe/models/
