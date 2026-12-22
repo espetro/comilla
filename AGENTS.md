@@ -18,6 +18,9 @@ python -m training.pilot --allow-cpu --synthetic-data --steps 8 --kill-resume-dr
 python ops/hf_jobs/submit.py
 Scripts/build.sh            # .build/Comilla.app (macOS only)
 Scripts/dmg.sh              # local disk image
+
+# Rust crates (crates/*, app-rs): use forge, not cargo
+~/.forge/bin/forge build|test|check    # run inside the crate dir; store lives on /Volumes/Sandisk
 ```
 
 See `CONTRIBUTING.md` for the full check list and `docs/evaluation.md` for recognition eval.
