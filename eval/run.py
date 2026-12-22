@@ -76,6 +76,12 @@ def _print_run(result) -> None:
         print(f"decode ms:    mean {extras['decode_ms_mean']}  max {extras.get('decode_ms_max')}")
     if extras.get("compare_window_latency_ms"):
         print(f"mlx windows:  {extras['compare_window_latency_ms']}")
+    if extras.get("window_latency_thresholds"):
+        for key, check in extras["window_latency_thresholds"].items():
+            print(
+                f"latency {key}: observed {check['observed_ms']} ms "
+                f"vs bound {check['bound_ms']} ms"
+            )
     if extras.get("greedy_wer_delta") is not None:
         print(
             f"greedy WER:   onnx {extras.get('greedy_wer')}  mlx {extras.get('compare_greedy_wer')}  "

@@ -28,7 +28,10 @@
   },
   "thresholds": {
     "max_wer_delta": 0.01,
-    "min_argmax_agreement": 0.95
+    "min_argmax_agreement": 0.95,
+    "max_compare_window_latency_ms_37": 552,
+    "max_compare_window_latency_ms_73": 884,
+    "max_compare_window_latency_ms_151": 997
   },
   "notes": "M1.4 runtime-parity gate. Candidate is ONNX-int8 hybrid beam (crates/decode --mode hybrid: 0.9 decoder_step + 0.1 CTC); compare is the MLX hybrid helper (lipread --eval). CTC-only beam remains available via COMILLA_EVAL_DECODE_MODE=beam. Clips are 88x88 grayscale mouth crops, not raw video, so capture is out of the comparison. max_wer_delta 0.01 is one WER point (eval-plan.md). min_argmax_agreement 0.95 matches the INT8-vs-PyTorch speech-clip bound in ops/onnx/regress.py. Empty reference rows (face) are latency/argmax probes and do not enter corpus WER. All checkpoints here are research-only LRS2/LRS3/VoxCeleb2/AVSpeech derivatives. Populate clips and model symlinks with eval/datasets/onnx-parity/prepare.sh. A passing fixture-smoke run is not this gate."
 }

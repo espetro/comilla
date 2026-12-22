@@ -41,4 +41,4 @@ See `CONTRIBUTING.md` for the full check list and `docs/evaluation.md` for recog
 
 ## Milestone position
 
-Current: M0 (autonomous plan scaffolding). Next: M1 ONNX runtime path and M3 dataset/provenance research can start in parallel; M2 GPUI shell follows the M1 decoder decision.
+Current: M1 complete (ONNX pipeline, Rust decode, parity gate, MLX-macOS/ONNX-portable split recorded). M2 in progress: GPUI shell runs real capture/decode/insert backends on macOS; camera preview and MediaPipe openness recalibration in flight. Next unblocked: M2.5 Windows/Linux bring-up after the macOS parity gate; M3.5/M3.6 wait on accepted-provenance data (issues #29/#42 are user decisions); M5 deferred.
