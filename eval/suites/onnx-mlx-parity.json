@@ -1,0 +1,33 @@
+{
+  "id": "onnx-mlx-parity",
+  "title": "ONNX vs MLX parity on the fixed eval set (M1.4)",
+  "kind": "runtime-parity",
+  "provenance": {
+    "status": "research-only",
+    "register": "docs/provenance-register.md#checkpoints-and-model-artifacts"
+  },
+  "lang": "en",
+  "metric": "wer",
+  "clips_dir": "../datasets/onnx-parity/clips",
+  "references": "../datasets/onnx-parity/references.jsonl",
+  "backend": {
+    "kind": "command",
+    "command": [".build/lipread"],
+    "args": ["--onnx", "--model", "{model}", "{clip}"],
+    "env": {
+      "COMILLA_EVAL_MODEL_PATH": "models/lipread.onnx"
+    }
+  },
+  "compare": {
+    "kind": "command",
+    "command": [".build/lipread"],
+    "args": ["--mlx", "--model", "{model}", "{clip}"],
+    "env": {
+      "COMILLA_EVAL_MODEL_PATH": "models/lipread.mlx"
+    }
+  },
+  "thresholds": {
+    "max_wer_delta": 0.01
+  },
+  "notes": "Placeholder manifest for the M1.4 parity gate. Contents are NOT built yet: the fixed eval set needs the M1.0 ONNX artifact and the M1.2 decoder before any clip can be scored here. The metric is the WER difference between the ONNX-int8 backend and the MLX reference backend, so the gate asks 'is the quantized runtime as accurate as the reference'. The full M1.4 gate also requires argmax agreement and per-window latency at T=37/73/151; those are recorded by the backend as extra columns when M1.2 lands, and the harness contract for them is described in docs/eval-plan.md."
+}

@@ -1,0 +1,23 @@
+{
+  "id": "shipping-permissive-v1",
+  "title": "Permissive shipping gate (M3.5 held-out set)",
+  "kind": "shipping-gate",
+  "provenance": {
+    "status": "accepted",
+    "register": "docs/provenance-register.md#corpora-audit-in-progress--m31-fills-this-table"
+  },
+  "lang": "en",
+  "metric": "wer",
+  "clips_dir": "../datasets/shipping-permissive-v1/clips",
+  "references": "../datasets/shipping-permissive-v1/references.jsonl",
+  "backend": {
+    "kind": "command",
+    "command": [".build/lipread"],
+    "args": ["--model", "{model}", "{clip}"],
+    "env": {}
+  },
+  "thresholds": {
+    "max_wer": 0.6
+  },
+  "notes": "Placeholder manifest for the M3.5 permissive held-out set. Contents are NOT built yet: the clips need M3.1/M3.2 accepted-provenance data and the M3.6 checkpoint to score against. The threshold is a placeholder ceiling that M3.5 must set from a measured baseline, not a number anyone should trust yet. This manifest is the only one whose verdict can gate a shipping artifact, and the harness refuses to load it if its provenance is not 'accepted'."
+}
