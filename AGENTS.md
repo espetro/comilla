@@ -1,0 +1,32 @@
+# Agent guide: comilla
+
+## Ground truth documents
+
+Before changing direction, read the companion documents in `docs/`: `roadmap.md` (plan, milestones, tasks), `autonomy-policy.md` (what agents may do unsupervised), `decisions.md` (append-only decision log), `provenance-register.md` (license gate for any data, weights or teacher artifact). This repo implements them; it does not re-decide them. If a decision turns out wrong, record the evidence in `docs/decisions.md` and update the companion document in the same change.
+
+## Commands
+
+```bash
+swift test
+clang++ -std=c++20 -IEngine Tests/BeamTests.cpp -o .build/beam-tests && .build/beam-tests
+uv run --no-project --python 3.12 python -m unittest discover -s Tests -p 'test_*.py'
+Scripts/build.sh            # .build/Comilla.app (macOS only)
+Scripts/dmg.sh              # local disk image
+```
+
+See `CONTRIBUTING.md` for the full check list and `docs/evaluation.md` for recognition eval.
+
+## Hard rules
+
+1. **Nothing grades itself.** Recognition quality claims come only from the eval harness path (`docs/eval-plan.md` once it exists; until then `docs/evaluation.md` plus recorded artifact diffs). An agent may propose experiments and read results, but may not write scores it computed outside the harness.
+2. **Provenance before use.** Any corpus, pretrained checkpoint, teacher artifact or synthetic-data generator enters `docs/provenance-register.md` with its license reviewed before it touches training or shipping. `research-only` rows never enter a shipping or shipping-model training chain.
+3. **Paid compute is gated.** HF Jobs and any paid venue: scripts print commands and cost ceilings; submission requires explicit user confirmation.
+4. **The compiled artifact is the product.** Exercise `.build/Comilla.app` / the `lipread` binary, not just source-level tests, before claiming a platform feature works.
+5. **License posture is binding.** Shipped code and weights target Apache-2.0/MIT. CC-BY data is the tolerated mixed case with attribution and a why-no-permissive-alternative note; GPL/NC/SA never enters a shipping or training chain. The current English/Spanish checkpoints are research-only derivatives (LRS2/LRS3/VoxCeleb2/AVSpeech training data) and must be labelled as such in any distributed artifact.
+6. **macOS remains the shipping platform until the roadmap says otherwise.** Cross-platform work lands behind flags; it does not destabilize the macOS app.
+7. **Privacy invariant.** No video frames, audio or transcripts leave the device unless a user explicitly enables a feature that says so. History is opt-in, off by default, and never includes video.
+8. **Heavy work goes through the queue.** Long training runs, large downloads and heavy compiles are `coordinate` jobs per `~/rules/delegation.md`, not ad-hoc foreground processes.
+
+## Milestone position
+
+Current: M0 (autonomous plan scaffolding). Next: M1 ONNX runtime path and M3 dataset/provenance research can start in parallel; M2 GPUI shell follows the M1 decoder decision.

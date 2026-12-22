@@ -1,0 +1,85 @@
+# Comilla roadmap: autonomous implementation plan
+
+2026-12-23. Living plan for taking Comilla from macOS-only MLX app to a cross-platform, permissively-licensed product. Tracked on GitHub: milestones M0–M5 and issues in this repo (`espetro/comilla`). Companion contracts: `autonomy-policy.md`, `decisions.md`, `provenance-register.md`.
+
+Priorities set by user: (1) cross-platform app, UI and inference; (2) model distillation/fine-tuning on permissively-licensed data, eventually a fully permissive architecture + dataset.
+
+## Architecture direction (decided, see decisions.md)
+
+- **Inference runtime: ONNX Runtime.** The Auto-AVSR encoder+CTC export is proven (fp32 775 MB, int8 `dyn-pw8-rn16` 203 MB, 100% argmax agreement vs PyTorch on the Comilla checkpoint). MLX stays as the macOS path until the ONNX path passes parity gates, then ONNX becomes the single portable runtime. ExecuTorch is the fallback if ORT hits a wall; a transcribe.cpp-style fork is last resort (user prefers llama.cpp/ONNX/ExecuTorch-class runtimes over a new lib).
+- **Decoder: CTC beam in the client, optional server tier.** StormHacks proved greedy CTC on-device + beam+RNN-LM server-side. Comilla needs three decode tiers mapped onto that: draft reads (greedy CTC, latency-critical), final reads (beam), phrase mode (constrained decode). Whether the RNN-LM ships client-side (tiny ONNX export, unproven) or only server-side is an M1 spike.
+- **UI: GPUI (native Rust + `gpui-kit`), not Tauri.** User preference recorded: Tauri's webview fragmentation is a deployment cost GPUI avoids with one renderer. Upstream GPUI has no tray/hotkey APIs; the proven pattern is `tray_icon` + `global-hotkey` crates (Cap, starlink-tray precedents). `remorses/gpuix` bindings are the fallback if native iteration is too slow — M2.0 is a time-boxed spike to settle it.
+- **Capture: cross-platform face mesh replaces Apple Vision.** The 88x88@25fps mouth-crop contract is the invariant; the landmark extractor becomes a portable model (MediaPipe FaceLandmarker via ONNX, or equivalent) behind a trait. This is the largest single technical risk in M2.
+- **Text insertion: platform trait.** macOS AX API port to Rust first (existing Swift `TextTarget` logic is the spec), then Windows UIA, Linux AT-SPI.
+- **Licensing: two-track.** Track A keeps the current research-only checkpoints for the app (labelled non-commercial). Track B builds the permissive stack: permissive datasets + own-trained weights, targeting Apache-2.0 release. They share the ONNX runtime, UI and pipeline code.
+
+## Milestones and tasks
+
+GitHub issues carry the executable detail; this section is the map. Issue numbers are filled in as they are created.
+
+### M0 — Scaffolding (this change)
+
+- Agent guide, autonomy policy, decision log, provenance register seeded.
+- ONNX spike artifacts preserved as decisions; proven stormhacks pipeline documented as reference (repo has no LICENSE — reference only, reimplement, do not vendor verbatim).
+- Baseline UI spec: doop canvas `c_14e742cb7af30b23` (11 frames, `/tmp/comilla-ui/*.html` sources — copy into `docs/design/` when M2 starts).
+
+### M1 — Runtime: production ONNX path
+
+Goal: `lipread` (or successor binary) runs encoder+CTC+decode on ONNX Runtime on macOS arm64, matching MLX-path quality, behind a runtime flag. Unblocks every other platform.
+
+- **M1.0 Port the proven ONNX pipeline into the repo.** Reimplement (do not copy — stormhacks is unlicensed) `export_onnx`/`convert_ckpt`/`quantize_onnx`/`regress_quantized` under `ops/onnx/`, adapted to this repo's checkpoint layout (`en.safetensors` + vocab). Inputs: the spike notes in decisions.md and `/tmp/avsr-spike/` artifacts while they last. Exit: `ops/onnx/README.md` + scripts that reproduce the 203 MB int8 artifact from `English.json` manifest weights.
+- **M1.1 Decoder spike: RNN-LM export.** Determine whether auto_avsr's RNN-LM (used in beam+LM tier) can be exported to ONNX and run in the same ORT session, or whether beam decode must run CTC-only client-side with LM server-side. Bounded: one session, written verdict in decisions.md.
+- **M1.2 CTC beam decoder in Rust (`ort` crate).** Port `Engine/Beam.h` semantics to consume ONNX logits: greedy draft path first, beam path second, phrase-constrained decode third. Parity tests vs Python reference on fixed clips (tests/fixtures pattern already exists).
+- **M1.3 Protocol + packaging.** Extend the `lipread` pipe protocol with a version/magic byte and stderr capture (Handy lesson); ORT dylib bundling per platform; model manifest gains `runtime: onnx|mlx` and quantization level.
+- **M1.4 Parity gate.** Fixed eval set: ONNX-int8 vs MLX outputs — argmax agreement, WER on fixture clips, latency per window at T=37/73/151. Gate must pass before ONNX becomes default on macOS.
+
+### M2 — Cross-platform shell (GPUI)
+
+Goal: the full app surface runs on macOS via GPUI first (parity with current SwiftUI app), then Windows and Linux. Inference dependency: M1.
+
+- **M2.0 Framework spike (time-boxed).** Scaffold both `gpui`+`gpui-kit` (native Rust) and `remorses/gpuix` (Bun/React bindings) with the dashboard idle frame from the doop canvas. Criteria: iteration speed, native packaging story, tray/hotkey escape hatches. Verdict in decisions.md. Default if unclear: native gpui+gpui-kit.
+- **M2.1 macOS shell parity.** Dashboard (all phases), setup guide, HUD panel, menu-bar extra, Settings, Saved phrases — implemented against the doop baseline frames as the visual spec. `treshnanda-taste` skill applies to UI work.
+- **M2.2 Shell services.** `tray_icon` status item + menu, `global-hotkey` for push-to-talk (keep Carbon-equivalent UX: Ctrl/⌘P defaults, user-remappable — ties to B4 freely-configurable shortcut), HUD always-on-top panel.
+- **M2.3 Capture pipeline port.** Camera (AVFoundation→cross-platform), face landmarks → 88x88@25fps mouth crops. Preserve preprocessing exactly (normalise 0.421/0.165, 12-frame smoothing, similarity warp — stormhacks spec §4 is the reference). Largest risk; spike early with a recorded-fixture test.
+- **M2.4 Text insertion trait.** macOS: port `TextTarget` AX logic to Rust (secure-field refusal, caret verify, settle retries, web-editor CGEvent path). Windows: UIA. Linux: AT-SPI. Each platform module implements one trait; failures keep the pending-text pattern.
+- **M2.5 Windows + Linux bring-up.** Only after macOS-GPUI parity gate. ORT + capture + insertion per platform; signing/notarization equivalents are user-gated (see autonomy-policy).
+
+### M3 — Permissive model track
+
+Goal: an eventually fully permissively-licensed VSR stack — architecture Apache-2.0 (auto_avsr code already is), weights trained on permissive data. Runs in parallel with M1/M2; mostly research + remote compute.
+
+- **M3.1 Dataset license audit (research, no compute).** Catalog every candidate VSR-capable corpus into `provenance-register.md`: CMU-MOSEAS (ES/PT/FR, verify license), How2Sign, TED-LIUM, LRS2/3 derivatives (expected research-only), Common Voice (CC0 audio — needs visual pair, see M3.2), Broadcast/How2, any CC0/CC-BY talking-head video with transcripts. Output: ranked table with hours, languages, license text quotes.
+- **M3.2 Synthetic data pipeline spike.** Most promising fully-permissive path: permissive audio (CC0 Common Voice validated, or permissive TTS) → lip-synced talking-head video via a permissively-licensed lip-sync/avatar model → `crop_mouth.py`-format crops + transcripts. Audit candidate generators' licenses FIRST (Wav2Lip-family mostly research; verify MuseTalk/Hedra-class alternatives). Exit: provenance rows + a 1-hour feasibility verdict.
+- **M3.3 Checkpoint provenance audit.** Which pretrained VSR/AVSR weights (AV-HuBERT, data2vec-AV, auto_avsr variants, USR) have permissive weight licenses vs research-only? Determines whether fine-tune-from-init is possible or scratch training is required.
+- **M3.4 Training pipeline.** Port auto_avsr `train.py` recipe to remote venues using the tiny-tts ops pattern (`ops/hf_jobs`, `ops/kaggle`): Kaggle batch is the free reference venue (account quota shared with tiny-tts — comilla cap 10 GPU h/week unless user revises), Colab supervised second, HF Jobs paid gated. Start with a measured pilot (steps/s, VRAM, kill-resume) before any real run.
+- **M3.5 Permissive eval suite.** Fixed held-out set built only from accepted-provenance data (M3.1/M3.2 outputs + user-captured pairs). Research-only reference suites stay isolated and never gate shipping artifacts.
+- **M3.6 First permissive checkpoint.** Fine-tune or scratch-train smallest viable model on accepted data; export through the M1 ONNX pipeline; WER/CER vs the research-only baseline documented honestly (it will be worse — that is expected and recorded, not hidden).
+
+### M4 — Self-improvement flywheel
+
+Goal: opt-in local history + corrections + metrics feed both personalization (decode-time) and the M3 dataset pipeline.
+
+- **M4.1 History store.** Opt-in SQLite/JSONL: `{id, ts, language, model_version, draft, final, corrections, destination_app, latency_ms}` — no video by default. Off by default, user-visible toggle, delete-all.
+- **M4.2 Corrections capture.** Review-phase edits + CLI reference transcripts (AX cannot see post-insert edits). Metrics counters: windows, drafts, finals, insert failures by reason, per-app success.
+- **M4.3 Personalization profile.** Versioned local profile (names, jargon, saved phrases stats) feeding `Beam.h` shallow fusion / CTC beam bonuses. Reset button restores stock behavior.
+- **M4.4 Dataset export.** Corrected dictations → auto_avsr `crop_mouth.py` format pairs → M3.4 training chain. This is the long-term data moat; quality over quantity, consent-first.
+
+### M5 — Server mode + agent-first CLI (deferred)
+
+- Thin-client relay to a hosted `lipread` (Python auto_avsr or ONNX+decoder service), auth, per-device pairing. Enables the on-prem multi-device use case and removes client runtime concerns for CLI/agent use.
+- `comilla` CLI: transcribe video file → text (single-speaker), batch mode, `--model`/`--lang` flags. Agent-first surface per user request; depends on M1 decode path being scriptable.
+
+## Cross-cutting
+
+- **Eval discipline** (tiny-tts rule, adopted): nothing grades itself. Every quality claim runs through a harness path with recorded artifacts; agents propose, harness scores, max 5 iterations per gate failure.
+- **Compute venues**: Kaggle batch (free, 30 GPU h/wk account-wide shared with tiny-tts — comilla budget 10 h/wk default), Colab supervised via Lilo Default browser profile, HF Jobs paid gated. Credentials live in repo-root `.env`, never committed, never printed.
+- **Queue discipline**: all background/delegated work enqueued via `coordinate` per `~/rules/delegation.md`; heavy compiles serialized.
+- **UI spec**: doop canvas `c_14e742cb7af30b23` is the visual baseline; new explorations happen on that canvas, not in code first.
+
+## Open decisions (need user input, non-blocking defaults taken)
+
+1. gpuix vs native gpui+gpui-kit → M2.0 spike decides with criteria above; default native.
+2. RNN-LM client-side vs server-only → M1.1 spike decides.
+3. Kaggle weekly GPU budget for comilla → default 10 h/wk, revisable.
+4. Whether Track B (permissive) targets scratch training or permissive-init fine-tune → blocked on M3.3 audit.
+5. Server mode timing → deferred until M1+M2 stable.
