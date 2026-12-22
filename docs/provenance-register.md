@@ -14,8 +14,9 @@ Policy (2026-12-23, from tiny-tts and restated in AGENTS.md rule 5): shipped cod
 | auto_avsr code (espnet-based training + inference) | Apache-2.0 | accepted | vendored/reference for M1.0 reimplementation and M3.4 training |
 | Vendored espnet inside stormhacks2026 | Apache-2.0 (espnet) | accepted | reference only via stormhacks; vendor properly if needed |
 | LMSAIH/stormhacks2026 repo | **no LICENSE** | reference-only | ONNX export/quantize/regress pipeline proven there; scripts are reimplemented in `ops/onnx/`, never copied verbatim into shipped code |
-| AV-HuBERT / data2vec-AV / other VSR-capable pretrained weights | audit pending (M3.3) | candidate | determines scratch-train vs permissive-init fine-tune |
-| MediaPipe FaceLandmarker (or chosen face-mesh model) | audit pending (M2.3) | candidate | must be permissive for shipping; model card + training data both checked |
+| AV-HuBERT / data2vec-AV / other VSR-capable pretrained weights | audit DONE 2026-12-22 (docs/research/2026-12-22-checkpoint-provenance-audit.md) | mostly research-only | **No permissive VSR init or teacher exists.** AV-HuBERT official+rehosts: research-only, and its license bars even eval/pseudo-label use (surveillance/biometric clause). USR/USR2.0/RAVEn/BRAVEn/DLLM-VSR/Omni-AVSR/VALLR/Zero-AVSR/VSP-LLM weights: research-only (code MIT for USR2.0/RAVEn/BRAVEn = accepted, gives permissive self-supervised pretraining recipe). `enactic/japanese-avhubert-*` Apache-tagged variants: **candidate** — 2,250h Japanese AV data undocumented; only open init lead, do not plan around it. data2vec-AV: no release found. auto_avsr model zoo + siblings: research-only (confirmed). RecoVox Apache-tagged LRS3: research-only (data wins over tag). |
+| MediaPipe BlazeFace short range + Face Mesh V2 (via `face_landmarker.task` → ONNX) | Apache-2.0 model cards; trained on Google's own consented AR-app images | **accepted (M2.3 pick)** | closest match to Vision landmarks Comilla consumes (eyes, outerLips, innerLips → anchors + openness). Convert from official .task ourselves, pin hash; third-party ONNX ports are candidate-only (parity unverified). Recalibrate `openness` thresholds vs Vision. |
+| Other face models audited | see research doc Table 2 | mostly research-only/rejected | YuNet+biubug6 RetinaFace (WIDER FACE NC-ND), OpenSeeFace, 2D-FAN, dlib68: research-only. InsightFace SCRFD/RetinaFace: rejected (NC weights; HF mirrors don't relicense). Intel 35-point ADAS: candidate fallback (training data unstated). |
 
 ## Corpora (audit in progress — M3.1 fills this table)
 
@@ -23,6 +24,8 @@ Policy (2026-12-23, from tiny-tts and restated in AGENTS.md rule 5): shipped cod
 |---|---|---|---|---|---|---|
 | LRS3 / LRS2 / VoxCeleb2 / AVSpeech | en | research-only (BBC/TED/YouTube terms) | large | aligned subtitles/manual | research-only | current training chain; never enters Track B |
 | CMU-MOSEAS | es/pt/fr (+en?) | verify — likely research | ~hours-scale | manual | candidate | multilingual AV corpus; license text must be quoted before any use |
+| GRID | en | CC BY 4.0 | small (1,000 sentences x34 speakers) | manual prompts | candidate | tiny vocabulary — complement, not backbone; flagged by M3.3 audit as a clean lead |
+| Wikimedia Commons talking-head clips (maxnowack/outloud-lipreading SOURCES.md list) | per-video licenses | mixed — audit each | small | manual | candidate | per-video license review required; German-focused |
 | Common Voice (validated) | multilingual incl. en/es | CC0 | varies | crowd-validated read sentences | candidate | audio only — needs visual pair via M3.2 synthetic pipeline or avatar render |
 | How2Sign | en (ASL) | verify | ~80h signing | crowdsourced | candidate | sign language, different articulator — probably rejected for lipreading, confirm |
 | TED-LIUM | en | verify (likely research) | ~hundreds h audio | TED subtitles | candidate | audio+subtitles, no video in main release — check AV variants |
