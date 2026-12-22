@@ -154,25 +154,17 @@ enum Request {
 
 enum Reply {
     Draft(u64, String),
-    Final(u64, Result<String, String>),
+    Utterance(u64, String),
+    Final(u64, Result<(), String>),
 }
 
 struct Utterances {
     id: u64,
     segmenter: Segmenter,
     phrases: Option<Vec<String>>,
-    text: String,
+    /// A word has gone out, so the next utterance continues the sentence.
+    spoken: bool,
     error: Option<String>,
-}
-
-impl Utterances {
-    fn append(&mut self, piece: &str) -> String {
-        match (self.text.is_empty(), piece.is_empty()) {
-            (_, true) => self.text.clone(),
-            (true, false) => piece.to_string(),
-            (false, false) => format!("{} {piece}", self.text),
-        }
-    }
 }
 
 fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live: &AtomicU64) {
@@ -196,7 +188,7 @@ fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live
                         id,
                         segmenter: Segmenter::new(phrases.is_some()),
                         phrases,
-                        text: String::new(),
+                        spoken: false,
                         error: None,
                     });
                 }
@@ -242,7 +234,7 @@ fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live
                 }
             }
             let Some(engine) = &mut engine else { break };
-            let capitalize = utterances.text.is_empty();
+            let capitalize = !utterances.spoken;
             let result = match &utterances.phrases {
                 Some(phrases) => engine.match_phrase(&window.frames, phrases).map(|found| {
                     found
@@ -257,21 +249,21 @@ fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live
                     .map(|raw| format(&raw, capitalize)),
             };
             match result {
-                Ok(piece) => {
-                    let text = utterances.append(&piece);
-                    if window.is_final {
-                        utterances.text = text.clone();
+                Ok(piece) if window.is_final => {
+                    if !piece.is_empty() {
+                        utterances.spoken = true;
+                        let _ = replies.send(Reply::Utterance(utterances.id, piece));
                     }
-                    let _ = replies.send(Reply::Draft(utterances.id, text));
+                    let _ = replies.send(Reply::Draft(utterances.id, String::new()));
+                }
+                Ok(piece) => {
+                    let _ = replies.send(Reply::Draft(utterances.id, piece));
                 }
                 Err(err) => utterances.error = Some(err),
             }
         }
         if finishing {
-            let result = match utterances.error.take() {
-                Some(err) => Err(err),
-                None => Ok(std::mem::take(&mut utterances.text)),
-            };
+            let result = utterances.error.take().map_or(Ok(()), Err);
             let _ = replies.send(Reply::Final(utterances.id, result));
             current = None;
         }
@@ -285,6 +277,11 @@ pub struct ThreadedRecognizer {
     /// The stream whose replies count; the worker drops work for any other.
     live: Arc<AtomicU64>,
     next_id: u64,
+    /// Replies already read from the channel and not yet asked for.
+    draft: Option<String>,
+    utterances: Vec<String>,
+    done: Option<Result<(), String>>,
+    stopped: bool,
     failed: Option<String>,
 }
 
@@ -305,12 +302,43 @@ impl ThreadedRecognizer {
             replies,
             live,
             next_id: 0,
+            draft: None,
+            utterances: Vec::new(),
+            done: None,
+            stopped: false,
             failed,
         }
     }
 
     fn id(&self) -> u64 {
         self.live.load(Ordering::Acquire)
+    }
+
+    /// Sorts what the worker has sent for the current stream.
+    fn receive(&mut self) {
+        let id = self.id();
+        loop {
+            match self.replies.try_recv() {
+                Ok(Reply::Draft(of, text)) if of == id => self.draft = Some(text),
+                Ok(Reply::Utterance(of, text)) if of == id => {
+                    self.draft = None;
+                    self.utterances.push(text);
+                }
+                Ok(Reply::Final(of, result)) if of == id => self.done = Some(result),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.stopped = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn discard(&mut self) {
+        self.draft = None;
+        self.utterances.clear();
+        self.done = None;
     }
 }
 
@@ -347,6 +375,7 @@ impl Recognizer for ThreadedRecognizer {
         (self.check)()?;
         self.next_id += 1;
         self.live.store(self.next_id, Ordering::Release);
+        self.discard();
         let _ = self.requests.send(Request::Start {
             id: self.next_id,
             phrases: phrases.enabled.then(|| phrases.lines.clone()),
@@ -359,20 +388,14 @@ impl Recognizer for ThreadedRecognizer {
             frames: frame.frames.clone(),
             face_visible: frame.face_visible,
         });
-        let id = self.id();
-        let draft = self
-            .replies
-            .try_iter()
-            .filter_map(|reply| match reply {
-                Reply::Draft(of, text) if of == id => Some(text),
-                _ => None,
-            })
-            .last()?;
-        Some(RecognitionStep {
-            draft,
-            final_chunk: None,
-            done: false,
-        })
+        self.receive();
+        let draft = self.draft.take()?;
+        Some(RecognitionStep { draft, done: false })
+    }
+
+    fn take_utterances(&mut self) -> Vec<String> {
+        self.receive();
+        std::mem::take(&mut self.utterances)
     }
 
     fn finish(&mut self) -> Transcript {
@@ -383,23 +406,19 @@ impl Recognizer for ThreadedRecognizer {
     }
 
     fn poll_transcript(&mut self) -> Transcript {
-        loop {
-            match self.replies.try_recv() {
-                Ok(Reply::Final(id, result)) if id == self.id() => {
-                    return Transcript::Ready(result);
-                }
-                Ok(_) => {}
-                Err(TryRecvError::Empty) => return Transcript::Pending,
-                Err(TryRecvError::Disconnected) => {
-                    return Transcript::Ready(Err("The model stopped".into()));
-                }
-            }
+        self.receive();
+        match self.done.take() {
+            // Every word went out through `take_utterances`.
+            Some(result) => Transcript::Ready(result.map(|()| String::new())),
+            None if self.stopped => Transcript::Ready(Err("The model stopped".into())),
+            None => Transcript::Pending,
         }
     }
 
     fn cancel(&mut self) {
         self.next_id += 1;
         self.live.store(self.next_id, Ordering::Release);
+        self.discard();
     }
 }
 
@@ -451,7 +470,8 @@ mod tests {
         assert_eq!(recognizer.finish(), Transcript::Pending);
         for _ in 0..400 {
             if let Transcript::Ready(result) = recognizer.poll_transcript() {
-                return result;
+                let words = recognizer.take_utterances().join(" ");
+                return result.map(|rest| words + &rest);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -463,6 +483,33 @@ mod tests {
         let mut recognizer = fake();
         speak(&mut recognizer, &PhraseList::default(), true);
         assert_eq!(wait(&mut recognizer), Ok("I think so".into()));
+    }
+
+    #[test]
+    fn each_utterance_is_handed_out_before_the_stop() {
+        let mut recognizer = fake();
+        recognizer
+            .start_stream(Language::English, &PhraseList::default())
+            .unwrap();
+        let mut utterances = Vec::new();
+        for start in [0, 100] {
+            // Speech, then a face that left the picture: the utterance is over.
+            recognizer.feed_frame(&MouthFrameMeta {
+                face_visible: false,
+                frames: frames(start, 40, true),
+                ..MouthFrameMeta::default()
+            });
+            for _ in 0..400 {
+                let new = recognizer.take_utterances();
+                if !new.is_empty() {
+                    utterances.extend(new);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(utterances, ["I think so", "I think so"]);
+        assert_eq!(wait(&mut recognizer), Ok(String::new()));
     }
 
     #[test]

@@ -40,18 +40,18 @@ pub struct PreviewFrame {
     pub bgra: Vec<u8>,
 }
 
-/// The final text of a dictation, which a real model produces off the UI thread.
+/// The end of a dictation, which a real model produces off the UI thread. The text is what
+/// [`Recognizer::take_utterances`] has not handed out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transcript {
     Pending,
-    /// Empty text means no words were recognized.
     Ready(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecognitionStep {
+    /// The words of the utterance still being spoken.
     pub draft: String,
-    pub final_chunk: Option<String>,
     pub done: bool,
 }
 
@@ -82,6 +82,10 @@ pub trait Recognizer {
     fn start_stream(&mut self, language: Language, phrases: &PhraseList) -> Result<(), String>;
     /// Never blocks. Returns the newest draft, if there is one.
     fn feed_frame(&mut self, frame: &MouthFrameMeta) -> Option<RecognitionStep>;
+    /// The utterances completed since the last call, in spoken order. Never blocks.
+    fn take_utterances(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     fn finish(&mut self) -> Transcript;
     /// Polled after `finish` returned [`Transcript::Pending`].
     fn poll_transcript(&mut self) -> Transcript {
@@ -223,7 +227,6 @@ impl Recognizer for StubRecognizer {
             let take = ((self.ticks as usize).min(words.len())).max(1);
             return Some(RecognitionStep {
                 draft: words[..take].join(" "),
-                final_chunk: None,
                 done: false,
             });
         }
@@ -231,7 +234,6 @@ impl Recognizer for StubRecognizer {
         let idx = ((self.ticks / 2) as usize).min(drafts.len() - 1);
         Some(RecognitionStep {
             draft: drafts[idx].to_string(),
-            final_chunk: None,
             done: false,
         })
     }
