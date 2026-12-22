@@ -75,6 +75,7 @@ Every asset that enters an evaluation suite is registered here. The harness refu
 | M1.4 ONNX-vs-MLX parity eval set (`eval/datasets/onnx-parity/`) | research-only clips (same lineage as the current checkpoints) | research-only | not built yet; waits on the M1.0 ONNX artifact and M1.2 decoder. Gates a runtime switch, never a shipping artifact |
 | M3.5 permissive held-out set (`eval/datasets/shipping-permissive-v1/`) | accepted-provenance data only (M3.1/M3.2 outputs + user-captured pairs) | accepted | not built yet; every clip needs its own row above before it lands here. The one suite that may gate a shipping artifact |
 | M3 research reference suite (`eval/datasets/research-reference-en/`) | research-only corpora (LRS3/GRID class) | research-only | informational only; isolated from the shipping gate |
+| M2.3 offset-study clip (NASA astronaut-candidate interview, `jsc2021m000284`, 12 s cut) | NASA media usage guidelines; not committed to the repo, fetched per `crates/capture/README.md` recipe | accepted (fixture only) | landmark-parity measurement in `tools/offset-study/`; test data only, never training data |
 
 ## Conventions
 
