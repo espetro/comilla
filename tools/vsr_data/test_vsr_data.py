@@ -1,0 +1,219 @@
+# /// script
+# requires-python = "==3.12.*"
+# dependencies = ["mediapipe==1.5.0", "numpy>=2,<3", "sentencepiece>=0.2,<0.3"]
+# ///
+"""uv run tools/vsr_data/test_vsr_data.py
+
+Every input is generated here: a drawn face, ffmpeg's testsrc, a fake transcript and a toy
+tokenizer. The first run downloads the pinned face model. The Swift parity test needs swiftc.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+import sentencepiece
+
+sys.path.insert(0, str(Path(__file__).parent))
+import crop_video as cv
+import export_history
+
+REGISTER = """## Corpora
+| Dataset | License | Status |
+|---|---|---|
+| Fixture | self-generated | accepted |
+| Maybe | unknown | candidate |
+| Sound | CC0 | accepted as audio source |
+
+## Other
+| Dataset | Status |
+|---|---|
+| NotACorpus | accepted |
+"""
+
+SWIFT_PROBE = """
+extension MouthTracker {
+    static func probe(_ buffer: CVPixelBuffer, _ anchors: [SIMD2<Double>]) -> Data {
+        let transform = Similarity(from: anchors, to: reference)
+        return crop(buffer, center: transform.apply(anchors[2]), transform: transform)!
+    }
+}
+
+var buffer: CVPixelBuffer?
+CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_32BGRA, nil, &buffer)
+CVPixelBufferLockBaseAddress(buffer!, [])
+let input = [UInt8](FileHandle.standardInput.readDataToEndOfFile())
+let base = CVPixelBufferGetBaseAddress(buffer!)!.assumingMemoryBound(to: UInt8.self)
+let stride = CVPixelBufferGetBytesPerRow(buffer!)
+for y in 0..<240 {
+    for x in 0..<320 {
+        for c in 0..<3 { base[y * stride + x * 4 + c] = input[y * 320 + x] }
+    }
+}
+CVPixelBufferUnlockBaseAddress(buffer!, [])
+let n = CommandLine.arguments.dropFirst().map { Double($0)! }
+FileHandle.standardOutput.write(MouthTracker.probe(buffer!, [[n[0], n[1]], [n[2], n[3]], [n[4], n[5]]]))
+"""
+
+
+def drawn_face(shift: int = 0, mouth: int = 6) -> np.ndarray:
+    """A cartoon that MediaPipe accepts as a face."""
+    image = np.full((480, 640, 3), 60, np.uint8)
+    x = 320 + shift
+    cv2.ellipse(image, (x, 240), (120, 160), 0, 0, 360, (150, 180, 225), -1)
+    for eye in (x - 48, x + 48):
+        cv2.ellipse(image, (eye, 200), (26, 12), 0, 0, 360, (245, 245, 245), -1)
+        cv2.circle(image, (eye, 200), 10, (40, 30, 20), -1)
+        cv2.ellipse(image, (eye, 180), (34, 8), 0, 180, 360, (30, 40, 60), 5)
+    cv2.line(image, (x, 205), (x - 15, 265), (110, 140, 190), 4)
+    cv2.line(image, (x - 15, 265), (x + 10, 268), (110, 140, 190), 4)
+    cv2.ellipse(image, (x, 315), (48, 12 + mouth), 0, 0, 360, (90, 90, 180), -1)
+    cv2.ellipse(image, (x, 315), (40, mouth), 0, 0, 360, (40, 30, 80), -1)
+    return cv2.GaussianBlur(image, (7, 7), 2)
+
+
+def encode(path: Path, images: list[np.ndarray], fps: int) -> None:
+    height, width = images[0].shape[:2]
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                    "-s", f"{width}x{height}", "-r", str(fps), "-i", "-", "-pix_fmt", "yuv420p", str(path)],
+                   input=b"".join(i.tobytes() for i in images), check=True)
+
+
+def read_gray(path: Path) -> np.ndarray:
+    capture, out = cv2.VideoCapture(str(path)), []
+    while (result := capture.read())[0]:
+        out.append(result[1][..., 0])
+    return np.stack(out)
+
+
+class Geometry(unittest.TestCase):
+    ANCHORS = np.array([[120.3, 90.1], [190.7, 101.4], [148.2, 171.9]])
+
+    def test_centre_of_training_crop_is_the_device_crop(self):
+        gray = np.random.default_rng(1).integers(0, 256, (240, 320)).astype(np.uint8)
+        np.testing.assert_array_equal(cv.cut(gray, self.ANCHORS)[4:92, 4:92], cv.cut(gray, self.ANCHORS, 88))
+
+    @unittest.skipUnless(shutil.which("swiftc"), "needs swiftc (macOS)")
+    def test_crop_matches_mouth_tracker_swift(self):
+        gray = np.random.default_rng(2).integers(0, 256, (240, 320)).astype(np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "main.swift"
+            tracker = (cv.REPO / "Sources/Comilla/MouthTracker.swift").read_text()
+            source.write_text(tracker + SWIFT_PROBE)
+            binary = Path(folder) / "probe"
+            subprocess.run(["swiftc", "-swift-version", "5", "-o", str(binary), str(source)], check=True)
+            # The second case hangs off the frame edge.
+            for anchors in (self.ANCHORS, self.ANCHORS + [130.0, 60.0]):
+                swift = subprocess.run([str(binary), *map(str, anchors.ravel())], input=gray.tobytes(),
+                                       capture_output=True, check=True).stdout
+                expected = np.frombuffer(swift, np.uint8).reshape(88, 88).astype(int)
+                # 32BGRA goes through float gray weights in Swift, so allow one level of rounding.
+                self.assertLessEqual(np.abs(cv.cut(gray, anchors, 88) - expected).max(), 1)
+
+    def test_window_is_trailing_and_translation_follows_the_frame(self):
+        tracker = cv.Tracker()
+        for i in range(20):
+            smoothed = tracker.smooth(i * 0.04, self.ANCHORS + i)
+        self.assertIn(len(tracker.history), (6, 7))
+        np.testing.assert_allclose(smoothed, self.ANCHORS + 19)
+
+    def test_resample_to_25_fps_and_gap(self):
+        crops = [(i / 50, i) for i in range(50)]
+        self.assertEqual(len(cv.resample(crops)), 25)
+        with self.assertRaises(cv.Skip):
+            cv.resample(crops[:10] + crops[30:])
+
+
+class Converter(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = Path(tempfile.mkdtemp())
+        cls.register = cls.folder / "register.md"
+        cls.register.write_text(REGISTER)
+        encode(cls.folder / "face.mp4", [drawn_face(i % 5, 4 + i % 7) for i in range(30)], 30)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25",
+                        "-t", "1", "-pix_fmt", "yuv420p", str(cls.folder / "noface.mp4")], check=True)
+        cls.landmarks = cv.Landmarks(cv.model_path(Path.home() / ".cache" / "comilla"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.folder)
+
+    def manifest(self, name: str, *rows: dict) -> Path:
+        base = {"video_path": "face.mp4", "transcript": "Put red at G9, now.", "language": "en",
+                "speaker_id": "s1", "license": "self-generated", "provenance_id": "Fixture", "split": "train"}
+        path = self.folder / name
+        path.write_text("".join(json.dumps({**base, **r}) + "\n" for r in rows))
+        return path
+
+    def test_end_to_end(self):
+        (self.folder / "text").write_text("PUT RED AT G9 NOW\nSET BLUE BY A2 SOON\n" * 20)
+        sentencepiece.SentencePieceTrainer.train(
+            input=str(self.folder / "text"), model_prefix=str(self.folder / "spm"),
+            vocab_size=30, model_type="unigram", hard_vocab_limit=False, minloglevel=2)
+        spm = sentencepiece.SentencePieceProcessor(model_file=str(self.folder / "spm.model"))
+        (self.folder / "units.txt").write_text(
+            "".join(f"{spm.IdToPiece(i)} {i + 1}\n" for i in range(spm.GetPieceSize())))
+        tokenizer = cv.Tokenizer(self.folder / "spm.model", self.folder / "units.txt")
+        manifest = self.manifest("ok.jsonl", {"clip_id": "good"},
+                                 {"clip_id": "bad", "video_path": "noface.mp4"})
+        out = self.folder / "out"
+        result = cv.convert(manifest, out, landmarks=self.landmarks, tokenizer=tokenizer, register=self.register)
+        self.assertEqual(result, (1, 1))
+        video = read_gray(out / "fixture/fixture_video/good.mp4")
+        self.assertEqual(video.shape, (25, 96, 96))  # 30 frames at 30 fps
+        # The drawn lips are centred: their dark opening sits in the middle of the crop.
+        self.assertLess(video[:, 44:52, 44:52].mean(), video[:, 8:16, 44:52].mean() - 40)
+        self.assertEqual((out / "fixture/fixture_text/good.txt").read_text(), "PUT RED AT G9 NOW")
+        dataset, path, length, ids = (out / "labels/train.csv").read_text().strip().split(",")
+        self.assertEqual((dataset, path, length), ("fixture", "fixture_video/good.mp4", "25"))
+        self.assertTrue(all(i.isdigit() for i in ids.split()))
+        self.assertIn("one face", json.loads((out / "skipped.jsonl").read_text())["reason"])
+
+    def test_lossless_round_trip(self):
+        crops = np.random.default_rng(3).integers(0, 256, (5, 96, 96)).astype(np.uint8)
+        cv.write_video(self.folder / "lossless.mp4", crops)
+        np.testing.assert_array_equal(read_gray(self.folder / "lossless.mp4"), crops)
+
+    def test_provenance_gate(self):
+        for row in ({"provenance_id": "Maybe"}, {"provenance_id": "Unknown"},
+                    {"provenance_id": "Sound"},
+                    {"provenance_id": "NotACorpus"}, {"video_path": None}, {"speaker_id": "a,b"}):
+            with self.subTest(row), self.assertRaises(SystemExit):
+                cv.load_manifest(self.manifest("bad.jsonl", row), self.register)
+
+    def test_real_register_parses(self):
+        statuses = cv.corpus_statuses(cv.REGISTER)
+        for name in ("GRID", "AMI Meeting Corpus", "Lombard GRID", "DeepLips"):
+            self.assertTrue(statuses[name].startswith("accepted"), name)
+        self.assertEqual(statuses[export_history.PROVENANCE_ID], "candidate")
+
+    def test_history_export(self):
+        entry = {"id": "A", "language": "en", "final_text": "hello word", "corrections": []}
+        history = self.folder / "history.jsonl"
+        history.write_text("\n".join([
+            json.dumps(entry),
+            json.dumps({**entry, "corrections": [{"from": "word", "to": "world"}]}),
+            json.dumps({**entry, "id": "B"}),
+            '{"id": "cut',
+        ]))
+        out = self.folder / "rows.jsonl"
+        export_history.main(["--history", str(history), "--out", str(out)])
+        a, b = map(json.loads, out.read_text().splitlines())
+        self.assertEqual((a["transcript"], a["label_source"]), ("hello world", "user_corrected"))
+        self.assertEqual(b["label_source"], "model_output")
+        self.assertIsNone(a["video_path"])
+        self.assertIn("video_path", a["missing_fields"])
+        self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main()

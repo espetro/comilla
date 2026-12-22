@@ -15,7 +15,7 @@ Policy (2026-12-23, from tiny-tts and restated in AGENTS.md rule 5): shipped cod
 | Vendored espnet inside stormhacks2026 | Apache-2.0 (espnet) | accepted | reference only via stormhacks; vendor properly if needed |
 | LMSAIH/stormhacks2026 repo | **no LICENSE** | reference-only | ONNX export/quantize/regress pipeline proven there; scripts are reimplemented in `ops/onnx/`, never copied verbatim into shipped code |
 | AV-HuBERT / data2vec-AV / other VSR-capable pretrained weights | audit DONE 2026-12-22 (docs/research/2026-12-22-checkpoint-provenance-audit.md) | mostly research-only | **No permissive VSR init or teacher exists.** AV-HuBERT official+rehosts: research-only, and its license bars even eval/pseudo-label use (surveillance/biometric clause). USR/USR2.0/RAVEn/BRAVEn/DLLM-VSR/Omni-AVSR/VALLR/Zero-AVSR/VSP-LLM weights: research-only (code MIT for USR2.0/RAVEn/BRAVEn = accepted, gives permissive self-supervised pretraining recipe). `enactic/japanese-avhubert-*` Apache-tagged variants: **candidate** — 2,250h Japanese AV data undocumented; only open init lead, do not plan around it. data2vec-AV: no release found. auto_avsr model zoo + siblings: research-only (confirmed). RecoVox Apache-tagged LRS3: research-only (data wins over tag). |
-| MediaPipe BlazeFace short range + Face Mesh V2 (via `face_landmarker.task` → ONNX) | Apache-2.0 model cards; trained on Google's own consented AR-app images | **accepted (M2.3 pick)** | closest match to Vision landmarks Comilla consumes (eyes, outerLips, innerLips → anchors + openness). Convert from official .task ourselves, pin hash; third-party ONNX ports are candidate-only (parity unverified). Recalibrate `openness` thresholds vs Vision. |
+| MediaPipe BlazeFace short range + Face Mesh V2 (via `face_landmarker.task` → ONNX) | Apache-2.0 model cards; trained on Google's own consented AR-app images | **accepted (M2.3 pick)** | closest match to Vision landmarks Comilla consumes (eyes, outerLips, innerLips → anchors + openness). Convert from official .task ourselves, pin hash; third-party ONNX ports are candidate-only (parity unverified). Recalibrate `openness` thresholds vs Vision. `tools/vsr_data` runs the official `float16/1` task file through MediaPipe Tasks, sha256 `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`. |
 | Other face models audited | see research doc Table 2 | mostly research-only/rejected | YuNet+biubug6 RetinaFace (WIDER FACE NC-ND), OpenSeeFace, 2D-FAN, dlib68: research-only. InsightFace SCRFD/RetinaFace: rejected (NC weights; HF mirrors don't relicense). Intel 35-point ADAS: candidate fallback (training data unstated). |
 
 ## Synthetic-data generators (M3.2a audit DONE 2026-12-22 — docs/research/2026-12-22-lipsync-generator-audit.md)
@@ -62,6 +62,17 @@ Policy (2026-12-23, from tiny-tts and restated in AGENTS.md rule 5): shipped cod
 | TED-LIUM / mTEDx | en, multi | CC BY-NC-ND | hundreds h audio | TED subtitles | **rejected** | NC-ND + no video |
 | MuAViC / Seamless Interaction / GLips / CelebV-HQ / VSRo-200 / MDC lip sets / VidTIMIT / RAVDESS / MAVA / LipDigits / Chinese-LiPS / CREMA-D(ODbL) | various | NC/SA/ND variants | small-large | various | **rejected** | share-alike or non-commercial; full notes in research doc |
 | User-captured pairs (B5/M4 flywheel + future consented video capture) | user langs | user-owned, consent-first | grows | user-corrected | candidate | opt-in only; THE primary Track B data hope — note: history store holds no video; video capture needs a separate consented feature (gap flagged by tools worker spec) |
+
+## Evaluation assets
+
+Every asset that enters an evaluation suite is registered here. The harness refuses a `shipping-gate` suite whose provenance is not `accepted` (eval manifest loader, `eval/comilla_eval/suites.py`).
+
+| Asset | License chain | Status | Notes |
+|---|---|---|---|
+| Comilla eval fixtures (`eval/fixtures/`, 3 clips + reference/hypothesis rows) | generated locally from FFmpeg built-in test patterns; transcripts hand-written in this repo | **accepted** | synthetic, no third-party rights, no speech and no lip motion; a passing fixture run proves the harness computes a number, never that recognition works. `app-smoke` suite only, never a quality claim |
+| M1.4 ONNX-vs-MLX parity eval set (`eval/datasets/onnx-parity/`) | research-only clips (same lineage as the current checkpoints) | research-only | not built yet; waits on the M1.0 ONNX artifact and M1.2 decoder. Gates a runtime switch, never a shipping artifact |
+| M3.5 permissive held-out set (`eval/datasets/shipping-permissive-v1/`) | accepted-provenance data only (M3.1/M3.2 outputs + user-captured pairs) | accepted | not built yet; every clip needs its own row above before it lands here. The one suite that may gate a shipping artifact |
+| M3 research reference suite (`eval/datasets/research-reference-en/`) | research-only corpora (LRS3/GRID class) | research-only | informational only; isolated from the shipping gate |
 
 ## Conventions
 

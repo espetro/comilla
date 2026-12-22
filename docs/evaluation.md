@@ -2,6 +2,8 @@
 
 These small tests used earlier local builds. The results describe those runs only. The video replay tests in [the contributor guide](../CONTRIBUTING.md) check both the text and the number of updates.
 
+New quality numbers come from the eval harness instead. The contract is in [the evaluation plan](eval-plan.md); the harness is in [`eval/`](../eval/README.md). The tables below stay as the record of those earlier runs: they carry no model hash and no dataset hash, so they cannot be compared with harness results.
+
 The following checks used one Mac. These small samples do not predict accuracy for a new speaker. A muted video shows someone who spoke aloud. A silent clip shows someone who mouthed the words without sound.
 
 | Real-time replay | First words | Updates before stop | Last words after stop |

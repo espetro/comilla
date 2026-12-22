@@ -31,7 +31,7 @@ Goal: `lipread` (or successor binary) runs encoder+CTC+decode on ONNX Runtime on
 - **M1.1 Decoder spike: RNN-LM export.** Determine whether auto_avsr's RNN-LM (used in beam+LM tier) can be exported to ONNX and run in the same ORT session, or whether beam decode must run CTC-only client-side with LM server-side. Bounded: one session, written verdict in decisions.md.
 - **M1.2 CTC beam decoder in Rust (`ort` crate).** Port `Engine/Beam.h` semantics to consume ONNX logits: greedy draft path first, beam path second, phrase-constrained decode third. Parity tests vs Python reference on fixed clips (tests/fixtures pattern already exists).
 - **M1.3 Protocol + packaging.** Extend the `lipread` pipe protocol with a version/magic byte and stderr capture (Handy lesson); ORT dylib bundling per platform; model manifest gains `runtime: onnx|mlx` and quantization level.
-- **M1.4 Parity gate.** Fixed eval set: ONNX-int8 vs MLX outputs — argmax agreement, WER on fixture clips, latency per window at T=37/73/151. Gate must pass before ONNX becomes default on macOS.
+- **M1.4 Parity gate.** Fixed eval set: ONNX-int8 vs MLX outputs — argmax agreement, WER on fixture clips, latency per window at T=37/73/151. Gate must pass before ONNX becomes default on macOS. Harness and manifest in place (`eval/suites/onnx-mlx-parity.json`, contract in `docs/eval-plan.md`); the eval set itself waits on M1.0/M1.2.
 
 ### M2 — Cross-platform shell (GPUI)
 
@@ -39,9 +39,9 @@ Goal: the full app surface runs on macOS via GPUI first (parity with current Swi
 
 - **M2.0 Framework spike — DONE 2026-12-22: native GPUI + gpui-kit 1.1.0** (docs/research/2026-12-22-gpui-framework-spike.md, PR #30). gpuix rejected: standalone packaging broken on Bun 1.3.14, no tray/hotkey/HUD-level/darwin-x64, single-maintainer risk.
 - **M2.1 macOS shell parity.** Dashboard (all phases), setup guide, HUD panel, menu-bar extra, Settings, Saved phrases — implemented against the doop baseline frames as the visual spec. `treshnanda-taste` skill applies to UI work.
-- **M2.2 Shell services.** `tray_icon` status item + menu, `global-hotkey` for push-to-talk (keep Carbon-equivalent UX: Ctrl/⌘P defaults, user-remappable — ties to B4 freely-configurable shortcut), HUD always-on-top panel.
+- **M2.2 Shell services.** `tray_icon` status item + menu, `global-hotkey` for push-to-talk (keep Carbon-equivalent UX: Ctrl/⌘P defaults, user-remappable — ties to B4 freely-configurable shortcut; Swift app stores `dictationShortcut` / `dictationShortcutSecondary`), HUD always-on-top panel.
 - **M2.3 Capture pipeline port.** Camera (AVFoundation→cross-platform), face landmarks → 88x88@25fps mouth crops. Preserve preprocessing exactly (normalise 0.421/0.165, 12-frame smoothing, similarity warp — stormhacks spec §4 is the reference). Landmark model DECIDED (M3.3 audit): MediaPipe BlazeFace short-range + Face Mesh V2 via official `face_landmarker.task` → ONNX in ORT (Apache-2.0); keep Comilla's three-anchor definition, recalibrate `openness`, handle head-roll via previous-frame eye rotation. Spike early with recorded-fixture parity tests vs the Vision path.
-- **M2.4 Text insertion trait.** macOS: port `TextTarget` AX logic to Rust (secure-field refusal, caret verify, settle retries, web-editor CGEvent path). Windows: UIA. Linux: AT-SPI. Each platform module implements one trait; failures keep the pending-text pattern.
+- **M2.4 Text insertion trait.** macOS: port `TextTarget` AX logic to Rust (secure-field refusal, caret verify, settle retries, web-editor CGEvent path). Windows: UIA. Linux: AT-SPI. Each platform module implements one trait; failures keep the pending-text pattern. **macOS crate: `crates/insert/`** (standalone `comilla-insert`; live TCC insert is still the coordinator gate).
 - **M2.5 Windows + Linux bring-up.** Only after macOS-GPUI parity gate. ORT + capture + insertion per platform; signing/notarization equivalents are user-gated (see autonomy-policy).
 
 ### M3 — Permissive model track
@@ -51,8 +51,8 @@ Goal: an eventually fully permissively-licensed VSR stack — architecture Apach
 - **M3.1 Dataset license audit — DONE 2026-12-22.** No large permissive open-vocab VSR corpus exists for en/es (docs/research/2026-12-22-dataset-license-audit.md). Accepted: AMI, GRID, Lombard GRID, DeepLips (bootstrap-scale). Candidates: Pashto CC0, TalkingHead-1KH, HDTF, YouTube-Commons (needs-user ToS decision), ID-LR family. Consequence: Track B leans on user capture + synthetic retrain path; bootstrap corpora validate the pipeline only.
 - **M3.2 Synthetic data pipeline — audit half DONE 2026-12-22.** No pretrained generator is usable (docs/research/2026-12-22-lipsync-generator-audit.md). Surviving path: self-owned identities + CC0 Common Voice/Kokoro audio + retrain MuseTalk/LatentSync/IP_LAP code on owned video — a GPU project, deferred behind M3.1. Real permissive corpora (M3.1) and the M4 flywheel are now the primary data hopes.
 - **M3.3 Checkpoint provenance audit — DONE 2026-12-22.** No permissive VSR init or teacher exists; M3.6 is train-from-scratch on accepted data (auto_avsr Apache-2.0 code + MIT USR2.0/RAVEn/BRAVEn self-supervised recipe). Only open lead: undocumented-data Japanese AV-HuBERT (candidate, not planned around). Full tables: `docs/research/2026-12-22-checkpoint-provenance-audit.md`.
-- **M3.4 Training pipeline.** Port auto_avsr `train.py` recipe to remote venues using the tiny-tts ops pattern (`ops/hf_jobs`, `ops/kaggle`): Kaggle batch is the free reference venue (account quota shared with tiny-tts — comilla cap 10 GPU h/week unless user revises), Colab supervised second, HF Jobs paid gated. Start with a measured pilot (steps/s, VRAM, kill-resume) before any real run.
-- **M3.5 Permissive eval suite.** Fixed held-out set built only from accepted-provenance data (M3.1/M3.2 outputs + user-captured pairs). Research-only reference suites stay isolated and never gate shipping artifacts.
+- **M3.4 Training pipeline.** Port auto_avsr `train.py` recipe to remote venues using the tiny-tts ops pattern (`ops/hf_jobs`, `ops/kaggle`): Kaggle batch is the free reference venue (account quota shared with tiny-tts — comilla cap 10 GPU h/week unless user revises), Colab supervised second, HF Jobs paid gated. Start with a measured pilot (steps/s, VRAM, crop throughput, kill-resume) before any real run. **M3.4a plumbing (2026-12-22):** `ops/` kernels + `ops/hf_jobs/submit.py` (prints commands, never submits) + `python -m training.pilot` CPU smoke. Recipe/configs wait on M3.1/M3.2 accepted data. Contract: `ops/training-pilot.md`.
+- **M3.5 Permissive eval suite.** Fixed held-out set built only from accepted-provenance data (M3.1/M3.2 outputs + user-captured pairs). Research-only reference suites stay isolated and never gate shipping artifacts. Manifest and plumbing in place (`eval/suites/shipping-permissive-v1.json`); the held-out set waits on M3.1/M3.2 data, and the threshold stays a placeholder until a baseline is measured.
 - **M3.6 First permissive checkpoint — strategy locked: scratch training.** No permissive init exists (M3.3); train smallest viable auto_avsr-architecture model on accepted data, optionally warm-started by MIT-licensed self-supervised pretraining (USR 2.0/RAVEn recipe) on our own accepted video. New token vocab from accepted text (current unigram5000 presumed research-corpus-built). Export through the M1 ONNX pipeline; WER/CER vs the research-only baseline documented honestly (it will be worse — expected and recorded). Data volume is the real constraint (auto_avsr zoo: 23h→93 WER vs 438h→36 WER).
 
 ### M4 — Self-improvement flywheel
@@ -79,7 +79,7 @@ Goal: opt-in local history + corrections + metrics feed both personalization (de
 ## Open decisions (need user input, non-blocking defaults taken)
 
 1. gpuix vs native gpui+gpui-kit → M2.0 spike decides with criteria above; default native.
-2. RNN-LM client-side vs server-only → M1.1 spike decides.
-3. Kaggle weekly GPU budget for comilla → default 10 h/wk, revisable.
-4. Whether Track B (permissive) targets scratch training or permissive-init fine-tune → blocked on M3.3 audit.
-5. Server mode timing → deferred until M1+M2 stable.
+1. RNN-LM client-side vs server-only → M1.1 spike decides.
+1. Kaggle weekly GPU budget for comilla → default 10 h/wk, revisable.
+1. Whether Track B (permissive) targets scratch training or permissive-init fine-tune → blocked on M3.3 audit.
+1. Server mode timing → deferred until M1+M2 stable.

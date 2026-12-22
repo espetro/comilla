@@ -52,12 +52,12 @@ Apple explains [Accessibility access](https://support.apple.com/guide/mac-help/a
 ## Dictate
 
 1. Click a field or an Orca prompt. Put the cursor where you want the text. The first update replaces selected text in a supported field.
-2. Press **Ctrl P** or **⌘P**. Wait for the lip preview.
+2. Press **Ctrl P** or **⌘P**, or the shortcuts you chose in **Settings…**. Wait for the lip preview.
 3. Face the camera in good light. Keep other faces out of view. Mouth a short sentence at a natural pace. Pause between sentences.
 4. Keep the field and cursor in place while Comilla types. A terminal controls its own cursor. Check each update.
 5. Press the shortcut again. Wait for the last words before you edit. Comilla never presses Return.
 
-Leave both shortcuts on or turn either one off in **Shortcuts**. Disable **Ctrl P** to restore terminal history. Disable **⌘P** to restore Print. If registration fails, release the shortcut in the other app and click **Retry**.
+Leave both shortcuts on or turn either one off on the dashboard. Change the keys in **Settings…**. A letter, number or punctuation key needs Control, Option, Shift or Command. The two shortcuts cannot be the same. If registration fails, release the combination in the other app and click **Retry**.
 
 Click the destination field first. Click the smiling quotes and choose **Start dictation**. To finish, choose **Stop dictation** from the same menu.
 
