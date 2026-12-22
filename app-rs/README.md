@@ -25,6 +25,10 @@ The two MediaPipe models (face detector and landmarks) are built into the binary
 
 `COMILLA_DECODE=greedy|beam|hybrid` picks the decoder. Greedy CTC is the default: the CTC-only beam did worse than greedy on the labelled clip, and hybrid takes seconds per utterance (see `docs/decisions.md`, M1.4).
 
+## Camera preview
+
+The camera step of setup, the floating bar and the dashboard show a small mirrored picture of the feed while the camera is on. It is a copy of the frames the lip crops are cut from, scaled to 320 pixels wide on the capture thread and held in memory only. Setup turns the camera on only once access is granted, and off when you leave the step or close the window. The stub backends draw a placeholder instead.
+
 ## Permissions
 
 The app asks for Camera access on the first dictation and needs Accessibility to type. `bundle.sh` signs ad hoc, so macOS may forget both grants after a rebuild. A bare `cargo run` binary has no usage description and cannot ask for the camera; use the bundle.
@@ -44,7 +48,7 @@ This runs the recording through the same capture, segmentation, model and state 
 
 ## What differs from the Swift app
 
-Text is inserted once, when you stop, into the field that had focus when you started. The Swift app types each utterance as it is read. The lip-movement thresholds that split utterances were tuned on Apple Vision points and have not been recalibrated for MediaPipe. The camera preview is still a placeholder drawing, and personalization is not wired up.
+Text is inserted once, when you stop, into the field that had focus when you started. The Swift app types each utterance as it is read. The lip-movement thresholds that split utterances were tuned on Apple Vision points and have not been recalibrated for MediaPipe. Personalization is not wired up.
 
 ## Flags
 
