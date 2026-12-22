@@ -101,4 +101,4 @@ Still to do:
 - [x] Compare crops and anchors against the Swift path on one public clip — done in `tools/offset-study/` on the NASA video above; landmark offset is small (decisions.md 2026-12-22). Repeat on 1-2 more clips before the first real training run.
 - [x] Recalibrate the openness thresholds in `Recording` (0.043 to start motion, 0.030 to sustain it). Measured on 8 GRID clips (2026-12-22, `tools/offset-study/openness.py`): the six-frame spread matches Vision (speech median ratio 1.031), so the Vision-tuned constants stay.
 - [ ] Check recognition output on both sets of crops through the eval harness.
-- [ ] Windows and Linux camera sources.
+- [ ] Windows and Linux camera sources. `Pipeline` / `VideoFile` / landmarks already compile on those hosts; live camera stays AVFoundation.

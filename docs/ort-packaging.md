@@ -8,9 +8,44 @@ Groundwork for bundling ONNX Runtime next to the future ONNX `lipread` helper. T
 
 The download is a build-machine artifact, not a git submodule. It lands in the Cargo/forge target directory. On this machine the forge store is `/Volumes/Sandisk/agents/forge-store`; put `CARGO_TARGET_DIR` on that volume when it is mounted (`~/rules/storage.md`).
 
-CPU-only is the intended shipping provider. Do not turn on a CoreML or CUDA execution provider in the session until that is an explicit decision.
+CPU-only is the intended shipping provider. Do not turn on a CoreML, DirectML or CUDA execution provider in the session until that is an explicit decision.
 
-Measured 2026-12-22, macOS arm64, `ort 2.0.0-rc.15`: the release `decode` binary is 26 MB. `otool -L` shows no `libonnxruntime.dylib`. ORT is linked into the helper. The binary also links the system `CoreML.framework` (the pyke prebuilt is built with that EP available). There is nothing extra to copy into `Frameworks` for this build.
+`ort 2.0.0-rc.15` switched its pyke prebuilts to static linking on every target (`ort` release notes). There is usually no `onnxruntime.dll` / `libonnxruntime.so` / `libonnxruntime.dylib` to copy. The helper binary is the runtime.
+
+Measured 2026-12-22, macOS arm64: the release `decode` binary is 26 MB. `otool -L` shows no `libonnxruntime.dylib`. ORT is linked into the helper. The binary also links the system `CoreML.framework` (the pyke prebuilt is built with that EP available). There is nothing extra to copy into `Frameworks` for this build.
+
+## Windows and Linux
+
+`Scripts/bundle-ort.sh` is Darwin-only (`uname` must be Darwin; it uses `otool` and `install_name_tool`). Do not run it on Windows or Linux. The locations below are what a later M2.5 bundle would need.
+
+Default `ort` download (feature `download-binaries`, no `load-dynamic`) puts a static archive in the Cargo target dir, then links it into `decode` / `capture` / `ort-env`:
+
+| Target | pyke archive (CPU-class) | Linked artifact | Extra shared lib to ship |
+| --- | --- | --- | --- |
+| `aarch64-apple-darwin` | `…+coreml.tar.lzma2` | `libonnxruntime.a` inside the helper | none (`otool -L` has no dylib) |
+| `x86_64-pc-windows-msvc` | `…+directml.tar.lzma2` | `onnxruntime.lib` inside the helper | none for CPU EP; DirectML is a Windows component if that EP is turned on |
+| `x86_64-unknown-linux-gnu` | `….tar.lzma2` (feature set `none`) | `libonnxruntime.a` inside the helper | none. The prebuilt was compiled with Clang and needs `libc++` at link and run (`libc++1` / `libc++abi1` on Debian) |
+
+The download cache is under the crate's `target` (or `CARGO_TARGET_DIR`): `ort-sys` unpacks into a hashed folder such as `target/<triple>/release/build/ort-sys-*/`. That is a build machine path, not something to vendor.
+
+If a future `ort` build emits a side dylib (`copy-dylibs`, or `load-dynamic` + `ORT_DYLIB_PATH`):
+
+- Windows: `onnxruntime.dll` next to the helper `.exe`. The loader looks in the executable directory, then `PATH`. A zip/msi layout is `Comilla/comilla-decode.exe` + `Comilla/onnxruntime.dll`.
+- Linux: `libonnxruntime.so` (sometimes `libonnxruntime.so.1`) next to the helper, with rpath `$ORIGIN` so the helper finds it without `LD_LIBRARY_PATH`. A tarball layout is `bin/comilla-decode` + `lib/libonnxruntime.so*`, or both files in the same directory with `$ORIGIN`.
+
+Find a side library after `cargo build --release` with:
+
+```
+# Windows (cmd)
+dir /s onnxruntime.dll
+
+# Linux
+find "${CARGO_TARGET_DIR:-target}" -name 'libonnxruntime.so*'
+```
+
+`ORT_DYLIB_PATH` (runtime, `load-dynamic`) and `ORT_LIB_PATH` (build-time static `.lib`/`.a` directory) override the download. Relative `ORT_DYLIB_PATH` is relative to the running executable, which for `cargo test` is `target/<profile>/deps`.
+
+CI for these crates is `.github/workflows/engine.yml` (`ubuntu-latest` and `windows-latest`). It installs `libc++-dev` on Ubuntu because the static Linux archive still links against libc++.
 
 ## Where it goes in the app
 

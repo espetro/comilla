@@ -1,7 +1,8 @@
 //! The real models on a public domain NASA portrait (see README, "Fixtures").
 
+use std::io::ErrorKind;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use comilla_capture::{FaceState, Image, Processor, Update, SIDE};
 
@@ -114,9 +115,26 @@ fn face_states_and_multiple_faces() {
     assert_ne!(run(&two).state, FaceState::Detected);
 }
 
+fn on_path(bin: &str) -> bool {
+    match Command::new(bin)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(_) => false,
+    }
+}
+
 /// The compiled binary on a recorded file, not just the library.
 #[test]
 fn fixture_binary_dumps_crops_and_trace() {
+    if !on_path("ffmpeg") || !on_path("ffprobe") {
+        eprintln!("skipping: ffmpeg and ffprobe are not on PATH");
+        return;
+    }
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fixture");
     std::fs::create_dir_all(&out).unwrap();
     let video = out.join("pan.mp4");

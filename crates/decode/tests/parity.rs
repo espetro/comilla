@@ -5,7 +5,7 @@
 //! runs the same matrices through [`comilla_decode::ctc`] and the outputs must
 //! be identical.
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -13,8 +13,11 @@ use std::sync::OnceLock;
 use comilla_decode::ctc::{self, Search};
 use comilla_decode::hybrid::{self, StubDecoder};
 
-fn beamref() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
+/// Compiles `beamref.cpp` once. `None` when `clang++` is not on PATH so
+/// `cargo test` still passes on Windows CI; unit tests in `ctc`/`hybrid` cover
+/// the Rust side. A present-but-failing compile is still an error.
+fn beamref() -> Option<&'static Path> {
+    static BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
     BIN.get_or_init(|| {
         let out_dir = std::env::var("CARGO_TARGET_TMPDIR")
             .map(PathBuf::from)
@@ -23,7 +26,7 @@ fn beamref() -> &'static Path {
         let bin = out_dir.join("beamref");
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cpp/beamref.cpp");
         let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Engine");
-        let status = Command::new("clang++")
+        let status = match Command::new("clang++")
             .arg("-std=c++20")
             .arg("-O2")
             .arg("-I")
@@ -32,10 +35,18 @@ fn beamref() -> &'static Path {
             .arg("-o")
             .arg(&bin)
             .status()
-            .expect("clang++ is required for the parity tests");
+        {
+            Ok(status) => status,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                eprintln!("skipping C++ parity: clang++ is not on PATH");
+                return None;
+            }
+            Err(err) => panic!("clang++ is required for the parity tests: {err}"),
+        };
         assert!(status.success(), "beamref.cpp failed to compile");
-        bin
+        Some(bin)
     })
+    .as_deref()
 }
 
 /// Deterministic PRNG (SplitMix64) so the synthetic matrices are stable.
@@ -105,7 +116,7 @@ fn matrix_input(ctc: &[f32], frames: usize, vocab: usize, phrases: &[Vec<i32>]) 
 }
 
 fn run_beamref(args: &[&str], input: &str) -> String {
-    let mut child = Command::new(beamref())
+    let mut child = Command::new(beamref().expect("clang++ compiled beamref"))
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -171,6 +182,9 @@ fn check_case(name: &str, ctc: &[f32], frames: usize, vocab: usize) {
 
 #[test]
 fn cpp_enumeration_matrices() {
+    if beamref().is_none() {
+        return;
+    }
     // The matrices from Tests/BeamTests.cpp.
     let x = 0.5f32.ln();
     let mut ctc = vec![ctc::IMPOSSIBLE; 3 * 4];
@@ -189,6 +203,9 @@ fn cpp_enumeration_matrices() {
 
 #[test]
 fn synthetic_matrices_parity() {
+    if beamref().is_none() {
+        return;
+    }
     let mut rng = Rng(0xC0FFEE);
     for (frames, vocab) in [(12usize, 10usize), (25, 40), (15, 120), (40, 30)] {
         let ctc = synthetic_matrix(&mut rng, frames, vocab);
@@ -198,6 +215,9 @@ fn synthetic_matrices_parity() {
 
 #[test]
 fn phrase_match_parity() {
+    if beamref().is_none() {
+        return;
+    }
     let mut clear = vec![ctc::IMPOSSIBLE; 3 * 5];
     clear[2] = 0.0;
     clear[5] = 0.0;
