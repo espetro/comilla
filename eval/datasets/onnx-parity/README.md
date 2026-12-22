@@ -19,9 +19,7 @@ The English transcript is the MultiVSR README ground truth, not a model output. 
 
 ## What is not here
 
-Follow-up before treating WER as more than a two-clip smoke:
-
-1. A labeled LRS3 / GRID held-out set. Earlier local checks used 20 English LRS3 clips (`docs/evaluation.md`); the public pointer is [mattymchen/lrs3-test](https://huggingface.co/datasets/mattymchen/lrs3-test). LRS3 is research-only and the download is large, so this run was not fetched here. GRID is CC BY 4.0 bootstrap-scale (toy grammar).
+The labeled GRID follow-up lives in `eval/datasets/vsr-eval-grid/` (40 sentences, speakers 1/2/4/29, CC BY 4.0). This two-clip suite stays as the original M1.4 smoke; it is not replaced. LRS3 remains research-only and is not in this set.
 
 The ONNX candidate is now `--mode hybrid` (`0.9 · decoder_step + 0.1 · CTC`). CTC-only beam remains `--mode beam`.
 

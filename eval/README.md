@@ -38,6 +38,7 @@ python3 eval/run.py show --suite fixture-smoke        # the manifest
 python3 eval/run.py run --suite fixture-smoke --dry-run   # score, write nothing
 python3 eval/run.py run --suite fixture-smoke         # score, append a record
 python3 eval/run.py run --suite fixture-smoke --per-clip  # one line per clip
+python3 eval/run.py run --suite vsr-eval-grid --per-clip  # labeled GRID, needs prepare.sh
 python3 eval/run.py records --suite fixture-smoke     # what has been recorded
 ```
 

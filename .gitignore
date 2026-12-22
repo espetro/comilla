@@ -8,3 +8,5 @@ dist/
 pilot_out/
 eval/datasets/onnx-parity/clips/
 eval/datasets/onnx-parity/models/
+eval/datasets/vsr-eval-grid/clips/
+eval/datasets/vsr-eval-grid/models/

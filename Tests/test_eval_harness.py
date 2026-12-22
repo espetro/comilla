@@ -371,5 +371,44 @@ class FixtureRunTests(unittest.TestCase):
         self.assertNotEqual(first, second)
 
 
+class GridEvalSetTests(unittest.TestCase):
+    COMMANDS = {"bin", "lay", "place", "set"}
+    COLORS = {"blue", "green", "red", "white"}
+    PREPS = {"at", "by", "in", "with"}
+    DIGITS = {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
+    ADVERBS = {"again", "now", "please", "soon"}
+
+    def test_manifest_is_accepted_runtime_parity(self):
+        suite = suites.load_manifest(EVAL_DIR / "suites" / "vsr-eval-grid.json")
+        self.assertEqual(suite.id, "vsr-eval-grid")
+        self.assertEqual(suite.kind, "runtime-parity")
+        self.assertEqual(suite.provenance_status, "accepted")
+        self.assertIsNotNone(suite.compare)
+        self.assertFalse(suite.is_shipping_gate)
+
+    def test_references_are_grid_sentences_normalized_v1(self):
+        path = EVAL_DIR / "datasets" / "vsr-eval-grid" / "references.jsonl"
+        subset = json.loads((EVAL_DIR / "datasets" / "vsr-eval-grid" / "subset.json").read_text(encoding="utf-8"))
+        rows = suites.load_reference_rows(path)
+        self.assertEqual(len(rows), 40)
+        self.assertEqual(sorted(rows), sorted(subset["clips"]))
+        speakers = set()
+        for clip_id, text in rows.items():
+            self.assertRegex(clip_id, r"^s(1|2|4|29)_[a-z]{4}[1-9z][anps]$")
+            speakers.add(clip_id.split("_", 1)[0])
+            folded = normalization.normalize(text, "en")
+            self.assertEqual(folded, text)
+            self.assertEqual(normalization.normalize(text, "en", version="v1"), text)
+            words = folded.split()
+            self.assertEqual(len(words), 6, clip_id)
+            self.assertIn(words[0], self.COMMANDS)
+            self.assertIn(words[1], self.COLORS)
+            self.assertIn(words[2], self.PREPS)
+            self.assertEqual(len(words[3]), 1)
+            self.assertIn(words[4], self.DIGITS)
+            self.assertIn(words[5], self.ADVERBS)
+        self.assertEqual(speakers, {"s1", "s2", "s4", "s29"})
+
+
 if __name__ == "__main__":
     unittest.main()

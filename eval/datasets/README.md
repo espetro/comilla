@@ -21,6 +21,6 @@ The suite manifest points at these paths. `clips_dir` and `references` in a mani
 
 ## What is here today
 
-`onnx-mlx-parity` has a prepare script and references. Clips and model symlinks stay local (`eval/datasets/onnx-parity/prepare.sh`). `research-reference-en` and `shipping-permissive-v1` still name directories that do not exist, because they need M3.1/M3.2 accepted material.
+`onnx-mlx-parity` has a prepare script and references. Clips and model symlinks stay local (`eval/datasets/onnx-parity/prepare.sh`). `vsr-eval-grid` is the labeled GRID follow-up (40 short sentences, CC BY 4.0): `references.jsonl` is committed, media is not (`eval/datasets/vsr-eval-grid/prepare.sh`). `research-reference-en` and `shipping-permissive-v1` still name directories that do not exist, because they need M3.1/M3.2 accepted material.
 
 The only video that ships in git is the tiny synthetic set under `eval/fixtures/`, which is what makes an offline dry run possible.
