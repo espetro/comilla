@@ -130,7 +130,7 @@ The tests use a drawn face and random pixels. Before the first real training run
 
 ## M4 history exports
 
-`export_history.py` and `History.export` write a versioned bundle (`schema_version` 1):
+`export_history.py`, `History.export` and the GPUI shell (`app-rs/src/export.rs`) write a versioned bundle (`schema_version` 1):
 
 ```
 DIR/

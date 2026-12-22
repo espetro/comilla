@@ -311,6 +311,21 @@ impl LocalStore {
         crate::history::History::at(self.support_dir())
     }
 
+    /// Writes a dataset bundle inside `parent` and returns the line to show the user.
+    pub fn export_dataset(&self, parent: &std::path::Path) -> String {
+        let Some(history) = self.history_store() else {
+            return "There is no history folder to export from.".into();
+        };
+        let prefs = &self.data.history;
+        crate::export::export_dataset(
+            &history,
+            prefs.record_enabled,
+            prefs.learn_enabled,
+            parent,
+        )
+        .map_or_else(|err| err.user_message(), |done| done.message())
+    }
+
     pub fn may_learn(&self) -> bool {
         self.data.history.record_enabled && self.data.history.learn_enabled
     }
