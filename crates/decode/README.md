@@ -83,8 +83,12 @@ on stdout and writes one `COMILLA_EVAL {…}` JSON line on stderr (per-frame
 CTC argmax, greedy text, encode ms, T=37/73/151 window times, and
 `decode_ms` in hybrid mode) for `eval/run.py`.
 
-The session pins `AutoDevicePolicy::PreferCPU`. ort 2.0's macOS default
-registers CoreML, which runs this int8 graph as all-blank CTC.
+The session pins `AutoDevicePolicy::PreferCPU` plus the CPU execution
+provider. ort 2.0's macOS default registers CoreML on Neural-Engine compute
+units, which runs this graph as all-blank CTC (the M1.4 spike in
+`docs/decisions.md` traced it to `MLComputeUnits=CPUOnly`/`CPUAndNeuralEngine`;
+`CPUAndGPU` is correct but not faster). Intra-op threads stay at the ORT
+default — pinning them to 1 cost ~2x encode latency for identical output.
 
 ## Latency notes
 
