@@ -41,7 +41,7 @@ Goal: the full app surface runs on macOS via GPUI first (parity with current Swi
 - **M2.1 macOS shell parity.** Dashboard (all phases), setup guide, HUD panel, menu-bar extra, Settings, Saved phrases — implemented against the doop baseline frames as the visual spec. `treshnanda-taste` skill applies to UI work.
 - **M2.2 Shell services.** `tray_icon` status item + menu, `global-hotkey` for push-to-talk (keep Carbon-equivalent UX: Ctrl/⌘P defaults, user-remappable — ties to B4 freely-configurable shortcut), HUD always-on-top panel.
 - **M2.3 Capture pipeline port.** Camera (AVFoundation→cross-platform), face landmarks → 88x88@25fps mouth crops. Preserve preprocessing exactly (normalise 0.421/0.165, 12-frame smoothing, similarity warp — stormhacks spec §4 is the reference). Landmark model DECIDED (M3.3 audit): MediaPipe BlazeFace short-range + Face Mesh V2 via official `face_landmarker.task` → ONNX in ORT (Apache-2.0); keep Comilla's three-anchor definition, recalibrate `openness`, handle head-roll via previous-frame eye rotation. Spike early with recorded-fixture parity tests vs the Vision path.
-- **M2.4 Text insertion trait.** macOS: port `TextTarget` AX logic to Rust (secure-field refusal, caret verify, settle retries, web-editor CGEvent path). Windows: UIA. Linux: AT-SPI. Each platform module implements one trait; failures keep the pending-text pattern.
+- **M2.4 Text insertion trait.** macOS: port `TextTarget` AX logic to Rust (secure-field refusal, caret verify, settle retries, web-editor CGEvent path). Windows: UIA. Linux: AT-SPI. Each platform module implements one trait; failures keep the pending-text pattern. **macOS crate: `crates/insert/`** (standalone `comilla-insert`; live TCC insert is still the coordinator gate).
 - **M2.5 Windows + Linux bring-up.** Only after macOS-GPUI parity gate. ORT + capture + insertion per platform; signing/notarization equivalents are user-gated (see autonomy-policy).
 
 ### M3 — Permissive model track
@@ -79,7 +79,7 @@ Goal: opt-in local history + corrections + metrics feed both personalization (de
 ## Open decisions (need user input, non-blocking defaults taken)
 
 1. gpuix vs native gpui+gpui-kit → M2.0 spike decides with criteria above; default native.
-2. RNN-LM client-side vs server-only → M1.1 spike decides.
-3. Kaggle weekly GPU budget for comilla → default 10 h/wk, revisable.
-4. Whether Track B (permissive) targets scratch training or permissive-init fine-tune → blocked on M3.3 audit.
-5. Server mode timing → deferred until M1+M2 stable.
+1. RNN-LM client-side vs server-only → M1.1 spike decides.
+1. Kaggle weekly GPU budget for comilla → default 10 h/wk, revisable.
+1. Whether Track B (permissive) targets scratch training or permissive-init fine-tune → blocked on M3.3 audit.
+1. Server mode timing → deferred until M1+M2 stable.
