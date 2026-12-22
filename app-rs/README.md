@@ -48,7 +48,7 @@ This runs the recording through the same capture, segmentation, model and state 
 
 ## What differs from the Swift app
 
-Text is inserted once, when you stop, into the field that had focus when you started. The Swift app types each utterance as it is read. The lip-movement thresholds that split utterances (START=0.043, SUSTAIN=0.030) were tuned on Apple Vision; on GRID they match MediaPipe's six-frame spread, so they stay. Personalization is not wired up.
+Text is typed one utterance at a time, into the field that had focus when you started. The Swift app also types words before an utterance ends, once two reads agree on them; this shell waits for the pause. If a write fails, nothing more is typed and the rest is held for review. Cancelling leaves what was already typed. The lip-movement thresholds that split utterances (START=0.043, SUSTAIN=0.030) were tuned on Apple Vision; on GRID they match MediaPipe's six-frame spread, so they stay. Personalization is not wired up.
 
 ## Flags
 

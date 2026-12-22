@@ -104,18 +104,26 @@ mod tests {
     use super::*;
     use crate::backends::CameraAccess;
 
-    struct Camera(Option<Vec<MouthFrame>>);
+    struct Camera {
+        speech: Option<Vec<MouthFrame>>,
+        /// The face leaves the picture after speaking, which ends the utterance.
+        leaves: bool,
+    }
 
     impl FrameStream for Camera {
         fn next_update(&mut self) -> anyhow::Result<Option<Update>> {
-            // One burst of speech, then a still face until stopped.
-            let speech = self.0.take();
+            // One burst of speech, then no new crops until stopped.
+            let speech = self.speech.take();
             if speech.is_none() {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(Some(Update {
                 timestamp: 0.0,
-                state: FaceState::Detected,
+                state: if speech.is_none() && self.leaves {
+                    FaceState::None
+                } else {
+                    FaceState::Detected
+                },
                 frames: speech.unwrap_or_default(),
                 anchors: None,
             }))
@@ -169,12 +177,19 @@ mod tests {
     }
 
     fn dictation(field: Field, camera_opens: bool) -> DictationState {
+        dictation_with(field, camera_opens, false)
+    }
+
+    fn dictation_with(field: Field, camera_opens: bool, leaves: bool) -> DictationState {
         let mut store = LocalStore::in_memory();
         store.data.completed_setup = true;
         let capture = ThreadedCapture::new(
             Arc::new(move |_| {
                 anyhow::ensure!(camera_opens, "no camera");
-                Ok(Box::new(Camera(Some(frames(0, 40, true)))) as Box<dyn FrameStream>)
+                Ok(Box::new(Camera {
+                    speech: Some(frames(0, 40, true)),
+                    leaves,
+                }) as Box<dyn FrameStream>)
             }),
             || CameraAccess::Authorized,
             || {},
@@ -209,6 +224,20 @@ mod tests {
         tick_until(&mut state, |s| !s.draft.is_empty());
         state.toggle();
         assert_eq!(state.phase, Phase::Reading);
+        tick_until(&mut state, |s| s.phase == Phase::Inserted);
+        assert_eq!(*field.0.borrow(), "Hello there");
+    }
+
+    #[test]
+    fn a_finished_utterance_is_typed_while_still_recording() {
+        let field = Field::default();
+        let mut state = dictation_with(field.clone(), true, true);
+        state.toggle();
+        tick_until(&mut state, |s| !s.transcript.is_empty());
+        assert_eq!(state.phase, Phase::Recording);
+        assert_eq!(*field.0.borrow(), "Hello there");
+
+        state.stop();
         tick_until(&mut state, |s| s.phase == Phase::Inserted);
         assert_eq!(*field.0.borrow(), "Hello there");
     }
