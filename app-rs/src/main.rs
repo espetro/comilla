@@ -116,11 +116,14 @@ fn main() {
 
             let demo = std::env::var("COMILLA_DEMO").ok();
             let store = LocalStore::load_default();
-            // Stubs are for demos and debugging; macOS and Windows use the real backends.
-            // Linux stays on stubs until AT-SPI insert exists.
+            // Stubs are for demos and debugging; the three desktop OSes use the real backends.
             let stub = demo.is_some()
                 || std::env::var("COMILLA_BACKEND").is_ok_and(|v| v == "stub")
-                || cfg!(not(any(target_os = "macos", target_os = "windows")));
+                || cfg!(not(any(
+                    target_os = "macos",
+                    target_os = "windows",
+                    target_os = "linux"
+                )));
             // Demos other than `model` pretend every model is installed and never touch disk.
             let models = match demo.as_deref() {
                 None if stub => ModelFiles::load_default(),
