@@ -136,3 +136,28 @@ under `/Volumes/Sandisk/agents/tmp/comilla-grid/mpg/` were exported this way
 and scored against the same references as `vsr-eval-grid` (whose clips are
 the Vision/`MouthTracker` path). Per-clip landmarks and diagnostics stay in
 the per-clip output dirs; only `crops.gray` enters the eval set.
+
+## Crop-gap ablation (2026-12-22)
+
+The recognition check found MediaPipe crops cost ~6–7.5 WER points on GRID.
+To isolate the cause, `.gray` variants of the MediaPipe set were generated
+with small Python transforms (frame drops, constant gray offset, integer-pixel
+shifts) into `eval/datasets/ablate-mp-*/clips/`, each with an informational
+`research-reference` suite `eval/suites/ablate-mp-*.json` scored by
+`eval/run.py` with the ONNX backend only. Results (candidate WER, 240
+reference units; baselines Vision 0.600 / MediaPipe 0.675):
+
+| variant | WER | reading |
+|---|---|---|
+| trim2: 3 frame-mismatched clips to Vision length | 0.9444 | identical to untrimmed — timing dead |
+| trim1: last frame dropped, all clips | 0.6708 | −0.4 pt, noise |
+| bright: +2 gray levels | 0.6792 | slightly worse — photometric dead |
+| shiftx: +1 px | 0.6708 | −0.4 pt, noise |
+| shifty: +1 px | 0.7167 | +4.2 pt — vertical placement matters |
+| shifty-up: −1 px | 0.6792 | +0.4 pt, noise |
+
+Verdict: no cheap factor (tail frames, brightness, translation) explains the
+gap; it is residual distributed landmark/warp noise. Full write-up in
+`docs/decisions.md`. The variant datasets are gitignored like the parent
+sets; regenerate them from `vsr-eval-grid-mediapipe/clips` with the same
+transforms if needed.
