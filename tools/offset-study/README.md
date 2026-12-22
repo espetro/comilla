@@ -26,6 +26,13 @@ uv run tools/offset-study/analyze.py out/mediapipe out/vision
 uv run tools/offset-study/crop_diff.py clip.mp4 out/mediapipe out/vision
 ```
 
+Utterance-segmentation openness (GRID, speech vs silence from Sheffield `.align` files):
+
+```bash
+# ROOT holds one dir per clip, each with mediapipe/trace.csv and vision/crop_times.csv
+uv run tools/offset-study/openness.py ROOT /path/to/grid/align/extracted
+```
+
 Needs `ffmpeg`/`ffprobe` on PATH, a Rust toolchain for the crate, and the macOS
 SDK for Vision. The video is decoded once per side with the same commands
 `crates/capture/src/video.rs` uses, so both landmark paths see identical
@@ -45,6 +52,10 @@ frames and timestamps.
   and anchor deltas normalized by inter-ocular distance, resamples the Vision
   per-frame crops to 25 fps with the `resample.rs` rule, and diffs the final
   88x88 crops.
+- `openness.py` compares the segmenter's six-frame spread (`sorted[4]-sorted[1]`)
+  on speech vs silence frames from GRID alignments. 2026-12-22 on 8 clips:
+  MediaPipe/Vision speech-median ratio 1.031, so START=0.043 and SUSTAIN=0.030
+  stay.
 - `crop_diff.py` reruns the `tools/vsr_data` geometry in Python on both anchor
   sets over the same decoded frames, isolating the landmark contribution to the
   crop difference from decoder and luma differences.
