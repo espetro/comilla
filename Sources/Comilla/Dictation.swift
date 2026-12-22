@@ -43,13 +43,23 @@ final class Dictation {
 
     let history: History
 
-    init(languages: [Language] = ModelFiles().languages, history: History = History()) {
+    init(
+        languages: [Language] = ModelFiles().languages,
+        history: History = History(),
+        defaults: UserDefaults = .standard
+    ) {
         self.languages = languages
         self.history = history
-        let preferred = UserDefaults.standard.string(forKey: "language")
+        self.defaults = defaults
+        let preferred = defaults.string(forKey: "language")
         let selected = languages.first { $0.rawValue == preferred } ?? languages.first ?? .english
         language = selected
         phrases = Phrases(selected)
+        let (primary, secondary) = KeyStroke.resolved(
+            primary: KeyStroke.load(from: defaults, key: KeyStroke.primaryPreference),
+            secondary: KeyStroke.load(from: defaults, key: KeyStroke.secondaryPreference)
+        )
+        shortcuts = [Shortcut(.primary, stroke: primary), Shortcut(.secondary, stroke: secondary)]
     }
 
     func save(_ list: Phrases) {
@@ -66,9 +76,10 @@ final class Dictation {
     private(set) var cameraAccess = AVCaptureDevice.authorizationStatus(for: .video)
     var cameraBlocked: Bool { cameraAccess == .restricted || cameraAccess == .denied }
     var setup: SetupStep?
-    let shortcuts = [Shortcut(.control), Shortcut(.command)]
-    var activeKeys: [Shortcut.Key] { shortcuts.filter(\.isRegistered).map(\.key) }
-    var shortcutHint: String { activeKeys.map(\.label).joined(separator: " or ") }
+    let shortcuts: [Shortcut]
+    var activeShortcuts: [Shortcut] { shortcuts.filter(\.isRegistered) }
+    var shortcutHint: String { activeShortcuts.map(\.label).joined(separator: " or ") }
+    @ObservationIgnored private let defaults: UserDefaults
     private(set) var transcript = ""
     private(set) var draft = ""
     private(set) var pending = ""
@@ -162,7 +173,30 @@ final class Dictation {
         } else {
             shortcut.unregister()
         }
-        UserDefaults.standard.set(!enabled, forKey: shortcut.key.preference)
+        defaults.set(!enabled, forKey: shortcut.slot.offKey)
+    }
+
+    @discardableResult
+    func assign(_ stroke: KeyStroke, to shortcut: Shortcut) -> KeyStroke.Validation {
+        let other = shortcuts.first { $0.slot != shortcut.slot }
+        let result = stroke.validated(against: other?.stroke)
+        guard result == .ok else { return result }
+        let enabled = shortcut.isRegistered || shortcut.conflict
+        shortcut.stroke = stroke
+        stroke.save(to: defaults, key: shortcut.slot.preferenceKey)
+        if enabled { setShortcut(shortcut, enabled: true) }
+        return .ok
+    }
+
+    func restoreDefaultShortcuts() {
+        let enabled = Dictionary(uniqueKeysWithValues: shortcuts.map { ($0.slot, $0.isRegistered || $0.conflict) })
+        for shortcut in shortcuts {
+            shortcut.stroke = shortcut.slot.defaultStroke
+            shortcut.slot.defaultStroke.save(to: defaults, key: shortcut.slot.preferenceKey)
+        }
+        for shortcut in shortcuts where enabled[shortcut.slot] == true {
+            setShortcut(shortcut, enabled: true)
+        }
     }
 
     func toggle() {

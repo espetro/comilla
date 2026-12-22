@@ -39,7 +39,7 @@ The Mac download recognizes English only. [Spanish is a separate source beta](do
 1. Click **Continue to camera access**. Allow **Camera** when prompted.
 2. For direct typing, click **Open Accessibility Settings**. Turn on **Comilla** in **Privacy & Security → Accessibility**. You can also practice inside Comilla with just the camera.
 3. Click **Done**. Click a field in another app or an Orca prompt. The first update can replace selected text.
-4. Press **Ctrl P** or **⌘P**. Wait for the lip preview. Face the camera in good light. Mouth a short sentence such as “See you tomorrow.”
+4. Press **Ctrl P** or **⌘P** (or the shortcuts you set in **Settings…**). Wait for the lip preview. Face the camera in good light. Mouth a short sentence such as “See you tomorrow.”
 5. Keep the cursor in place. Pause between sentences. Press the shortcut again and wait for the last words. Comilla never presses Return.
 
 **From the menu bar.** Click a text field. Click the smiling quotes and choose **Start dictation**. Use the same menu to stop, edit saved phrases or open **Setup…** again.
@@ -50,7 +50,7 @@ To [use a compatible English model](docs/models.md#custom-english-model), open *
 | --- | --- |
 | No words appear in the field | Check Accessibility. If it is on, [reconnect this copy](docs/guide.md#the-switch-is-on-but-typing-is-off). |
 | You switched fields | Stop dictation. Click the intended field. Click **Insert** in the floating bar for the remaining words. |
-| A shortcut conflicts | Turn off **Ctrl P** for terminal history or **⌘P** for Print. Use the other shortcut or **Start dictation**. |
+| A shortcut conflicts | Turn it off, pick another combination in **Settings…**, or use **Start dictation**. |
 | A sentence comes out wrong | Use **Saved phrases**. Save one short sentence per line. Enable **Match only these phrases**. Pause after each phrase. |
 
 ## Privacy

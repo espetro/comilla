@@ -33,7 +33,7 @@ Los botones y el dictado de esta versión están en inglés.
 1. Pulsa **Continue to camera access**. Permite el acceso a la cámara.
 2. Para escribir en otras aplicaciones, pulsa **Open Accessibility Settings**. Activa **Comilla** en **Ajustes del Sistema → Privacidad y seguridad → Accesibilidad**. Para practicar solo con la cámara, elige **Try in Comilla without direct typing**.
 3. Pulsa **Done**. Haz clic en un campo de texto o en la línea de comandos de Orca. El primer grupo de palabras puede sustituir el texto seleccionado.
-4. Pulsa **Control P** o **⌘P**. Espera a que aparezca la imagen de tus labios. Mira a la cámara con buena luz. Vocaliza una frase corta en inglés, por ejemplo «See you tomorrow».
+4. Pulsa **Control P** o **⌘P** (o los atajos que elijas en **Settings…**). Espera a que aparezca la imagen de tus labios. Mira a la cámara con buena luz. Vocaliza una frase corta en inglés, por ejemplo «See you tomorrow».
 5. Mantén el cursor en su sitio. Haz una pausa entre frases. Pulsa de nuevo el atajo para terminar. Espera a que aparezcan las últimas palabras. Comilla nunca pulsa Intro.
 
 **Desde la barra de menús.** Haz clic en un campo de texto. Pulsa las comillas sonrientes y elige **Start dictation**. Desde el mismo menú puedes parar el dictado, editar tus frases o repetir la configuración con **Setup…**.
@@ -50,7 +50,7 @@ Puedes guardar hasta 50 frases de 160 caracteres por idioma. Desactiva **Match o
 
 - **Accesibilidad ya está activada.** Tras una actualización, el permiso puede corresponder a la copia anterior. En Accesibilidad, selecciona solo la entrada antigua de Comilla o Silent Prompt. Pulsa **−**. Pulsa **+**. Elige `/Applications/Comilla.app` si la instalaste desde el DMG o `~/Applications/Comilla.app` si la compilaste. Activa el interruptor. Vuelve a Comilla.
 - **Has cambiado de campo.** Detén el dictado. Selecciona el campo correcto. Pulsa **Insert** en la barra flotante. Si ya no aparece, elige **Insert in a field…** en Comilla. Solo se insertan las palabras pendientes.
-- **Necesitas imprimir o recuperar un comando.** Desactiva **⌘P** para imprimir. Desactiva **Ctrl P** para recuperar el historial del terminal. Puedes iniciar el dictado con el otro atajo o con **Start dictation**.
+- **Necesitas imprimir o recuperar un comando.** Desactiva el atajo en el panel o elige otra combinación en **Settings…**. Puedes iniciar el dictado con el otro atajo o con **Start dictation**.
 - **Solo funciona la vista previa.** Comprueba los permisos. Prueba con un campo de texto normal. Algunos editores no permiten escribir de esta forma.
 
 ## Compilar desde el código fuente

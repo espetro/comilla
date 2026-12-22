@@ -107,18 +107,16 @@ struct Dashboard: View {
             HStack(spacing: 16) {
                 setting("keyboard", "Shortcuts")
                 Spacer()
-                ForEach(state.shortcuts, id: \.key) { shortcut in
+                ForEach(state.shortcuts, id: \.slot) { shortcut in
                     if shortcut.conflict {
-                        Button("Retry \(shortcut.key.label)") { state.setShortcut(shortcut, enabled: true) }
+                        Button("Retry \(shortcut.label)") { state.setShortcut(shortcut, enabled: true) }
                             .controlSize(.small).help("Shortcut unavailable. Check other apps.")
                     } else {
-                        Toggle(shortcut.key.label, isOn: state.binding(for: shortcut))
+                        Toggle(shortcut.label, isOn: state.binding(for: shortcut))
                             .font(.system(size: 12, weight: .medium))
                             .toggleStyle(.switch).controlSize(.small)
-                            .accessibilityLabel("Use \(shortcut.key.label) to start and stop dictation")
-                            .help(shortcut.key == .control
-                                ? "Turn off to restore the previous command in terminals"
-                                : "Turn off to restore Print in other apps")
+                            .accessibilityLabel("Use \(shortcut.label) to start and stop dictation")
+                            .help("Turn off to restore this combination to other apps")
                     }
                 }
             }
@@ -372,7 +370,7 @@ private struct Viewfinder: View {
         }
         if !state.hasAccess { return "Allow Accessibility to type in other apps." }
         if state.phrases.enabled { return "Pause between each of your saved phrases." }
-        if !state.activeKeys.isEmpty { return "Click a field and press \(state.shortcutHint)." }
+        if !state.activeShortcuts.isEmpty { return "Click a field and press \(state.shortcutHint)." }
         return "Start dictation, then click a text field."
     }
 }

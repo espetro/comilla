@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Honor an earlier choice to disable global shortcuts on upgrade.
         let wasDisabled = defaults.bool(forKey: "shortcutOff")
         for shortcut in state.shortcuts {
-            let disabled = defaults.object(forKey: shortcut.key.preference) as? Bool ?? wasDisabled
+            let disabled = defaults.object(forKey: shortcut.slot.offKey) as? Bool ?? wasDisabled
             state.setShortcut(shortcut, enabled: !disabled)
         }
         state.prepareSetup()
