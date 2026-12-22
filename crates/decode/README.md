@@ -91,6 +91,11 @@ concatenate them into the `video` buffer, call `log_probs`, then decode with
 mode. The crate is standalone (`[workspace]` in its own Cargo.toml) until the
 GPUI app crate exists; `app-rs` or the GPUI shell will depend on it by path.
 
+The Mac app still talks to the MLX `lipread` binary over the v2 pipe
+(`docs/protocol.md`). This crate is a file-in CLI for the eval harness today.
+When it becomes a pipe helper it must speak that framing. Bundling the ORT
+dylib into `Contents/Frameworks` is documented in `docs/ort-packaging.md`.
+
 ## Tests
 
 ```bash
