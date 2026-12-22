@@ -32,7 +32,7 @@ impl Render for HudView {
         let active = phase.is_active();
         let has_preview = s.has_preview_frame;
         let preview = s.preview.clone();
-        let has_pending = !s.pending.is_empty();
+        let has_pending = s.holding_for_insert();
         let has_access = s.has_access;
         let camera_blocked = s.camera_blocked();
         let seconds = s.seconds;

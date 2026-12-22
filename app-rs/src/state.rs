@@ -130,9 +130,11 @@ pub struct DictationState {
     pub downloader: Box<dyn ModelDownloader>,
     /// In-memory dictation log; written to history.jsonl only if recording is on.
     log: Option<DictationLog>,
-    /// Last held history entry, so a later insert can mark it done. No edit
-    /// surface exists yet, so corrections stay empty.
+    /// Last held history entry, so a later insert can mark it done.
     held: Option<HistoryEntry>,
+    /// The held words as they were read. `pending` is what the user has made of
+    /// them, and may be empty while they are still being edited.
+    held_words: String,
 }
 
 impl DictationState {
@@ -198,6 +200,7 @@ impl DictationState {
             downloader: Box::new(StubModelDownloader::default()),
             log: None,
             held: None,
+            held_words: String::new(),
         };
         if !state.store.data.completed_setup {
             state.setup = SetupStep::first(state.camera_access, state.has_access);
@@ -439,8 +442,8 @@ impl DictationState {
                 preview: self.preview_only,
             },
             Phase::Reading => PrimaryAction::Finishing,
-            _ if !self.pending.is_empty() && self.has_access => PrimaryAction::Insert,
-            _ if self.camera_access != CameraAccess::Authorized && self.pending.is_empty() => {
+            _ if self.holding_for_insert() && self.has_access => PrimaryAction::Insert,
+            _ if self.camera_access != CameraAccess::Authorized && !self.holding_for_insert() => {
                 PrimaryAction::SetUpCamera
             }
             _ if !self.has_access => PrimaryAction::EnableTyping,
@@ -456,12 +459,13 @@ impl DictationState {
             PrimaryAction::Cancel => self.cancel(),
             PrimaryAction::Stop { .. } => self.stop(),
             PrimaryAction::Finishing => {}
+            PrimaryAction::Insert if !self.pending_insertable() => {}
             PrimaryAction::Insert if external_app => self.insert_pending(),
             PrimaryAction::Insert => return true,
             PrimaryAction::SetUpCamera => self.show_setup(SetupStep::Camera),
             PrimaryAction::EnableTyping => self.show_setup(SetupStep::Typing),
             PrimaryAction::Start => {
-                if !self.can_configure() || !self.pending.is_empty() {
+                if !self.can_configure() || self.holding_for_insert() {
                     return false;
                 }
                 if external_app {
@@ -520,7 +524,7 @@ impl DictationState {
     }
 
     pub fn preview_camera(&mut self) {
-        if self.phase.is_active() || self.sheet.is_some() || !self.pending.is_empty() {
+        if self.phase.is_active() || self.sheet.is_some() || self.holding_for_insert() {
             return;
         }
         self.start_dictation(true);
@@ -752,6 +756,7 @@ impl DictationState {
                 return false;
             }
             append_words(&mut self.pending, text);
+            append_words(&mut self.held_words, text);
         }
         append_words(&mut self.transcript, text);
         true
@@ -793,8 +798,26 @@ impl DictationState {
         };
     }
 
+    /// True while untyped words wait to be inserted or cleared.
+    pub fn holding_for_insert(&self) -> bool {
+        !self.held_words.is_empty()
+    }
+
+    pub fn pending_insertable(&self) -> bool {
+        !self.pending.trim().is_empty()
+    }
+
+    /// Replaces the held words during review. Ignored unless words are waiting.
+    pub fn revise_pending(&mut self, text: impl Into<String>) {
+        if self.holding_for_insert() && !self.phase.is_active() {
+            self.pending = text.into();
+        }
+    }
+
+    /// Types the held words as edited. A change made first is recorded as a
+    /// correction, like `finishHeldInsert` in `Sources/Comilla/Dictation.swift`.
     pub fn insert_pending(&mut self) {
-        if self.phase.is_active() || self.pending.is_empty() {
+        if self.phase.is_active() || !self.pending_insertable() {
             return;
         }
         self.refresh_access();
@@ -807,13 +830,20 @@ impl DictationState {
         match self.inserter.insert_text(&text) {
             InsertOutcome::Inserted => {
                 self.destination = self.inserter.frontmost_app_name();
+                let held_words = std::mem::take(&mut self.held_words);
+                if text != held_words {
+                    if let Some(start) = self.transcript.rfind(&held_words) {
+                        self.transcript
+                            .replace_range(start..start + held_words.len(), &text);
+                    }
+                }
                 if let (Some(entry), Some(history)) =
                     (self.held.take(), self.store.history_store())
                 {
                     history.inserted(
                         self.store.data.history.record_enabled,
-                        entry.clone(),
-                        &entry.final_text,
+                        entry,
+                        &held_words,
                         &text,
                         self.destination.clone(),
                     );
@@ -872,6 +902,7 @@ impl DictationState {
         self.draft.clear();
         self.transcript.clear();
         self.pending.clear();
+        self.held_words.clear();
         self.phase = Phase::Problem(msg.into());
     }
 
@@ -884,6 +915,7 @@ impl DictationState {
             Language::Spanish => "y envía el contrato revisado el viernes".to_string(),
         };
         self.transcript = text.clone();
+        self.held_words = text.clone();
         self.pending = text;
         self.destination = None;
         self.phase = Phase::Review;
@@ -913,6 +945,7 @@ impl DictationState {
         self.seconds = 0;
         self.log = None;
         self.held = None;
+        self.held_words.clear();
     }
 
     pub fn set_record_history(&mut self, on: bool) {
@@ -1280,12 +1313,16 @@ mod tests {
     }
 
     fn recording(accepts: usize) -> (DictationState, Scripted) {
+        let mut store = LocalStore::in_memory();
+        store.data.completed_setup = true;
+        recording_into(store, accepts)
+    }
+
+    fn recording_into(store: LocalStore, accepts: usize) -> (DictationState, Scripted) {
         let script = Scripted(Rc::new(RefCell::new(Script {
             accepts,
             ..Script::default()
         })));
-        let mut store = LocalStore::in_memory();
-        store.data.completed_setup = true;
         let mut state = DictationState::with_backends(
             store,
             Box::new(StubCaptureSource::default()),
@@ -1520,6 +1557,135 @@ mod tests {
         assert!(entries[0].insert_ok);
         assert!(!dir.join("profile.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "the plan" typed, then a second "the plan" the field refused.
+    fn held_with_history(tag: &str, record: bool) -> (std::path::PathBuf, DictationState, Scripted) {
+        let (dir, mut store) = temp_store(tag);
+        store.data.history.record_enabled = record;
+        let (mut state, script) = recording_into(store, 1);
+        script.say("the plan");
+        script.say("the plan");
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Review);
+        assert_eq!(state.pending, "the plan");
+        script.0.borrow_mut().accepts = 9;
+        (dir, state, script)
+    }
+
+    fn only_entry(dir: &std::path::Path) -> HistoryEntry {
+        let mut entries = crate::history::History::new(dir.into()).entries();
+        assert_eq!(entries.len(), 1);
+        entries.remove(0)
+    }
+
+    #[test]
+    fn editing_then_inserting_records_a_correction() {
+        let (dir, mut state, script) = held_with_history("edit", true);
+        state.revise_pending("a plan");
+        state.insert_pending();
+
+        assert_eq!(state.phase, Phase::Inserted);
+        assert_eq!(script.typed(), ["the plan", "a plan"]);
+        // Only the held words change, not the same words typed earlier.
+        assert_eq!(state.transcript, "the plan a plan");
+        assert!(!state.holding_for_insert() && state.pending.is_empty());
+        let entry = only_entry(&dir);
+        assert!(entry.insert_ok);
+        assert_eq!(
+            entry.corrections,
+            [crate::history::Correction {
+                from: "the plan".into(),
+                to: "a plan".into(),
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inserting_unedited_words_records_no_correction() {
+        let (dir, mut state, _) = held_with_history("same", true);
+        state.revise_pending("a plan");
+        state.revise_pending("the plan");
+        state.insert_pending();
+
+        assert_eq!(state.transcript, "the plan the plan");
+        let entry = only_entry(&dir);
+        assert!(entry.insert_ok && entry.corrections.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_edited_words_records_no_correction() {
+        let (dir, mut state, script) = held_with_history("clear", true);
+        state.revise_pending("a plan");
+        state.clear();
+        state.insert_pending();
+
+        assert_eq!(state.phase, Phase::Idle);
+        assert!(!state.holding_for_insert());
+        assert_eq!(script.typed(), ["the plan"]);
+        let entry = only_entry(&dir);
+        assert!(!entry.insert_ok && entry.corrections.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_off_keeps_no_correction() {
+        let (dir, mut state, script) = held_with_history("edit-off", false);
+        state.revise_pending("a plan");
+        state.insert_pending();
+
+        assert_eq!(script.typed(), ["the plan", "a plan"]);
+        assert!(!dir.join("history.jsonl").exists());
+        assert!(!dir.join("metrics.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_emptied_edit_stays_held_until_cleared() {
+        let (mut state, script) = recording(0);
+        script.say("hello");
+        finish(&mut state);
+        state.revise_pending("  ");
+
+        assert!(state.holding_for_insert());
+        assert_eq!(state.primary_action(), PrimaryAction::Insert);
+        assert!(!state.perform_primary(false), "the window stays up");
+        state.insert_pending();
+        state.preview_camera();
+        assert_eq!(state.phase, Phase::Review);
+        assert_eq!(script.0.borrow().attempts, 1);
+    }
+
+    #[test]
+    fn a_refused_retry_keeps_the_edit_and_the_original() {
+        let (dir, mut state, script) = held_with_history("retry", true);
+        script.0.borrow_mut().accepts = 1;
+        state.revise_pending("a plan");
+        state.insert_pending();
+        assert_eq!(state.phase, Phase::Problem("Choose an editable field".into()));
+        assert_eq!(state.pending, "a plan");
+        assert_eq!(state.transcript, "the plan the plan");
+
+        state.revise_pending("one plan");
+        script.0.borrow_mut().accepts = 9;
+        state.insert_pending();
+        assert_eq!(
+            only_entry(&dir).corrections,
+            [crate::history::Correction {
+                from: "the plan".into(),
+                to: "one plan".into(),
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn words_cannot_be_revised_unless_held() {
+        let (mut state, _) = recording(9);
+        state.revise_pending("anything");
+        assert!(state.pending.is_empty() && !state.holding_for_insert());
     }
 
     #[test]
