@@ -1,17 +1,19 @@
 #include "Model.h"
 #include "Beam.h"
+#include "Bonus.h"
 #include <iostream>
 #include <sstream>
 
 namespace lip {
 using Phrases = std::vector<std::vector<int>>;
 
-static string decode(Model& model, const std::vector<uint8_t>& pixels, const Phrases& phrases, bool draft) {
+static string decode(Model& model, const std::vector<uint8_t>& pixels, const Phrases& phrases,
+                     const std::vector<int>& bonus, bool draft) {
     auto ctc = model.encode(pixels, draft);
     mlx::core::eval(ctc);
     int size = model.vocabulary.size(), eos = size - 1;
     int width = size < 100 ? 12 : 6;
-    Search search{ctc.data<float>(), ctc.shape(0), size};
+    Search search{ctc.data<float>(), ctc.shape(0), size, bonus};
     if (!phrases.empty()) return std::to_string(search.match(phrases));
     std::vector<Beam> beams{search.start()};
     Beam best;
@@ -36,11 +38,14 @@ static string decode(Model& model, const std::vector<uint8_t>& pixels, const Phr
                 next.back().score = end;
             }
             int count = std::min(width + 2, int(candidates.size()));
+            // A personalized token keeps its place in the shortlist.
             std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(),
-                              [&](int a, int b) { return scores[a] > scores[b]; });
+                              [&](int a, int b) {
+                                  return scores[a] + search.boost(a) > scores[b] + search.boost(b);
+                              });
             for (int i = 0; i < count; ++i) {
                 int id = candidates[i];
-                auto b = search.extend(beams[row], row, id, scores[id]);
+                auto b = search.extendPersonalized(beams[row], row, id, scores[id]);
                 if (b.score > best.score) next.push_back(std::move(b));
             }
         }
@@ -83,10 +88,12 @@ int main(int argc, char** argv) {
             lip::pack(argv[2], argv[3], argv[4]);
             return 0;
         }
-        if (argc != 2 && !(argc == 3 && std::string(argv[2]) == "--phrases")) return 2;
+        if (argc != 2 && !(argc == 3 && (std::string(argv[2]) == "--phrases" ||
+                                         std::string(argv[2]) == "--bonus"))) return 2;
         lip::Model model(argv[1]);
         lip::Phrases phrases;
-        if (argc == 3) {
+        std::vector<int> bonus;
+        if (argc == 3 && std::string(argv[2]) == "--phrases") {
             // Read token IDs through the same pipe. Keep private phrases out of argv.
             std::string line;
             while (std::getline(std::cin, line) && !line.empty()) {
@@ -99,6 +106,10 @@ int main(int argc, char** argv) {
                 if (!input.eof() || ids.empty()) return 2;
             }
             if (phrases.empty()) return 2;
+        } else if (argc == 3) {
+            // Personalization bonuses for the decoder, one "id permille" per
+            // line. The profile stays on the Mac; only the weights travel.
+            if (!lip::readBonus(std::cin, bonus, int(model.vocabulary.size()))) return 2;
         }
         uint32_t frames;
         while (std::cin.read(reinterpret_cast<char*>(&frames), sizeof(frames))) {
@@ -108,7 +119,7 @@ int main(int argc, char** argv) {
             if (frames == 0 || frames > 400) return 2;
             std::vector<uint8_t> pixels(frames * 88 * 88);
             if (!std::cin.read(reinterpret_cast<char*>(pixels.data()), pixels.size())) return 2;
-            std::cout << lip::decode(model, pixels, phrases, draft) << std::endl;
+            std::cout << lip::decode(model, pixels, phrases, bonus, draft) << std::endl;
         }
         return std::cin.gcount() == 0 ? 0 : 2;
     } catch (const std::exception& e) {

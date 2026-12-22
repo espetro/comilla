@@ -144,12 +144,14 @@ struct RecognitionTests {
     }
 
     @MainActor private func transcribe(_ language: Language, phrases: Phrases? = nil,
+                                       bonus: Data = Data(),
                                        loseFocus: Bool = false) async throws -> String {
         let clip = build.appending(path: "fixtures/\(language.rawValue).mp4")
         let audio = try await AVURLAsset(url: clip).loadTracks(withMediaType: .audio)
         #expect(audio.isEmpty)
         let tracker = MouthTracker()
-        let recognizer = Recognizer(language: language, phrases: phrases, contents: contents)
+        let recognizer = Recognizer(language: language, phrases: phrases, bonus: bonus,
+                                    contents: contents)
         var chunks = [String]()
         var partials = 0
         let live = phrases?.enabled != true
@@ -192,6 +194,19 @@ struct RecognitionTests {
         let text = try await transcribe(.spanish).lowercased()
         #expect(text.contains("español"))
         #expect(text.contains("soy de honduras"))
+    }
+
+    /// The compiled helper must take the personalization weights and still
+    /// read the clip. A light bonus must not change the reading.
+    @Test(.enabled(if: installed.contains(.english))) func aPersonalizationBonusKeepsTheReading() async throws {
+        var profile = PersonalizationProfile()
+        profile.languages["en"] = .init(words: ["paradise": 0.05])
+        let vocabulary = contents.appending(path: "Resources/Models/en.txt")
+        let header = try profile.bonusHeader(language: .english, vocabulary: vocabulary)
+        #expect(!header.isEmpty)
+        let stock = try await transcribe(.english)
+        let personalized = try await transcribe(.english, bonus: header)
+        #expect(personalized.lowercased() == stock.lowercased())
     }
 
     @Test(.enabled(if: installed.contains(.english))) func aChangeOfFocusKeepsOnlyTheFinalUnwrittenWords() async throws {
