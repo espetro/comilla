@@ -1,0 +1,78 @@
+//! Text insertion for Comilla.
+//!
+//! Swift `TextTarget` in `Sources/Comilla/MacIntegration.swift` is the spec:
+//! refuse secure fields and secure input, verify the caret, settle with retries,
+//! fall back to whole-value replace on plain fields, and type into web editors
+//! with CGEvents. Failures keep the words pending. The inserter never presses
+//! Return.
+//!
+//! Permission prompts cannot be automated. [`macos::is_process_trusted`] is
+//! checkable without prompting. Live TCC tests are documented in README.md.
+
+mod clock;
+mod element;
+mod inserter;
+mod logic;
+mod outcome;
+mod target;
+
+#[cfg(test)]
+mod test_support;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+#[cfg(target_os = "macos")]
+pub use macos::MacInserter;
+
+pub use clock::{default_settle_delays, Clock, NullClock, StdClock, CAPTURE_RETRY};
+pub use element::{
+    selection_range, TextElement, AX_DOM_CLASS_LIST, AX_DOM_IDENTIFIER, AX_FOCUSED_APPLICATION,
+    AX_FOCUSED_UI_ELEMENT, AX_MANUAL_ACCESSIBILITY, AX_ROLE, AX_SECURE_TEXT_FIELD,
+    AX_SELECTED_TEXT, AX_SELECTED_TEXT_RANGE, AX_SUBROLE, AX_TEXT_AREA, AX_TEXT_FIELD, AX_VALUE,
+};
+pub use inserter::{AccessState, InsertTarget, TextInserter};
+pub use logic::{
+    can_replace_value, confirm_poll, confirm_timeout, contains_control, is_secure,
+    is_terminal_input, is_usable, is_web_editor, replacing, spaced, text_ends_at, utf16_len,
+    web_events_for, ConfirmPoll, TextRange, WebKeyStroke, WEB_UTF16_LIMIT, WEB_VIRTUAL_KEY,
+    XTERM_UTF16_LIMIT, XTERM_VIRTUAL_KEY,
+};
+pub use outcome::{history_failure, InsertFailure, InsertOutcome};
+pub use target::TextTarget;
+
+#[cfg(not(target_os = "macos"))]
+mod stub {
+    use crate::inserter::{AccessState, InsertTarget, TextInserter};
+    use crate::outcome::{InsertFailure, InsertOutcome};
+
+    /// Placeholder until Windows UIA / Linux AT-SPI land.
+    pub struct UnsupportedInserter;
+
+    pub struct UnsupportedTarget;
+
+    impl InsertTarget for UnsupportedTarget {
+        fn insert(&mut self, _text: &str) -> InsertOutcome {
+            InsertOutcome::Pending(InsertFailure::NoAccess)
+        }
+    }
+
+    impl TextInserter for UnsupportedInserter {
+        type Target = UnsupportedTarget;
+
+        fn access(&self) -> AccessState {
+            AccessState::Denied
+        }
+
+        fn capture(&self) -> Result<Self::Target, InsertFailure> {
+            Err(InsertFailure::NoAccess)
+        }
+
+        fn capture_in_pid(&self, _pid: i32) -> Result<Self::Target, InsertFailure> {
+            Err(InsertFailure::NoAccess)
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub use stub::{UnsupportedInserter, UnsupportedTarget};

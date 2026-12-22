@@ -1,0 +1,21 @@
+[package]
+name = "comilla-insert"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Platform text insertion for Comilla. macOS Accessibility is implemented; Windows UIA and Linux AT-SPI come later."
+repository = "https://github.com/espetro/comilla"
+readme = "README.md"
+publish = false
+rust-version = "1.80"
+
+# Standalone until the GPUI app crate exists and this joins a workspace.
+[workspace]
+
+[dependencies]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+accessibility-sys = "0.2"
+core-foundation = "0.10"
+libc = "0.2"
+objc2 = "0.6"
