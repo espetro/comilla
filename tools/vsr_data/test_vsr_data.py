@@ -25,6 +25,7 @@ import sentencepiece
 sys.path.insert(0, str(Path(__file__).parent))
 import candidate_filter as cf
 import crop_video as cv
+import dataset_manifest as dm
 import export_history
 import youtube_fetch as yf
 
@@ -325,6 +326,158 @@ class CandidateFilter(unittest.TestCase):
             self.assertEqual(yf.load_report_statuses(work / "missing.jsonl"), {})
         finally:
             shutil.rmtree(work)
+
+
+class DatasetManifest(unittest.TestCase):
+    REGISTER = """## Corpora
+| Dataset | Status |
+|---|---|
+| Fixture | **accepted** |
+| Toy | accepted (bootstrap only) |
+| Lab | research-only |
+| Maybe | candidate |
+| YouTube-Commons | accepted |
+"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.root = self.tmp / "data"
+        self.root.mkdir()
+        self.register = self.tmp / "register.md"
+        self.register.write_text(self.REGISTER)
+        self.rows: list[dict] = []
+
+    def add(self, clip_id: str, source: str = "Fixture", frames: int = 3, **extra) -> dict:
+        name = cv.dataset_name(source)
+        relative = f"{name}/{name}_video/{clip_id}.mp4"
+        crop = self.root / "out" / relative
+        if extra.pop("real", False):
+            cv.write_video(crop, self.pixels(clip_id, frames))
+        else:
+            crop.parent.mkdir(parents=True, exist_ok=True)
+            crop.write_bytes(clip_id.encode())
+        row = {"clip_id": clip_id, "crop_path": relative, "text": f"WORDS {clip_id}", "language": "en",
+               "speaker_id": clip_id, "license": "CC BY 4.0", "provenance_id": source,
+               "frames": frames, **extra}
+        self.rows.append(row)
+        (self.root / "out/manifest.jsonl").write_text("".join(json.dumps(r) + "\n" for r in self.rows))
+        return row
+
+    @staticmethod
+    def pixels(clip_id: str, frames: int) -> np.ndarray:
+        seed = sum(clip_id.encode())
+        return np.random.default_rng(seed).integers(0, 256, (frames, 96, 96), dtype=np.uint8)
+
+    def suite(self, **data) -> Path:
+        source = json.loads((cv.REPO / "eval/suites/shipping-permissive-v1.json").read_text())
+        source.pop("data", None)
+        if data:
+            source["data"] = data
+        path = self.tmp / "suites/suite.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(source))
+        return path
+
+    def build(self) -> dict:
+        return dm.build(self.root, self.register)
+
+    def test_only_accepted_rows_get_in(self):
+        self.add("good")
+        self.add("toy", "Toy")
+        self.add("lab", "Lab")
+        self.add("maybe", "Maybe")
+        self.add("unknown", "Nowhere")
+        self.add("nc", license="CC BY-NC 4.0")
+        self.add("gone")
+        (self.root / "out/fixture/fixture_video/gone.mp4").unlink()
+        (self.root / "out/fixture/fixture_video/stray.mp4").write_bytes(b"stray")
+        dataset = self.build()
+        self.assertEqual([c["id"] for c in dataset["clips"]], ["fixture/good", "toy/toy"])
+        self.assertEqual({e["clip_id"] for e in dataset["excluded"]},
+                         {"lab", "maybe", "unknown", "nc", "gone", "stray"})
+        self.assertEqual(dataset["totals"]["frames"], 6)
+        self.assertEqual(sorted(dataset["sources"]), ["Fixture", "Toy"])
+
+    def test_paths_cannot_leave_the_data_root(self):
+        (self.tmp / "outside.mp4").write_bytes(b"x")
+        self.add("escape")["crop_path"] = "../../outside.mp4"
+        (self.root / "out/manifest.jsonl").write_text(json.dumps(self.rows[0]) + "\n")
+        self.assertEqual(self.build()["clips"], [])
+
+    def test_splits_are_stable_and_never_leak(self):
+        for i in range(300):
+            self.add(f"c{i}", speaker_id=f"s{i // 3}", video_id=f"v{i // 2}")
+        first = self.build()
+        self.assertEqual(first, self.build())
+        splits = {c["id"]: c["split"] for c in first["clips"]}
+        self.assertEqual(set(splits.values()), {"train", "val", "test"})
+        for key in ("speaker_id", "video_id"):
+            seen: dict[str, str] = {}
+            for c in first["clips"]:
+                self.assertEqual(seen.setdefault(c[key], c["split"]), c["split"], key)
+        for i in range(300, 400):
+            self.add(f"c{i}", speaker_id=f"s{i // 3}", video_id=f"v{i // 2}")
+        later = {c["id"]: c["split"] for c in self.build()["clips"]}
+        for clip_id, split in splits.items():
+            if split == "test":
+                self.assertEqual(later[clip_id], "test")
+
+    def test_no_data_gives_a_suite_the_harness_refuses(self):
+        path = self.suite()
+        data = dm.write_suite(self.build(), self.root, path)
+        self.assertEqual((data["status"], data["clips"]), ("insufficient-data", []))
+        sys.path.insert(0, str(cv.REPO / "eval"))
+        from comilla_eval.runner import BackendError, find_clips
+        from comilla_eval.suites import load_manifest
+
+        with self.assertRaisesRegex(BackendError, "clips directory not found"):
+            find_clips(load_manifest(path).clips_dir)
+
+    def test_suite_fills_from_the_held_out_split_and_empties_again(self):
+        speakers = [s for s in (f"s{i}" for i in range(200)) if self.is_test("Fixture", s)][:2]
+        self.add("a", real=True, speaker_id=speakers[0])
+        self.add("b", real=True, speaker_id=speakers[1])
+        path = self.suite(min_clips=2, min_speakers=2)
+        data = dm.write_suite(self.build(), self.root, path)
+        self.assertEqual(data["status"], "ready")
+        self.assertEqual(data["clips"], ["fixture--a", "fixture--b"])
+        clips = path.parent / "../datasets/shipping-permissive-v1/clips"
+        centre = self.pixels("a", 3)[:, 4:92, 4:92]
+        self.assertEqual((clips / "fixture--a.gray").read_bytes(), centre.tobytes())
+
+        self.rows.pop()
+        (self.root / "out/manifest.jsonl").write_text(json.dumps(self.rows[0]) + "\n")
+        data = dm.write_suite(self.build(), self.root, path)
+        self.assertEqual(data["status"], "insufficient-data")
+        self.assertFalse(clips.exists())
+
+    def test_the_gate_holds_back_toy_and_recognised_references(self):
+        def clip(**changes):
+            return {"split": "test", "language": "en", "source": "YouTube-Commons",
+                    "caption_kind": "subs", "provenance_row": {"status": "accepted"}, **changes}
+
+        self.assertIsNone(dm.held_back(clip(), "en"))
+        for changes in ({"split": "train"}, {"language": "es"}, {"caption_kind": "auto"},
+                        {"caption_kind": None},
+                        {"provenance_row": {"status": "accepted (bootstrap only)"}}):
+            self.assertIsNotNone(dm.held_back(clip(**changes), "en"), changes)
+
+    def test_hand_made_clips_are_not_deleted(self):
+        path = self.suite()
+        clips = path.parent / "../datasets/shipping-permissive-v1/clips"
+        clips.mkdir(parents=True)
+        (clips / "mine.gray").write_bytes(b"x")
+        with self.assertRaises(SystemExit):
+            dm.write_suite(self.build(), self.root, path)
+        self.assertTrue((clips / "mine.gray").exists())
+
+    @staticmethod
+    def is_test(source: str, speaker: str) -> bool:
+        clips = [{"source": source, "speaker_id": speaker, "video_id": None}]
+        dm.assign_splits(clips)
+        return clips[0]["split"] == "test"
 
 
 class HistoryExport(unittest.TestCase):

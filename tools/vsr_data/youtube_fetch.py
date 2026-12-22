@@ -299,6 +299,7 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
                 "clip_id": clip_id,
                 "video_id": vid,
                 "section": [round(window.start, 2), round(window.end, 2)],
+                "caption_kind": kind,  # "subs" is uploader-provided, "auto" is YouTube ASR
             }
             report["clips"] += 1
             report.setdefault("manifest", []).append(manifest_row)

@@ -112,6 +112,7 @@ The gate asks whether a shipping artifact is good enough on held-out data that i
 
 - The clips come only from accepted-provenance material: the M3.1/M3.2 corpus outputs and user-captured pairs. The loader refuses the suite otherwise.
 - Research-only reference suites stay isolated. They produce informational records. They never gate.
+- `tools/vsr_data/dataset_manifest.py` generates its clips and references from the held-out split: manual-caption or manual-transcript references only, no bootstrap-only sources, and at least 50 clips from 10 speakers. Below that the suite has no clips and a run fails without a record.
 - The threshold is a placeholder until M3.5 sets it from a measured baseline. It is not a number to trust yet, and changing it needs a migration note here.
 
 ### M3.6: permissive checkpoint against the research baseline
@@ -162,6 +163,7 @@ The note goes here, in this section, with the date, what changed, which records 
 - 2026-12-22 (labeled GRID set): new suite `vsr-eval-grid` (kind `runtime-parity`, provenance `accepted`). Same backends and thresholds as `onnx-mlx-parity`. Different clips, so its `dataset_hash` is not comparable with the two-clip smoke rows. Thresholds unchanged.
 - 2026-12-22 (M1.4 latency budget): the latency row of the M1.4 table now has concrete macOS MLX encode-window bounds (552 / 884 / 997 ms at T=37/73/151), derived as `ceil(recorded mean × 1.5)` from `compare_window_latency_ms`. Existing records remain comparable on that field. ONNX/ORT bounds are not set here.
 - 2026-12-22 (latency thresholds wired): the budget above is now enforced. Suite manifests gained opt-in `max_(compare_)?window_latency_ms[_<T>]` threshold keys that fail the run when the recorded mean window latency exceeds the bound; `onnx-mlx-parity` sets all three MLX bounds and `vsr-eval-grid` sets T=37/73. Old records carry the same `compare_window_latency_ms` means, so they can be checked against the bounds after the fact, but no old row was pass/fail on latency and none is retroactively. Records also gain a `window_latency_thresholds` column with the observed means when a bound is declared.
+- 2026-12-22 (M3.5 generator): `shipping-permissive-v1` now takes generated `.gray` centre crops, and its backend is `lipread --eval <model> <clip>` (the earlier `--model` form was not a flag the helper accepts). No record existed for this suite, so nothing becomes incomparable. Threshold unchanged.
 
 ## How this connects to the rest of the repository
 
@@ -175,5 +177,5 @@ The note goes here, in this section, with the date, what changed, which records 
 
 1. The threshold in `shipping-permissive-v1` is a placeholder. M3.5 sets it from a measured baseline on accepted data.
 2. The labeled GRID set landed 2026-12-22 (`eval/datasets/vsr-eval-grid/`, 40 clips, speakers 1/2/4/29, `dataset_hash` `a23c6632cdc94cbf80df9f20b44a15b4d019e00826160ff52bdd5d894fcfb6ae`). The original two-clip `onnx-mlx-parity` suite is unchanged. LRS3 is still not fetched (research-only, large).
-3. The M3.5 held-out set does not exist yet. It needs M3.1/M3.2 accepted material.
+3. The M3.5 held-out set is empty. Its generator landed 2026-12-22; it needs accepted clips with manual references.
 4. The harness scores text. If a future suite needs audio scoring, that is a separate metric with its own version.
