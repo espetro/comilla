@@ -9,7 +9,7 @@
 | macOS, Apple silicon | `Comilla-app-rs-X.Y.Z-macos-arm64.zip` | `Comilla GPUI.app`. Needs macOS 13.4 or later according to the ONNX Runtime build; no older or second Mac has been tried. |
 | Windows x86_64 | `Comilla-app-rs-X.Y.Z-windows-x86_64-preview.zip` | Portable folder. Real camera, ONNX decode and UIA typing. The zip is still named preview because it has not been run on Windows hardware. `COMILLA_BACKEND=stub` still selects the stand-ins. |
 
-Each comes with a `.sha256` file. Neither holds a recognition model. The English ONNX weights are research-only and must not be distributed, so a downloaded app stops at model setup unless the person already has the files. On Windows they go in `%APPDATA%\Comilla\Models\onnx-en-v1`. Linux is not packaged.
+Each comes with a `.sha256` file. Neither holds a recognition model. The English ONNX weights are research-only and must not be distributed, so a downloaded app stops at model setup unless the person already has the files. On Windows they go in `%APPDATA%\Comilla\Models\onnx-en-v1`. Linux is not packaged: `test.yml` builds and tests the app on Ubuntu, and a tarball job is a follow-up once it has run on a real desktop. ONNX Runtime is static there too, so the tarball needs the binary and a note about `libc++1` and `libc++abi1`.
 
 ## Version
 
