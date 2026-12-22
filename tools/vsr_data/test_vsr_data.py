@@ -23,6 +23,7 @@ import numpy as np
 import sentencepiece
 
 sys.path.insert(0, str(Path(__file__).parent))
+import candidate_filter as cf
 import crop_video as cv
 import export_history
 import youtube_fetch as yf
@@ -252,6 +253,78 @@ second cue
         self.assertEqual(yf.pick_caption_track({"automatic_captions": info["automatic_captions"]}, "en"),
                          ("auto", "json3"))
         self.assertIsNone(yf.pick_caption_track(info, "es"))
+
+
+class CandidateFilter(unittest.TestCase):
+    LICENSE = "Creative Commons Attribution license (reuse allowed)"
+    TALK = " ".join(
+        f"So today I want to talk about reason number {i} and what you think "
+        f"of the idea we discussed yesterday."
+        for i in range(80))
+    SONG = ("la la la na na na hey hey hey ") * 200
+
+    def row(self, **kw):
+        base = {"video_id": "abc123", "license": self.LICENSE,
+                "transcription_language": "en", "original_language": "en",
+                "title": "", "channel": "", "text": self.TALK, "word_count": 800}
+        base.update(kw)
+        return base
+
+    def test_hard_gates(self):
+        self.assertIsNone(cf.score_row(self.row(license="Standard YouTube License")))
+        self.assertIsNone(cf.score_row(self.row(transcription_language="de")))
+        self.assertIsNone(cf.score_row(self.row(original_language="de")))
+        self.assertIsNone(cf.score_row(self.row(video_id="bad id!")))
+        self.assertIsNone(cf.score_row(self.row(word_count=10)))
+        self.assertIsNone(cf.score_row(self.row(word_count=None)))
+
+    def test_talking_head_scores_above_music(self):
+        talk = cf.score_row(self.row(title="Podcast interview: a long conversation"))
+        music = cf.score_row(self.row(title="Song official music video",
+                                      text=self.SONG, word_count=2000))
+        self.assertIsNotNone(talk)
+        self.assertIsNotNone(music)
+        self.assertGreater(talk["vsr_score"], music["vsr_score"])
+        self.assertTrue(any("podcast" in r or "interview" in r for r in talk["vsr_reasons"]))
+
+    def test_repetitive_transcript_penalized(self):
+        repetitive = cf.score_row(self.row(text=self.SONG, word_count=2000))
+        varied = cf.score_row(self.row())
+        self.assertLess(repetitive["vsr_score"], varied["vsr_score"])
+
+    def test_est_minutes_uses_word_count(self):
+        scored = cf.score_row(self.row(word_count=750))
+        self.assertEqual(scored["vsr_est_minutes"], 5.0)
+
+    def test_rank_is_deterministic(self):
+        rows = [self.row(video_id=f"v{i:02d}", title="interview") for i in range(10)]
+        rows.append(self.row(video_id="v00a", title="official music video"))
+        first = cf.rank_rows(rows, "en")
+        second = cf.rank_rows(list(reversed(rows)), "en")
+        self.assertEqual([r["video_id"] for r in first], [r["video_id"] for r in second])
+        self.assertEqual(first[0]["vsr_score"], max(r["vsr_score"] for r in first))
+
+    def test_min_score_and_limit(self):
+        rows = [self.row(video_id="good", title="podcast interview"),
+                self.row(video_id="bad", title="official music video", text=self.SONG,
+                         word_count=2000)]
+        ranked = cf.rank_rows(rows, "en", min_score=0.6)
+        self.assertEqual([r["video_id"] for r in ranked], ["good"])
+        self.assertEqual(len(cf.rank_rows(rows, "en", limit=1)), 1)
+
+    def test_resume_statuses(self):
+        work = Path(tempfile.mkdtemp())
+        try:
+            report = work / "fetch_report.jsonl"
+            report.write_text(
+                json.dumps({"video_id": "a", "status": "done"}) + "\n"
+                + json.dumps({"video_id": "b", "status": "failed"}) + "\n"
+                + json.dumps({"video_id": "c", "status": "skipped"}) + "\n")
+            statuses = yf.load_report_statuses(report)
+            self.assertEqual(statuses, {"a": "done", "b": "failed", "c": "skipped"})
+            self.assertEqual(yf.load_report_statuses(work / "missing.jsonl"), {})
+        finally:
+            shutil.rmtree(work)
 
 
 class HistoryExport(unittest.TestCase):
