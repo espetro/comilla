@@ -69,60 +69,74 @@ pub fn render_model_setup(
         .flex_1()
         .flex()
         .flex_col()
+        .min_h_0()
         .items_center()
         .text_center()
         .child(
             div()
-                .relative()
+                .id("model-setup-body")
+                .debug_selector(|| "model-setup-body".into())
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .w_full()
-                .h(px(154.0))
-                .rounded(px(22.0))
-                .overflow_hidden()
-                .mb(px(12.0))
-                .bg(rgb(if p.dark { GRAPHITE } else { LEMON }))
-                .child(dot_grid(!p.dark))
+                .flex()
+                .flex_col()
+                .items_center()
                 .child(
                     div()
                         .relative()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(comilla_mark(82.0, if p.dark { LEMON } else { VERMILION })),
-                ),
+                        .w_full()
+                        .h(px(154.0))
+                        .rounded(px(22.0))
+                        .overflow_hidden()
+                        .mb(px(12.0))
+                        .bg(rgb(if p.dark { GRAPHITE } else { LEMON }))
+                        .child(dot_grid(!p.dark))
+                        .child(
+                            div()
+                                .relative()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(comilla_mark(82.0, if p.dark { LEMON } else { VERMILION })),
+                        ),
+                )
+                .child(
+                    div()
+                        .mb(px(8.0))
+                        .text_size(px(24.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(setup.title()),
+                )
+                .child(
+                    div()
+                        .max_w(px(332.0))
+                        .text_size(px(14.0))
+                        .line_height(px(21.7))
+                        .text_color(p.text_alpha(0xd1))
+                        .child(SharedString::from(setup.detail().to_string())),
+                )
+                .when(!downloading, |el| {
+                    el.child(
+                        div()
+                            .id("model-terms")
+                            .mt(px(12.0))
+                            .text_size(px(13.0))
+                            .underline()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|_, _, _, cx| cx.open_url(MODEL_TERMS_URL)))
+                            .child("Model terms for research and private study"),
+                    )
+                })
+                .when(downloading, |el| el.child(progress)),
         )
-        .child(
-            div()
-                .mb(px(8.0))
-                .text_size(px(24.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(setup.title()),
-        )
-        .child(
-            div()
-                .max_w(px(332.0))
-                .text_size(px(14.0))
-                .line_height(px(21.7))
-                .text_color(p.text_alpha(0xd1))
-                .child(SharedString::from(setup.detail().to_string())),
-        )
-        .when(!downloading, |el| {
-            el.child(
-                div()
-                    .id("model-terms")
-                    .mt(px(12.0))
-                    .text_size(px(13.0))
-                    .underline()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(MODEL_TERMS_URL)))
-                    .child("Model terms for research and private study"),
-            )
-        })
-        .when(downloading, |el| el.child(progress))
-        .child(div().flex_1())
         .child(
             div()
                 .id("model-cta")
+                .debug_selector(|| "model-cta".into())
+                .flex_shrink_0()
                 .w_full()
                 .h(px(46.0))
                 .rounded(px(23.0))
@@ -145,6 +159,7 @@ pub fn render_model_setup(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .h(px(36.0))
                 .flex()
                 .items_center()

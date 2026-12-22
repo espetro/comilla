@@ -76,7 +76,8 @@ impl Render for HudView {
             }
         };
 
-        let avatar: AnyElement = if let Some(image) = preview.filter(|_| phase == Phase::Recording) {
+        let avatar: AnyElement = if let Some(image) = preview.filter(|_| phase == Phase::Recording)
+        {
             render_camera_preview(image, 36.0, 36.0, 18.0).into_any_element()
         } else if has_preview && phase == Phase::Recording {
             render_stub_camera_preview(36.0, 36.0, 18.0).into_any_element()
@@ -89,7 +90,14 @@ impl Render for HudView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().w(px(14.0)).h(px(14.0)).rounded_full().border_2().border_color(rgb(LEMON)))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgb(LEMON)),
+                )
                 .into_any_element()
         } else {
             div()

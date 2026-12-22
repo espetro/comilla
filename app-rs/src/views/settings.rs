@@ -2,17 +2,18 @@ use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, px, rgb, rgba,
+    AnyElement, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px, rgb,
 };
 
 use crate::platform::{self, PrivacyPane};
 use crate::services::hotkeys::{capture_shortcut, format_shortcut_label};
 use crate::state::DictationState;
 use crate::store::ShortcutPref;
-use crate::theme::{CORAL, Palette, SWITCH_GREEN, WHITE, palette};
+use crate::theme::{CORAL, Palette, SWITCH_GREEN, WHITE, icons, palette, ui_icon_rotated};
 use crate::views::dashboard::DashboardView;
+use crate::views::sheet::{sheet_backdrop, sheet_body, sheet_card, sheet_footer, sheet_header};
 
 pub struct SettingsDraft {
     pub advanced_open: bool,
@@ -149,7 +150,11 @@ pub fn render_settings_sheet(
                 .child(secondary_button(
                     p,
                     SharedString::from(format!("record-sc-{idx}")),
-                    if recording { "Press a key…" } else { "Record…" },
+                    if recording {
+                        "Press a key…"
+                    } else {
+                        "Record…"
+                    },
                     cx.listener(move |this, _, window, cx| {
                         if let Some(d) = this.settings_draft.as_mut() {
                             d.capture_message = None;
@@ -162,15 +167,19 @@ pub fn render_settings_sheet(
     }
 
     let advanced_content = if draft.advanced_open {
-        let mut model_sec = div()
-            .pt(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(section_heading(p, match active_lang {
-                crate::store::Language::English => "English model",
-                crate::store::Language::Spanish => "Spanish model",
-            }));
+        let mut model_sec =
+            div()
+                .pt(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(section_heading(
+                    p,
+                    match active_lang {
+                        crate::store::Language::English => "English model",
+                        crate::store::Language::Spanish => "Spanish model",
+                    },
+                ));
 
         if let Some(name) = &custom_name {
             model_sec = model_sec.child(
@@ -267,40 +276,25 @@ pub fn render_settings_sheet(
         None
     };
 
-    div()
-        .id("sheet-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(rgba(0x0000004d))
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(px(10.0))
+    sheet_backdrop("sheet-backdrop")
         .child(
-            div()
-                .id("settings-card")
-                .debug_selector(|| "settings-card".into())
+            sheet_card(p, "settings-card", 380.0)
                 .track_focus(&draft.focus)
                 .on_key_down(cx.listener(|this, event, _, cx| record_key(this, event, cx)))
-                .w(px(380.0))
-                .max_h(px(470.0))
-                .overflow_y_scroll()
-                .rounded(px(16.0))
-                .bg(rgb(p.sheet))
-                .border_1()
-                .border_color(p.tint(0x1f))
-                .shadow_lg()
-                .p(px(22.0))
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(
+                .child(sheet_header(
                     div()
                         .text_size(px(22.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(p.text))
                         .child("Settings"),
-                )
+                ))
+                .child(sheet_body(
+                    "settings-body",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .pb(px(8.0))
                 // Shortcuts
                 .child(
                     div()
@@ -526,6 +520,7 @@ pub fn render_settings_sheet(
                         .child(
                             div()
                                 .id("set-adv-toggle")
+                                .debug_selector(|| "set-adv-toggle".into())
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
@@ -536,20 +531,21 @@ pub fn render_settings_sheet(
                                     }
                                     cx.notify();
                                 }))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(p.muted))
-                                        .child(if draft.advanced_open { "▾" } else { "▸" }),
-                                )
+                                .child(ui_icon_rotated(
+                                    icons::CHEVRON_DOWN,
+                                    14.0,
+                                    p.muted,
+                                    if draft.advanced_open { 0.0 } else { -90.0 },
+                                ))
                                 .child(section_heading(p, "Advanced")),
                         )
                         .when_some(advanced_content, |el, content| el.child(content)),
-                )
-                // Footer
-                .child(
+                ),
+                ))
+                .child(sheet_footer(
+                    p,
+                    "settings-footer",
                     div()
-                        .pt(px(6.0))
                         .flex()
                         .justify_end()
                         .child(
@@ -574,7 +570,7 @@ pub fn render_settings_sheet(
                                 }))
                                 .child("Done"),
                         ),
-                ),
+                )),
         )
         .into_any_element()
 }
