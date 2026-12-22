@@ -25,6 +25,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +39,14 @@ from .suites import Suite, dataset_hash, load_reference_rows, sha256_file
 CLIP_SUFFIXES = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".gray")
 EVAL_SIDECAR_PREFIX = "COMILLA_EVAL "
 WINDOW_LENGTHS = ("37", "73", "151")
+# Opt-in latency bounds in a suite's ``thresholds``: ``max_window_latency_ms_37``
+# caps the candidate backend's mean window latency at T=37, and
+# ``max_compare_window_latency_ms_73`` caps the compare backend's. Without a
+# ``_<T>`` suffix the bound applies to every window length the backend
+# reported. Latency is machine-dependent, so these are per-suite opt-ins.
+WINDOW_LATENCY_THRESHOLD = re.compile(
+    r"^max_(compare_)?window_latency_ms(?:_(37|73|151))?$"
+)
 
 
 class BackendError(RuntimeError):
@@ -159,6 +168,51 @@ def argmax_agreement(candidate: tuple[int, ...] | None, reference: tuple[int, ..
     if not candidate or len(candidate) != len(reference):
         return None
     return sum(a == b for a, b in zip(candidate, reference)) / len(candidate)
+
+
+def _check_window_latency_thresholds(
+    suite: Suite, record: dict
+) -> tuple[dict[str, dict], list[str]]:
+    """Evaluate opt-in ``max_(compare_)?window_latency_ms[_<T>]`` thresholds.
+
+    Returns ``(evaluated, failures)``. ``evaluated`` maps each checked bound to
+    the observed mean so the record shows what the gate saw. A declared bound
+    whose window length the backend never reported is a failure: the suite
+    asked for a check the run could not perform.
+    """
+    evaluated: dict[str, dict] = {}
+    failures: list[str] = []
+    for key, bound in suite.thresholds.items():
+        match = WINDOW_LATENCY_THRESHOLD.match(key)
+        if not match:
+            continue
+        compare_side = match.group(1) is not None
+        only_length = match.group(2)
+        observed = record.get(
+            "compare_window_latency_ms" if compare_side else "window_latency_ms"
+        )
+        side = "compare backend " if compare_side else "backend "
+        if observed is None:
+            failures.append(f"{side}window latency was not reported for {key}")
+            continue
+        lengths = [only_length] if only_length else list(observed)
+        for length in lengths:
+            got = observed.get(length)
+            if got is None:
+                failures.append(
+                    f"{side}window latency T={length} was not reported for {key}"
+                )
+                continue
+            evaluated[f"{key}@T{length}"] = {
+                "bound_ms": bound,
+                "observed_ms": got,
+            }
+            if got > bound:
+                failures.append(
+                    f"{side}mean window latency T={length} is {got:.1f} ms, "
+                    f"above {key} {bound:.1f} ms"
+                )
+    return evaluated, failures
 
 
 def run_backend(backend, suite: Suite, clip: Path) -> tuple[str, float, Sidecar]:
@@ -554,6 +608,17 @@ def score_suite(
                     f"argmax agreement {got:.4f} is below min_argmax_agreement {need:.4f}"
                 )
         for item in extra_fail:
+            failures.append(item)
+            if verdict != "fail":
+                verdict = "fail"
+        latency_evaluated, latency_failures = _check_window_latency_thresholds(
+            suite, record
+        )
+        if latency_evaluated:
+            record["window_latency_thresholds"] = latency_evaluated
+            if verdict == "informational" and not latency_failures:
+                verdict = "pass"
+        for item in latency_failures:
             failures.append(item)
             if verdict != "fail":
                 verdict = "fail"

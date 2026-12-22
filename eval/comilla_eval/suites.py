@@ -19,6 +19,11 @@ Manifest fields
 ``references``    JSONL file with one ``{"id", "text"}`` row per clip.
 ``backend``       ``{"kind": "fixture"|"command", ...}``.
 ``thresholds``    ``{"max_wer": 0.4}`` style bounds for the gate verdict.
+                  Latency bounds are opt-in: ``max_window_latency_ms_37``
+                  caps the candidate backend's mean encode-window latency at
+                  T=37 and ``max_compare_window_latency_ms_73`` caps the
+                  compare backend's; drop the ``_<T>`` suffix to bound every
+                  reported window length. See ``docs/eval-plan.md``.
 ``normalization`` normalization version to use; defaults to the latest.
 """
 
