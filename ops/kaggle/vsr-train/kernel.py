@@ -33,7 +33,7 @@ KAGGLE_INPUT = Path("/kaggle/input/comilla-vsr")
 AUTO_AVSR_REPO = "https://github.com/mpc001/auto_avsr.git"
 AUTO_AVSR_PIN = "182b62837773ab01052d4ac21ef1d2203ea7d267"
 COMILLA_REPO = "https://github.com/espetro/comilla.git"
-COMILLA_REF = os.environ.get("COMILLA_REF", "plan/autonomous-roadmap")
+COMILLA_REF = os.environ.get("COMILLA_REF", "develop")
 BOOTSTRAP_LOG = "bootstrap.log"
 PILOT_OUT_NAME = "pilot_out"
 EXP_NAME = "vsr-pilot"
@@ -103,7 +103,12 @@ VENUE_PATCHES = (
 
 
 def repo_root() -> Path:
-    return Path(__file__).resolve().parents[3]
+    here = Path(__file__).resolve()
+    if len(here.parents) > 3:
+        return here.parents[3]
+    # On Kaggle the script is uploaded flat as /kaggle/src/script.py; the repo
+    # is cloned into WORKING by bootstrap_env instead.
+    return WORKING / "comilla"
 
 
 def mark(name: str, **fields) -> None:
