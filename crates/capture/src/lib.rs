@@ -8,6 +8,7 @@ pub mod camera_fmt;
 pub mod geometry;
 pub mod image;
 pub mod landmarks;
+pub mod mjpeg;
 pub mod resample;
 pub mod video;
 
