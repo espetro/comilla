@@ -143,6 +143,31 @@ Per video it calls `yt-dlp` three times with jittered sleeps: `-J` for duration 
 
 Requirements: `yt-dlp` on PATH, `ffmpeg`/`ffprobe`, and a JavaScript runtime for yt-dlp (`deno` or `node`; without one the extractor misses formats). No cookies, no auth, public videos only. The network path is not covered by tests; `test_vsr_data.py` covers caption parsing, window selection and the license/language gates offline. Rate limits are real — the spike saw HTTP 429 on a second-language probe — so keep `--sleep` on and abort rather than retry-storm. Videos are the caller's to delete after cropping; the pilot keeps them under `WORK_DIR` on the external volume.
 
+### Candidate pre-filter and bulk runs
+
+`candidate_filter.py` ranks YouTube-Commons rows for talking-head likelihood before any yt-dlp call. The corpus carries no duration or view counts, so it scores on `title`, `channel`, `text` and `word_count`: Creative Commons license and matching language fields are hard gates (same rules as the fetcher), then weighted keyword hits (podcast/interview/lecture/tutorial up, music/gameplay/film/compilation down), transcript features (pronoun density, punctuation, unique-word ratio against lyrics and repetitive speech) and a word_count duration proxy. Output rows gain `vsr_score`, `vsr_reasons` and `vsr_est_minutes`.
+
+```bash
+# score a shard of corpus rows (deterministic: score desc, then video_id)
+uv run tools/vsr_data/candidate_filter.py rows.jsonl ranked.jsonl --lang en --min-score 0.6
+
+# bulk fetch: same fetcher, bigger --max-videos, polite single-stream pacing
+uv run tools/vsr_data/youtube_fetch.py ranked.jsonl WORK_DIR --max-videos 300 \
+    --windows-per-video 1 --sleep 4 8
+```
+
+The filter cannot see faces or screencasts. On the 12-video pilot set its top scores were the usable clips, but a sports interview and a screencast tutorial still ranked mid-pack; expect the pilot's ~25% usable yield to improve, not reach certainty. Every manifest row keeps `channel_id`/`video_id`/`license` provenance fields unchanged.
+
+Bulk runs belong in a `coordinate` job, not a foreground shell:
+
+```bash
+coordinate enqueue --cwd /path/to/comilla --max-runtime 6h --max-attempts 2 -- \
+  uv run tools/vsr_data/youtube_fetch.py ranked.jsonl /Volumes/<vol>/comilla-yt-bulk \
+    --max-videos 300 --resume
+```
+
+`--resume` is the checkpoint: report and manifest rows are appended per video, so a killed or timed-out job loses at most the in-flight video; rerun the same command and it skips every `video_id` already in `WORK_DIR/fetch_report.jsonl` (`done`/`skipped` always, `failed` only with `--retry-failed`). `--dry-run` prints the pending plan without network. After the run, `crop_video.py WORK_DIR/manifest.jsonl OUT_DIR` is unchanged, and `WORK_DIR/fetch_report.jsonl` is the per-video outcome ledger for yield analysis.
+
 ## M4 history exports
 
 `export_history.py`, `History.export` and the GPUI shell (`app-rs/src/export.rs`) write a versioned bundle (`schema_version` 1):

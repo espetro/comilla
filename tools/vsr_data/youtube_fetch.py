@@ -12,6 +12,10 @@ transcription_language, original_language, channel_id, title, text. The network 
 hand on a pilot scale only; unit tests cover the parsing and selection logic offline.
 Sections land in WORK_DIR/videos and manifest rows in WORK_DIR/manifest.jsonl, which
 crop_video.py consumes unchanged. Temp videos are the caller's job to delete after cropping.
+
+Bulk mode: point candidates at candidate_filter.py output (extra vsr_* fields are
+ignored) and raise --max-videos. Report and manifest rows are appended per video, so an
+interrupted run resumes with --resume (optionally --retry-failed) instead of restarting.
 """
 
 from __future__ import annotations
@@ -308,16 +312,28 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
     return report
 
 
-def load_candidates(path: Path, limit: int) -> list[dict]:
+def load_candidates(path: Path, limit: int | None) -> list[dict]:
     rows = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.strip():
             row = json.loads(line)
             if row.get("video_id"):
                 rows.append(row)
-        if len(rows) >= limit:
+        if limit is not None and len(rows) >= limit:
             break
     return rows
+
+
+def load_report_statuses(path: Path) -> dict[str, str]:
+    """video_id -> status from an existing fetch_report.jsonl (resume support)."""
+    statuses: dict[str, str] = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                if row.get("video_id"):
+                    statuses[str(row["video_id"])] = str(row.get("status", ""))
+    return statuses
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -336,39 +352,70 @@ def main(argv: list[str] | None = None) -> int:
                         metavar=("MIN", "MAX"), help="jittered sleep range between yt-dlp calls")
     parser.add_argument("--allow-original-mismatch", action="store_true",
                         help="accept rows whose original_language differs from transcription_language")
+    parser.add_argument("--resume", action="store_true",
+                        help="continue an interrupted run: skip video_ids already in "
+                             "WORK_DIR/fetch_report.jsonl and append to its outputs")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="with --resume, reprocess videos whose last status was failed")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate rows and report what would be fetched; no network")
     args = parser.parse_args(argv)
 
     if not shutil.which("yt-dlp"):
         raise SystemExit("yt-dlp not on PATH")
-    rows = load_candidates(args.candidates, args.max_videos)
-    if not rows:
-        raise SystemExit("no candidate rows")
     work = args.work
+    manifest_path = work / "manifest.jsonl"
+    report_path = work / "fetch_report.jsonl"
+    has_output = manifest_path.exists() or report_path.exists()
+    if has_output and not args.resume:
+        raise SystemExit(f"{work} already has fetch output; pick a fresh work dir or pass --resume")
     if args.dry_run:
-        for row in rows:
-            print(json.dumps({"video_id": row.get("video_id"), "license_ok": license_ok(row),
+        done = load_report_statuses(report_path) if args.resume else {}
+        skip = {vid for vid, st in done.items()
+                if st in ("done", "skipped") or (st == "failed" and not args.retry_failed)}
+        for row in load_candidates(args.candidates, None):
+            vid = str(row.get("video_id", ""))
+            if vid in skip:
+                continue
+            print(json.dumps({"video_id": vid, "resumed": vid in done,
+                              "license_ok": license_ok(row),
                               "language_ok": language_ok(row, args.lang,
                                                          strict_original=not args.allow_original_mismatch)}))
         return 0
-    if (work / "manifest.jsonl").exists():
-        raise SystemExit(f"{work}/manifest.jsonl exists; pick a fresh work dir")
+    rows = load_candidates(args.candidates, None)
+    if not rows:
+        raise SystemExit("no candidate rows")
+    done = load_report_statuses(report_path) if args.resume else {}
+    skip = {vid for vid, st in done.items()
+            if st in ("done", "skipped") or (st == "failed" and not args.retry_failed)}
+    pending = [r for r in rows
+               if str(r.get("video_id", "")) not in skip][: args.max_videos]
+    if not pending:
+        print("nothing to fetch: every candidate already has a report row", file=sys.stderr)
+        return 0
     work.mkdir(parents=True, exist_ok=True)
     rng = random.Random()
-    reports, manifest_rows = [], []
-    for row in rows:
-        report = fetch_row(row, work, args, rng)
-        reports.append(report)
-        manifest_rows.extend(report.pop("manifest", []))
-        print(json.dumps({k: report[k] for k in ("video_id", "status", "clips") if k in report}),
-              file=sys.stderr)
-    (work / "manifest.jsonl").write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in manifest_rows), encoding="utf-8")
-    (work / "fetch_report.jsonl").write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in reports), encoding="utf-8")
-    print(f"{len(manifest_rows)} manifest rows, {len(reports)} videos -> {work}")
-    return 0 if manifest_rows else 1
+    new_rows = 0
+    # Reports and manifest rows are appended per video so an interrupted or
+    # killed run (a coordinate job hitting --max-runtime) loses at most the
+    # in-flight video; --resume picks up from fetch_report.jsonl.
+    with report_path.open("a", encoding="utf-8") as report_file, \
+            manifest_path.open("a", encoding="utf-8") as manifest_file:
+        for row in pending:
+            report = fetch_row(row, work, args, rng)
+            manifest_rows = report.pop("manifest", [])
+            report_file.write(json.dumps(report, ensure_ascii=False) + "\n")
+            report_file.flush()
+            for manifest_row in manifest_rows:
+                manifest_file.write(json.dumps(manifest_row, ensure_ascii=False) + "\n")
+            manifest_file.flush()
+            new_rows += len(manifest_rows)
+            print(json.dumps({k: report[k] for k in ("video_id", "status", "clips") if k in report}),
+                  file=sys.stderr)
+    prior = sum(1 for _ in manifest_path.open(encoding="utf-8")) - new_rows
+    total = prior + new_rows
+    print(f"{new_rows} new manifest rows ({total} total), {len(pending)} videos -> {work}")
+    return 0 if total else 1
 
 
 if __name__ == "__main__":
