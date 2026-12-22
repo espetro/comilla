@@ -145,6 +145,7 @@ The note goes here, in this section, with the date, what changed, which records 
 
 - 2026-12-23: the harness and the normalization version `v1` landed together, before any quality number existed.
 - 2026-12-22 (M1.4 wiring): command backends may emit a `COMILLA_EVAL` sidecar; `.gray` crops are accepted as clips; a reference row with empty `text` is kept out of corpus WER (latency/argmax probe) so insertions on unlabeled clips cannot inflate the number. Records from before this date have no `argmax_agreement` column and are not comparable on that check. `v1` text numbers are still comparable.
+- 2026-12-22 (labeled GRID set): new suite `vsr-eval-grid` (kind `runtime-parity`, provenance `accepted`). Same backends and thresholds as `onnx-mlx-parity`. Different clips, so its `dataset_hash` is not comparable with the two-clip smoke rows. Thresholds unchanged.
 
 ## How this connects to the rest of the repository
 
@@ -157,6 +158,6 @@ The note goes here, in this section, with the date, what changed, which records 
 ## Open items
 
 1. The threshold in `shipping-permissive-v1` is a placeholder. M3.5 sets it from a measured baseline on accepted data.
-2. The M1.4 sidecar columns landed with the compiled `decode --eval` / `lipread --eval` backends. A labeled LRS3/GRID held-out set is still missing; the current WER rests on one MultiVSR sample with a published transcript.
+2. The labeled GRID set landed 2026-12-22 (`eval/datasets/vsr-eval-grid/`, 40 clips, speakers 1/2/4/29, `dataset_hash` `a23c6632cdc94cbf80df9f20b44a15b4d019e00826160ff52bdd5d894fcfb6ae`). The original two-clip `onnx-mlx-parity` suite is unchanged. LRS3 is still not fetched (research-only, large).
 3. The M3.5 held-out set does not exist yet. It needs M3.1/M3.2 accepted material.
 4. The harness scores text. If a future suite needs audio scoring, that is a separate metric with its own version.
