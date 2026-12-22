@@ -1,0 +1,68 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:402px;height:493px;overflow:hidden}
+body{background:#faf9f7;color:#171616;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;display:flex;flex-direction:column;padding:0 16px 7px}
+.hdr{height:38px;display:flex;align-items:center;justify-content:center;position:relative;margin-bottom:6px}
+.hdr .t{font-size:14px;font-weight:600}
+.hdr .opt{position:absolute;right:0;width:28px;height:28px;display:flex;align-items:center;justify-content:center;color:#8e8e93}
+.vf{position:relative;height:208px;border-radius:22px;overflow:hidden;background:#171616}
+.dots{position:absolute;inset:0}
+.vfc{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center}
+.top{position:absolute;top:9px;left:16px;right:16px;height:24px;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:rgba(255,255,255,.84)}
+.top .sp{flex:1}
+.top .rec{display:flex;align-items:center;gap:6px}
+.rec i{width:7px;height:7px;border-radius:50%;background:#ff694f}
+.cam{margin-top:37px;width:142px;height:84px;border-radius:20px;overflow:hidden;position:relative;
+background:radial-gradient(ellipse at 50% 62%,#5a3b2e 0%,#3a2a24 45%,#241a17 100%);
+border:1px solid rgba(255,255,255,.18)}
+.cam .face{position:absolute;left:50%;top:18%;width:56px;height:56px;transform:translateX(-50%);border-radius:50%;
+background:radial-gradient(circle at 50% 40%,#8a6552 0%,#6e4f3e 60%,#573d30 100%)}
+.cam .mouth{position:absolute;left:50%;top:62%;width:26px;height:12px;transform:translateX(-50%);border-radius:50%;
+background:radial-gradient(ellipse at 50% 40%,#3a1f1c 0%,#241210 70%);box-shadow:inset 0 -2px 3px rgba(255,255,255,.08)}
+.live{margin-top:14px;font-size:17px;font-weight:500;color:#fff;text-align:center;line-height:1.35;max-width:360px;padding:0 12px}
+.live .d{color:rgba(255,255,255,.63)}
+.ctrl{padding:11px 6px 0;display:flex;flex-direction:column}
+.row{height:44px;display:flex;align-items:center;gap:10px;font-size:13px;font-weight:500}
+.row .ic{width:20px;display:flex;justify-content:center;color:#6b6b70}
+.row .val{margin-left:auto;color:#6b6b70;font-size:13px;font-weight:500;display:flex;align-items:center;gap:4px}
+.div{height:1px;background:rgba(0,0,0,.08);margin-left:30px}
+.row2{height:43px}
+.sw{width:30px;height:17px;border-radius:9px;background:#34c759;position:relative;flex:none}
+.sw i{position:absolute;top:2px;right:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.seg{display:flex;background:rgba(0,0,0,.06);border-radius:8px;padding:2px;margin-left:auto}
+.seg span{padding:3px 10px;font-size:12px;font-weight:500;border-radius:6px;color:#6b6b70}
+.seg span.on{background:#fff;color:#171616;box-shadow:0 1px 2px rgba(0,0,0,.12)}
+.act{padding:11px 6px 0;display:flex;gap:10px}
+.cancel{width:44px;height:44px;border-radius:50%;background:rgba(0,0,0,.05);display:flex;align-items:center;justify-content:center;color:#171616;flex:none}
+.pill{flex:1;height:46px;border-radius:23px;background:#ff694f;color:#fff;font-size:14px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:9px}
+.pill svg{width:12px;height:12px;fill:#fff}
+.ftr{height:34px;display:flex;align-items:center;justify-content:center;gap:6px;font-size:11px;font-weight:500;color:#6b6b70}
+.ic-svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+</style></head><body>
+<div class="hdr"><span class="t">Comilla</span><span class="opt"><svg class="ic-svg" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg></span></div>
+<div class="vf">
+  <div class="dots" id="dots"></div>
+  <div class="vfc">
+    <div class="top">
+      <span class="rec"><i></i>Typing in Notes</span><span class="sp"></span><span style="font-variant-numeric:tabular-nums">0:12</span>
+    </div>
+    <div class="cam"><div class="face"></div><div class="mouth"></div></div>
+    <div class="live">Meet me at the <span class="d">coffee shop on fifth</span> <span class="d">street</span> <span class="d">tomorrow</span> morning, okay?</div>
+  </div>
+</div>
+<div class="ctrl">
+  <div class="row"><span class="ic"><svg class="ic-svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span>Language<span class="seg"><span class="on">English</span><span>Spanish</span></span></div>
+  <div class="div"></div>
+  <div class="row row2"><span class="ic"><svg class="ic-svg" viewBox="0 0 24 24"><path d="M3 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v2c0 1 0 1 1 1z"/><path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v2c0 1 0 1 1 1z"/></svg></span>Saved phrases<span class="val">Off<svg class="ic-svg" viewBox="0 0 24 24" style="width:11px;height:11px"><path d="m9 18 6-6-6-6"/></svg></span></div>
+  <div class="div"></div>
+  <div class="row row2"><span class="ic"><svg class="ic-svg" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/></svg></span>Shortcuts<span class="val" style="gap:16px"><span style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:#171616">⌃P<span class="sw"><i></i></span></span><span style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:#171616">⌘P<span class="sw"><i></i></span></span></span></div>
+</div>
+<div class="act"><div class="cancel"><svg class="ic-svg" viewBox="0 0 24 24" style="width:15px;height:15px"><path d="M18 6 6 18M6 6l12 12"/></svg></div><div class="pill"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>Stop dictation</div></div>
+<div class="ftr"><svg class="ic-svg" viewBox="0 0 24 24" style="width:11px;height:11px"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>On this Mac only&nbsp;&nbsp;·&nbsp;&nbsp;No microphone</div>
+<script>
+const d=document.getElementById('dots'),f=document.createDocumentFragment();
+for(let c=-24;c<=24;c++)for(let r=-6;r<=6;r++){const rad=Math.hypot(c/23,r/6);if(rad>=1)continue;
+const a=(1-rad)*(Math.abs(c)<6?.08:.36);
+const e=document.createElement('div');e.style.cssText='position:absolute;left:'+(201+c*8-.75)+'px;top:'+(83.2+r*8-.75)+'px;width:1.5px;height:1.5px;border-radius:50%;background:#ffe885;opacity:'+a;
+f.appendChild(e)}d.appendChild(f);
+</script></body></html>
