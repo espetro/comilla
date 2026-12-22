@@ -87,7 +87,9 @@ Gate bounds for M1.4, as recorded in the roadmap:
 | Latency per window at T=37/73/151 | recorded per window, no bound fixed yet | backend reports latency; the harness records it |
 | No clip empty where the reference is not | hard failure | backend reports it |
 
-The suite is a manifest and plumbing today. Its contents need the M1.0 ONNX artifact and the M1.2 decoder, and the harness scores the compiled `lipread` binary, not a Python model (AGENTS.md rule 4).
+Wired 2026-12-22: the candidate is `eval/backends/onnx.py` → compiled `decode --eval` (ONNX-int8 CTC beam); the compare backend is `eval/backends/mlx.py` → compiled `lipread --eval` (MLX hybrid). Both consume the same `.gray` mouth crops. Argmax agreement and window latency come from a `COMILLA_EVAL` JSON sidecar on stderr. The harness scores those compiled binaries, not a Python model (AGENTS.md rule 4).
+
+Thresholds in `eval/suites/onnx-mlx-parity.json`, kept from this table: `max_wer_delta` 0.01 (one WER point) and `min_argmax_agreement` 0.95 (the INT8-vs-PyTorch speech-clip bound in `ops/onnx/regress.py`). Changing either needs a migration note.
 
 ### M3.5: permissive shipping gate
 
@@ -140,7 +142,8 @@ A migration note is required whenever a change would make two numbers incomparab
 
 The note goes here, in this section, with the date, what changed, which records are affected, and whether old and new numbers may be compared. It also goes to `docs/decisions.md`. Existing records are never edited to match a new definition.
 
-No migration notes yet: the harness and the normalization version `v1` landed together on 2026-12-23, before any quality number existed.
+- 2026-12-23: the harness and the normalization version `v1` landed together, before any quality number existed.
+- 2026-12-22 (M1.4 wiring): command backends may emit a `COMILLA_EVAL` sidecar; `.gray` crops are accepted as clips; a reference row with empty `text` is kept out of corpus WER (latency/argmax probe) so insertions on unlabeled clips cannot inflate the number. Records from before this date have no `argmax_agreement` column and are not comparable on that check. `v1` text numbers are still comparable.
 
 ## How this connects to the rest of the repository
 
@@ -153,6 +156,6 @@ No migration notes yet: the harness and the normalization version `v1` landed to
 ## Open items
 
 1. The threshold in `shipping-permissive-v1` is a placeholder. M3.5 sets it from a measured baseline on accepted data.
-2. The M1.4 argmax-agreement and latency columns are described but not yet produced by a backend. They arrive with M1.2.
+2. The M1.4 sidecar columns landed with the compiled `decode --eval` / `lipread --eval` backends. A labeled LRS3/GRID held-out set is still missing; the current WER rests on one MultiVSR sample with a published transcript.
 3. The M3.5 held-out set does not exist yet. It needs M3.1/M3.2 accepted material.
 4. The harness scores text. If a future suite needs audio scoring, that is a separate metric with its own version.

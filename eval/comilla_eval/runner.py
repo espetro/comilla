@@ -35,11 +35,27 @@ from .records import append_record as append_record_impl
 from .records import read_records as read_records_impl
 from .suites import Suite, dataset_hash, load_reference_rows, sha256_file
 
-CLIP_SUFFIXES = (".mp4", ".mov", ".webm", ".mkv", ".avi")
+CLIP_SUFFIXES = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".gray")
+EVAL_SIDECAR_PREFIX = "COMILLA_EVAL "
+WINDOW_LENGTHS = ("37", "73", "151")
 
 
 class BackendError(RuntimeError):
     """The backend failed on a clip."""
+
+
+@dataclass(frozen=True)
+class Sidecar:
+    """Optional extras a command backend may report on stderr.
+
+    One line starting with ``COMILLA_EVAL `` then a JSON object. Used by the
+    M1.4 parity gate for argmax agreement and per-window encode latency.
+    """
+
+    argmax: tuple[int, ...] | None = None
+    encode_ms: float | None = None
+    window_latency_ms: dict[str, float] | None = None
+    greedy_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +68,7 @@ class ClipResult:
     value: float
     counts: ErrorCounts
     latency_ms: float
+    sidecar: Sidecar = Sidecar()
 
 
 @dataclass(frozen=True)
@@ -68,6 +85,7 @@ class RunResult:
     verdict: str
     threshold: float | None
     failures: list[str]
+    record: dict | None = None
 
 
 def _now() -> str:
@@ -105,26 +123,65 @@ def _load_fixture_hypotheses(suite: Suite, backend) -> dict[str, str]:
     return rows
 
 
-def run_backend(backend, suite: Suite, clip: Path) -> tuple[str, float]:
-    """Return ``(hypothesis, latency_ms)`` for one clip.
+def parse_sidecar(stderr: str) -> Sidecar:
+    """Read the last ``COMILLA_EVAL`` JSON line from a backend's stderr."""
+    payload = None
+    for line in stderr.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(EVAL_SIDECAR_PREFIX):
+            payload = stripped[len(EVAL_SIDECAR_PREFIX) :]
+    if payload is None:
+        return Sidecar()
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise BackendError(f"COMILLA_EVAL sidecar is not JSON: {exc}") from exc
+    argmax = data.get("argmax")
+    windows = data.get("window_latency_ms")
+    return Sidecar(
+        argmax=tuple(int(x) for x in argmax) if isinstance(argmax, list) else None,
+        encode_ms=float(data["encode_ms"]) if "encode_ms" in data else None,
+        window_latency_ms=(
+            {str(k): float(v) for k, v in windows.items()}
+            if isinstance(windows, dict)
+            else None
+        ),
+        greedy_text=str(data["greedy_text"]) if "greedy_text" in data else None,
+    )
+
+
+def argmax_agreement(candidate: tuple[int, ...] | None, reference: tuple[int, ...] | None) -> float | None:
+    """Fraction of frames whose CTC argmax matches. None if either side is missing."""
+    if candidate is None or reference is None:
+        return None
+    if not candidate or len(candidate) != len(reference):
+        return None
+    return sum(a == b for a, b in zip(candidate, reference)) / len(candidate)
+
+
+def run_backend(backend, suite: Suite, clip: Path) -> tuple[str, float, Sidecar]:
+    """Return ``(hypothesis, latency_ms, sidecar)`` for one clip.
 
     ``backend`` is a :class:`comilla_eval.suites.Backend`; ``suite`` supplies
-    the fixture hypothesis file for fixture backends.
+    the fixture hypothesis file for fixture backends. An empty stdout is a
+    valid empty hypothesis (noise clips, failed recognition). A non-zero exit
+    is still a failure.
     """
     if backend.kind == "fixture":
         rows = _load_fixture_hypotheses(suite, backend)
         clip_id = _clip_id(clip)
         if clip_id not in rows:
             raise BackendError(f"no fixture hypothesis for clip {clip_id!r}")
-        return rows[clip_id], 0.0
+        return rows[clip_id], 0.0, Sidecar()
 
-    command = list(backend.command)
-    args = []
-    for a in backend.args:
-        a = a.replace("{clip}", str(clip))
-        if "{model}" in a:
-            a = a.replace("{model}", _model_path(backend, suite))
-        args.append(a)
+    command = [
+        _resolve_executable(_expand_token(part, backend, suite, clip), suite)
+        for part in backend.command
+    ]
+    args = [
+        _resolve_executable(_expand_token(a, backend, suite, clip), suite)
+        for a in backend.args
+    ]
     argv = command + args
     env = dict(os.environ)
     env.update(backend.env)
@@ -145,10 +202,10 @@ def run_backend(backend, suite: Suite, clip: Path) -> tuple[str, float]:
             f"backend {argv[0]!r} exited {completed.returncode} on {clip.name}: "
             f"{completed.stderr.strip()[:400]}"
         )
+    sidecar = parse_sidecar(completed.stderr)
     lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-    if not lines:
-        raise BackendError(f"backend {argv[0]!r} produced no hypothesis for {clip.name}")
-    return lines[-1], elapsed
+    hypothesis = lines[-1] if lines else ""
+    return hypothesis, elapsed, sidecar
 
 
 def _resolved_command(suite: Suite, backend) -> str:
@@ -160,15 +217,51 @@ def _resolved_command(suite: Suite, backend) -> str:
     """
     if backend.kind == "fixture":
         return f"fixture:{backend.hypotheses}"
-    parts = [str(part) for part in backend.command]
-    for arg in backend.args:
-        if "{model}" in arg:
-            try:
-                arg = arg.replace("{model}", _model_path(backend, suite))
-            except BackendError:
-                pass
-        parts.append(arg)
+    parts = []
+    for part in list(backend.command) + list(backend.args):
+        try:
+            part = _expand_token(part, backend, suite)
+        except BackendError:
+            pass
+        parts.append(part)
+    if parts:
+        parts[0] = _resolve_executable(parts[0], suite)
     return " ".join(parts)
+
+
+def _expand_token(token: str, backend, suite: Suite, clip: Path | None = None) -> str:
+    """Replace {clip}, {model} and {tokens} in a command or argument."""
+    if clip is not None:
+        token = token.replace("{clip}", str(clip))
+    if "{model}" in token:
+        token = token.replace("{model}", _env_path(backend, suite, "COMILLA_EVAL_MODEL_PATH"))
+    if "{tokens}" in token:
+        token = token.replace("{tokens}", _env_path(backend, suite, "COMILLA_EVAL_TOKENS_PATH"))
+    return os.path.expandvars(token)
+
+
+def _resolve_executable(exe: str, suite: Suite) -> str:
+    """Resolve a relative backend binary against the repository root."""
+    path = Path(exe)
+    if path.is_absolute():
+        return exe
+    repo = suite.path.resolve().parent.parent.parent
+    for candidate in (repo / exe, Path.cwd() / exe):
+        if candidate.exists():
+            return str(candidate)
+    return exe
+
+
+def _env_path(backend, suite: Suite, key: str) -> str:
+    declared = backend.env.get(key)
+    if not declared:
+        raise BackendError(
+            f"backend arguments use a path placeholder but {key} is not set in the manifest"
+        )
+    path = Path(declared)
+    if not path.is_absolute():
+        path = suite.path.parent / path
+    return str(path)
 
 
 def _model_path(backend, suite: Suite) -> str:
@@ -234,7 +327,7 @@ def score_suite(
     for clip in clips:
         clip_id = _clip_id(clip)
         try:
-            hypothesis, latency = run_backend(suite.backend, suite, clip)
+            hypothesis, latency, sidecar = run_backend(suite.backend, suite, clip)
         except BackendError as exc:
             failures.append(str(exc))
             continue
@@ -251,6 +344,7 @@ def score_suite(
                 value=value,
                 counts=counts,
                 latency_ms=latency,
+                sidecar=sidecar,
             )
         )
 
@@ -259,7 +353,8 @@ def score_suite(
             f"suite {suite.id!r}: no clip produced a hypothesis. " + "; ".join(failures[:3])
         )
 
-    counts = aggregate([r.counts for r in results])
+    scored = [r for r in results if r.counts.reference_units > 0]
+    counts = aggregate([r.counts for r in scored]) if scored else aggregate([r.counts for r in results])
     value = counts.rate
 
     # Parity mode: the suite also names a reference backend. The metric is the
@@ -267,12 +362,12 @@ def score_suite(
     # one, so the gate asks "is the candidate as good as the reference".
     compare_counts: ErrorCounts | None = None
     compare_value: float | None = None
+    compare_results: list[ClipResult] = []
     if suite.compare is not None:
-        compare_results: list[ClipResult] = []
         for clip in clips:
             clip_id = _clip_id(clip)
             try:
-                hypothesis, _latency = run_backend(suite.compare, suite, clip)
+                hypothesis, latency, sidecar = run_backend(suite.compare, suite, clip)
             except BackendError as exc:
                 failures.append(str(exc))
                 continue
@@ -288,7 +383,8 @@ def score_suite(
                     metric=base_metric,
                     value=counts_one.rate,
                     counts=counts_one,
-                    latency_ms=0.0,
+                    latency_ms=latency,
+                    sidecar=sidecar,
                 )
             )
         if not compare_results:
@@ -296,9 +392,23 @@ def score_suite(
                 f"suite {suite.id!r}: the comparison backend produced no hypothesis. "
                 + "; ".join(failures[:3])
             )
-        compare_counts = aggregate([r.counts for r in compare_results])
+        compare_scored = [r for r in compare_results if r.counts.reference_units > 0]
+        compare_counts = aggregate(
+            [r.counts for r in compare_scored] if compare_scored else [r.counts for r in compare_results]
+        )
         compare_value = compare_counts.rate
         value = value - compare_value
+
+        by_id = {r.clip_id: r for r in compare_results}
+        for candidate in results:
+            reference_clip = by_id.get(candidate.clip_id)
+            if reference_clip is None:
+                continue
+            if reference_clip.hypothesis.strip() and not candidate.hypothesis.strip():
+                failures.append(
+                    f"{candidate.clip_id}: candidate hypothesis is empty where the "
+                    "reference runtime produced text"
+                )
 
     metric = f"{base_metric}_delta" if suite.compare is not None else base_metric
 
@@ -312,8 +422,6 @@ def score_suite(
         elif f"min_{metric}" in suite.thresholds:
             threshold = suite.thresholds[f"min_{metric}"]
             verdict = "pass" if value >= threshold else "fail"
-    if failures:
-        verdict = "fail"
 
     dhash = dataset_hash([r.path for r in results], suite.references)
     mhash = _model_hash(suite.backend, suite)
@@ -345,11 +453,108 @@ def score_suite(
     if latencies:
         record["latency_ms_mean"] = round(sum(latencies) / len(latencies), 3)
         record["latency_ms_max"] = round(max(latencies), 3)
+    encode_times = [r.sidecar.encode_ms for r in results if r.sidecar.encode_ms is not None]
+    if encode_times:
+        record["encode_ms_mean"] = round(sum(encode_times) / len(encode_times), 3)
+        record["encode_ms_max"] = round(max(encode_times), 3)
+    window_means: dict[str, float] = {}
+    for length in WINDOW_LENGTHS:
+        samples = [
+            r.sidecar.window_latency_ms[length]
+            for r in results
+            if r.sidecar.window_latency_ms and length in r.sidecar.window_latency_ms
+        ]
+        if samples:
+            window_means[length] = round(sum(samples) / len(samples), 3)
+    if window_means:
+        record["window_latency_ms"] = window_means
     if compare_counts is not None:
         record["compare_command"] = compare_command
         record["compare_model_hash"] = _model_hash(suite.compare, suite)
         record["compare_value"] = round(compare_value or 0.0, 6)
         record["compare_reference_units"] = compare_counts.reference_units
+        compare_windows: dict[str, float] = {}
+        for length in WINDOW_LENGTHS:
+            samples = [
+                r.sidecar.window_latency_ms[length]
+                for r in compare_results
+                if r.sidecar.window_latency_ms and length in r.sidecar.window_latency_ms
+            ]
+            if samples:
+                compare_windows[length] = round(sum(samples) / len(samples), 3)
+        if compare_windows:
+            record["compare_window_latency_ms"] = compare_windows
+        agreements = []
+        length_mismatches = []
+        by_id = {r.clip_id: r for r in compare_results}
+        for candidate in results:
+            reference_clip = by_id.get(candidate.clip_id)
+            if reference_clip is None:
+                continue
+            left, right = candidate.sidecar.argmax, reference_clip.sidecar.argmax
+            if left is None or right is None:
+                continue
+            if len(left) != len(right):
+                length_mismatches.append(candidate.clip_id)
+                continue
+            match = argmax_agreement(left, right)
+            if match is not None:
+                agreements.append(match)
+        if length_mismatches:
+            failures.append(
+                "argmax length mismatch on " + ", ".join(length_mismatches)
+            )
+        if agreements:
+            record["argmax_agreement"] = round(sum(agreements) / len(agreements), 6)
+            record["argmax_clips"] = len(agreements)
+        greedy_pairs = []
+        for candidate in results:
+            reference_clip = by_id.get(candidate.clip_id)
+            if (
+                reference_clip is None
+                or candidate.sidecar.greedy_text is None
+                or reference_clip.sidecar.greedy_text is None
+                or candidate.counts.reference_units == 0
+            ):
+                continue
+            greedy_pairs.append((candidate, reference_clip))
+        if greedy_pairs:
+            cand_g = aggregate(
+                [
+                    error_rate(c.reference, c.sidecar.greedy_text or "", suite.lang, version)[2]
+                    for c, _ in greedy_pairs
+                ]
+            )
+            ref_g = aggregate(
+                [
+                    error_rate(c.reference, r.sidecar.greedy_text or "", suite.lang, version)[2]
+                    for c, r in greedy_pairs
+                ]
+            )
+            record["greedy_wer"] = round(cand_g.rate, 6)
+            record["compare_greedy_wer"] = round(ref_g.rate, 6)
+            record["greedy_wer_delta"] = round(cand_g.rate - ref_g.rate, 6)
+
+    if suite.thresholds:
+        extra_fail = []
+        if "min_argmax_agreement" in suite.thresholds:
+            got = record.get("argmax_agreement")
+            need = suite.thresholds["min_argmax_agreement"]
+            record["argmax_agreement_threshold"] = need
+            if got is None:
+                extra_fail.append("argmax agreement was not reported")
+            elif got < need:
+                extra_fail.append(
+                    f"argmax agreement {got:.4f} is below min_argmax_agreement {need:.4f}"
+                )
+        for item in extra_fail:
+            failures.append(item)
+            if verdict != "fail":
+                verdict = "fail"
+    if failures:
+        verdict = "fail"
+    record["verdict"] = verdict
+    record["clips_failed"] = len(failures)
 
     if not dry_run:
         append_record(results_path, record)
@@ -367,6 +572,7 @@ def score_suite(
         verdict=verdict,
         threshold=threshold,
         failures=failures,
+        record=record,
     )
 
 

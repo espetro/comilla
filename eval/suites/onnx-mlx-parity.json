@@ -4,7 +4,7 @@
   "kind": "runtime-parity",
   "provenance": {
     "status": "research-only",
-    "register": "docs/provenance-register.md#checkpoints-and-model-artifacts"
+    "register": "docs/provenance-register.md#evaluation-assets"
   },
   "lang": "en",
   "metric": "wer",
@@ -12,22 +12,23 @@
   "references": "../datasets/onnx-parity/references.jsonl",
   "backend": {
     "kind": "command",
-    "command": [".build/lipread"],
-    "args": ["--onnx", "--model", "{model}", "{clip}"],
+    "command": ["python3", "eval/backends/onnx.py"],
+    "args": ["{clip}"],
     "env": {
-      "COMILLA_EVAL_MODEL_PATH": "models/lipread.onnx"
+      "COMILLA_EVAL_MODEL_PATH": "../datasets/onnx-parity/models/encoder_ctc.int8.onnx"
     }
   },
   "compare": {
     "kind": "command",
-    "command": [".build/lipread"],
-    "args": ["--mlx", "--model", "{model}", "{clip}"],
+    "command": ["python3", "eval/backends/mlx.py"],
+    "args": ["{clip}"],
     "env": {
-      "COMILLA_EVAL_MODEL_PATH": "models/lipread.mlx"
+      "COMILLA_EVAL_MODEL_PATH": "../datasets/onnx-parity/models/en.safetensors"
     }
   },
   "thresholds": {
-    "max_wer_delta": 0.01
+    "max_wer_delta": 0.01,
+    "min_argmax_agreement": 0.95
   },
-  "notes": "Placeholder manifest for the M1.4 parity gate. Contents are NOT built yet: the fixed eval set needs the M1.0 ONNX artifact and the M1.2 decoder before any clip can be scored here. The metric is the WER difference between the ONNX-int8 backend and the MLX reference backend, so the gate asks 'is the quantized runtime as accurate as the reference'. The full M1.4 gate also requires argmax agreement and per-window latency at T=37/73/151; those are recorded by the backend as extra columns when M1.2 lands, and the harness contract for them is described in docs/eval-plan.md."
+  "notes": "M1.4 runtime-parity gate. Candidate is ONNX-int8 CTC beam (crates/decode); compare is the MLX hybrid helper (lipread --eval). Clips are 88x88 grayscale mouth crops, not raw video, so capture is out of the comparison. max_wer_delta 0.01 is one WER point (eval-plan.md). min_argmax_agreement 0.95 matches the INT8-vs-PyTorch speech-clip bound in ops/onnx/regress.py. Empty reference rows (face) are latency/argmax probes and do not enter corpus WER. All checkpoints here are research-only LRS2/LRS3/VoxCeleb2/AVSpeech derivatives. Populate clips and model symlinks with eval/datasets/onnx-parity/prepare.sh. A passing fixture-smoke run is not this gate."
 }

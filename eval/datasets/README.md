@@ -21,6 +21,6 @@ The suite manifest points at these paths. `clips_dir` and `references` in a mani
 
 ## What is here today
 
-Nothing yet. The manifests for `research-reference-en`, `onnx-mlx-parity` and `shipping-permissive-v1` name directories that do not exist yet, because their contents need M3.1/M3.2 accepted material and the M1.0 ONNX artifact. The harness reports a missing clips directory clearly when they are run.
+`onnx-mlx-parity` has a prepare script and references. Clips and model symlinks stay local (`eval/datasets/onnx-parity/prepare.sh`). `research-reference-en` and `shipping-permissive-v1` still name directories that do not exist, because they need M3.1/M3.2 accepted material.
 
-The only material that ships is the tiny synthetic set under `eval/fixtures/`, which is what makes an offline dry run possible.
+The only video that ships in git is the tiny synthetic set under `eval/fixtures/`, which is what makes an offline dry run possible.
