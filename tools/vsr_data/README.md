@@ -112,7 +112,7 @@ The command never changes the history file, refuses if `DIR` already exists, and
 
 **No exported row is trainable today.** History stores no video, by design. Every entry is flagged `no_crops`. `labels/train.csv` is written in the auto_avsr layout so a later crop step can fill it, and it has zero rows until that exists. Filling `video_path` needs a separate video capture feature with its own opt-in consent, which is not in this tool. The converter would reject these rows twice over: no video, and the register row is still `candidate`.
 
-`label_source` matters. `model_output` means nobody checked the text: it is output from the current research-only model, and must not be used as a training label for a permissive model. `user_corrected` means the user edited the held words. Review cannot edit text yet, so expect every row to say `model_output`. Even a corrected row is only checked where the user changed something.
+`label_source` matters. `model_output` means nobody checked the text: it is output from the current research-only model, and must not be used as a training label for a permissive model. `user_corrected` means the user edited the held words in review before insert. Even a corrected row is only checked where the user changed something. AX cannot see edits made in the destination field after insertion.
 
 ## Licences
 

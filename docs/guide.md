@@ -68,10 +68,11 @@ From the Comilla window, click **Start dictation**. Click the destination field.
 If focus changes, Comilla stops typing. It also checks the cursor in standard fields. Some editors do not support direct typing. Password fields and secure keyboard input block insertion.
 
 1. Stop dictation. Keep the untyped text in Comilla.
-2. Click the destination field. Click **Insert** in the floating bar. You can also choose **Insert in a field…** from the menu bar.
-3. If you start from the Comilla window, choose **Insert in a field…** first. Then click the field and **Insert** in the floating bar. Only the remaining words go into that field.
+2. You can edit the words in the Comilla window before they go into the field.
+3. Click the destination field. Click **Insert** in the floating bar. You can also choose **Insert in a field…** from the menu bar.
+4. If you start from the Comilla window, choose **Insert in a field…** first. Then click the field and **Insert** in the floating bar. Only the remaining words go into that field.
 
-Click **×** to discard pending words. Text that already reached the field stays there. The app ends a session after two minutes. It cancels if the camera disconnects or it cannot see a face for 12 seconds.
+Click **Clear** to discard words that have not been typed. Text that already reached the field stays there. Click **×** while recording to cancel. The app ends a session after two minutes. It cancels if the camera disconnects or it cannot see a face for 12 seconds.
 
 ## Saved phrases
 
