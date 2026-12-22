@@ -16,7 +16,7 @@ artifact under the directory given by ``PILOT_ARTIFACT_DIR`` (or
 ``--allow-cpu`` exists only for the local Apple Silicon smoke and prints
 a loud warning. CPU smoke policy: tiny model, seconds, stdlib only.
 Silent CPU fallback is a documented failure mode. Single GPU only, no DDP.
-This is not the auto_avsr training recipe; that lands after M3.1/M3.2.
+This is not the auto_avsr training recipe; that lives in `ops/kaggle/vsr-train/` and runs after this pilot on Kaggle.
 """
 
 from __future__ import annotations

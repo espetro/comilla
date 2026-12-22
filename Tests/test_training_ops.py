@@ -232,10 +232,150 @@ class KernelTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         plan = json.loads(result.stdout)
-        self.assertIn("train_stub", plan)
-        self.assertEqual(plan["train_stub"][1], "train.py")
+        self.assertNotIn("train_stub", plan)
+        self.assertEqual(plan["train_argv"][1], "train.py")
+        self.assertIn("--max-epochs", plan["train_argv"])
+        self.assertEqual(plan["train_argv"][plan["train_argv"].index("--max-epochs") + 1], "1")
+        self.assertEqual(plan["train_argv"][plan["train_argv"].index("--gpus") + 1], "1")
+        self.assertEqual(plan["train_argv"][plan["train_argv"].index("--lr") + 1], "0.0002")
         self.assertTrue(plan["hf_push"]["dry_run"])
         self.assertIn("pilot", plan)
+        self.assertFalse(plan["tokenizer"]["upstream_train_py_tokenizer_cli"])
+        self.assertIn(plan["tokenizer"]["action"], ("block", "train_from_transcripts", "install_shipped"))
+        self.assertFalse(plan["kaggle_submission"]["executed"])
+        self.assertIn("kaggle kernels push -p ops/kaggle/vsr-train", plan["kaggle_submission"]["commands"])
+        self.assertIn("10 GPU h/week", plan["kaggle_submission"]["quota"])
+        self.assertIn("T4 16 GB", plan["kaggle_submission"]["only_a_real_kaggle_run_can_verify"][0])
+        source = (ROOT / "ops/kaggle/vsr-train/kernel.py").read_text()
+        self.assertNotIn("kernels.push", source)
+        self.assertNotIn('["kaggle"', source)
+        self.assertNotIn("'kaggle'", source)
+
+
+class VsrTrainRecipeTests(unittest.TestCase):
+    def setUp(self):
+        self.kernel = _load(ROOT / "ops/kaggle/vsr-train/kernel.py", "vsr_train_kernel")
+
+    def test_discover_label_files_prefers_split_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            labels = Path(tmp) / "labels"
+            labels.mkdir()
+            (labels / "comilla_train_transcript_lengths_seg16s.csv").write_text("x\n")
+            (labels / "comilla_val_transcript_lengths_seg16s.csv").write_text("x\n")
+            (labels / "comilla_test_transcript_lengths_seg16s.csv").write_text("x\n")
+            found = self.kernel.discover_label_files(Path(tmp))
+            self.assertEqual(found["train"], "comilla_train_transcript_lengths_seg16s.csv")
+            self.assertEqual(found["val"], "comilla_val_transcript_lengths_seg16s.csv")
+            self.assertEqual(found["test"], "comilla_test_transcript_lengths_seg16s.csv")
+
+    def test_val_falls_back_to_train_when_only_train_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            labels = Path(tmp) / "labels"
+            labels.mkdir()
+            (labels / "grid_train_transcript_lengths_seg16s.csv").write_text("x\n")
+            found = self.kernel.discover_label_files(Path(tmp))
+            self.assertEqual(found["val"], found["train"])
+            self.assertEqual(found["test"], found["train"])
+
+    def test_longest_clip_frames_reads_input_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            labels = Path(tmp) / "labels"
+            labels.mkdir()
+            name = "comilla_train_transcript_lengths_seg16s.csv"
+            (labels / name).write_text(
+                "comilla,comilla_video_seg16s/a.mp4,40,1 2\n"
+                "comilla,comilla_video_seg16s/b.mp4,400,1 2 3\n"
+            )
+            self.assertEqual(self.kernel.longest_clip_frames(Path(tmp), name), 400)
+
+    def test_tokenizer_plan_blocks_without_our_vocab_or_transcripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = self.kernel.tokenizer_plan(Path(tmp))
+            self.assertEqual(plan["action"], "block")
+            self.assertIn(self.kernel.UPSTREAM_SPM_MD5, plan["detail"])
+
+    def test_tokenizer_plan_trains_from_transcripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = Path(tmp) / "comilla" / "comilla_text_seg16s"
+            text.mkdir(parents=True)
+            (text / "clip.txt").write_text("HELLO\n")
+            plan = self.kernel.tokenizer_plan(Path(tmp))
+            self.assertEqual(plan["action"], "train_from_transcripts")
+
+    def test_find_our_spm_skips_upstream_md5(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "labels").mkdir()
+            model = root / "labels" / "unigram5000.model"
+            units = root / "labels" / "unigram5000_units.txt"
+            model.write_bytes(b"not-the-upstream-model")
+            units.write_text("<unk> 1\n")
+            found = self.kernel.find_our_spm(root)
+            self.assertEqual(found, (model, units))
+
+    def test_venue_patches_apply_to_pinned_snippets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fork = Path(tmp)
+            (fork / "datamodule").mkdir()
+            (fork / "train.py").write_text(
+                "from pytorch_lightning.loggers import WandbLogger\n"
+                "def get_trainer(args):\n"
+                '        logger=WandbLogger(name=args.exp_name, project="auto_avsr_lipreader", group=args.group_name),\n'
+                "        gradient_clip_val=10.0,\n"
+                '    args.slurm_job_id = os.environ["SLURM_JOB_ID"]\n'
+                "    trainer.fit(model=modelmodule, datamodule=datamodule, ckpt_path=args.ckpt_path)\n"
+                "    ensemble(args)\n"
+            )
+            (fork / "datamodule" / "data_module.py").write_text(
+                "class DataModule:\n"
+                "    def __init__(\n"
+                "        num_workers=10,\n"
+                "    ):\n"
+                "        pass\n"
+            )
+            applied = self.kernel.apply_venue_patches(fork)
+            self.assertEqual(len(applied), 5)
+            text = (fork / "train.py").read_text()
+            self.assertNotIn("WandbLogger", text)
+            self.assertIn('precision="16-mixed"', text)
+            self.assertIn("ensemble skipped", text)
+
+    def test_bind_data_root_copies_labels_and_links_datasets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dest = Path(tmp) / "dest"
+            (src / "labels").mkdir(parents=True)
+            (src / "comilla" / "comilla_video_seg16s").mkdir(parents=True)
+            (src / "labels" / "comilla_train_transcript_lengths_seg16s.csv").write_text(
+                "comilla,comilla_video_seg16s/a.mp4,8,1 2\n"
+            )
+            (src / "comilla" / "comilla_video_seg16s" / "a.mp4").write_bytes(b"mp4")
+            bound = self.kernel.bind_data_root(src, dest)
+            label = bound / "labels" / "comilla_train_transcript_lengths_seg16s.csv"
+            media = bound / "comilla" / "comilla_video_seg16s" / "a.mp4"
+            self.assertTrue(label.is_file())
+            self.assertTrue(media.is_file())
+            label.write_text("rewritten\n")
+            original = src / "labels" / "comilla_train_transcript_lengths_seg16s.csv"
+            self.assertEqual(original.read_text(), "comilla,comilla_video_seg16s/a.mp4,8,1 2\n")
+
+    def test_train_argv_is_pilot_scale_video(self):
+        argv = self.kernel.train_argv(
+            "python",
+            Path("/kaggle/working/data_root"),
+            Path("/kaggle/working/exp"),
+            {
+                "train": "comilla_train_transcript_lengths_seg16s.csv",
+                "val": "comilla_val_transcript_lengths_seg16s.csv",
+                "test": "comilla_test_transcript_lengths_seg16s.csv",
+            },
+            400,
+        )
+        self.assertEqual(argv[1], "train.py")
+        joined = " ".join(argv)
+        self.assertIn("--modality video", joined)
+        self.assertIn("--num-nodes 1", joined)
+        self.assertNotIn("--pretrained-model-path", joined)
 
 
 class PilotProcessTests(unittest.TestCase):

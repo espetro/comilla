@@ -2,7 +2,7 @@
 
 2026-12-22. `training/pilot.py` is the measured VSR training pilot referenced by `ops/hf_jobs/submit.py` and the Kaggle kernels. It exists to measure the venue, not to train: steps/s, peak VRAM, crop throughput, checkpoint write time, and a kill-and-resume drill. Companion: `docs/autonomy-policy.md` (compute caps) and `docs/decisions.md`.
 
-This is plumbing for M3.4. The auto_avsr `train.py` recipe and configs land after M3.1/M3.2 accept data. The stub backend is a tiny stdlib stand-in so the local Apple Silicon smoke has no torch or CUDA torch install.
+This is the venue-measurement step that must run before auto_avsr `train.py`. The Kaggle kernel (`ops/kaggle/vsr-train/`) now invokes `train.py` after this pilot, at 1 epoch / `max-frames` 400 / `lr=0.0002`, with our SentencePiece vocab over the hardcoded `unigram5000` filenames. The stub backend here is still a tiny stdlib stand-in so the local Apple Silicon smoke has no torch or CUDA torch install. Recipe: `ops/kaggle/vsr-train/README.md`.
 
 ## Running it
 
@@ -69,13 +69,13 @@ Only rows that already have an `accepted` provenance status may enter a real run
 
 Real: the operational envelope (environment probe, GPU assertion, dtype policy, per-step structured logging, atomic rolling checkpoints, automatic resume, the kill drill with continuity verification, wall-clock budget, exit codes, artifact layout, crop-tree validation and throughput).
 
-Stubbed: the model (tiny stdlib stand-in in `training/tiny.py`), the auto_avsr `train.py` invocation (printed by the Kaggle kernel, not executed), and any recipe/config YAML. Those wait on M3.1/M3.2.
+Stubbed: the model inside this module (tiny stdlib stand-in in `training/tiny.py`). The auto_avsr `train.py` recipe lives in `ops/kaggle/vsr-train/kernel.py` and runs only on Kaggle after this pilot succeeds. Upstream has no YAML config; flags are argparse. Vocab is not the clone's LRS3 `unigram5000`. A real GPU fit, VRAM at 250M / `max-frames` 400, and one-epoch wall clock are Kaggle-only.
 
 `torch` is not a declared dependency of this package. Venues install CUDA torch from their image. This Mac must not get a CUDA torch install. The CPU smoke runs on the stdlib so `python -m unittest discover -s Tests` stays torch-free.
 
 ## Kaggle kernel
 
-`ops/kaggle/vsr-train/` is the batch kernel skeleton. `ops/kaggle/gpu-probe/` is the GPU inventory kernel. Packaging only; pushing is a manual, user-confirmed step. Local:
+`ops/kaggle/vsr-train/` is the batch kernel that measures with this module and then runs `train.py`. `ops/kaggle/gpu-probe/` is the GPU inventory kernel. Packaging only; pushing is a manual, user-confirmed step. Local:
 
 ```bash
 python ops/kaggle/gpu-probe/kernel.py --dry-run
@@ -83,4 +83,4 @@ python ops/kaggle/vsr-train/kernel.py --dry-run
 python ops/kaggle/vsr-train/kernel.py --local-smoke
 ```
 
-Stdout on Kaggle is a JSONL `.log` stream, so every measurement is a file under `/kaggle/working`. The kernel copies `train_log.jsonl`, `pilot_report.json`, checkpoints and `run_summary.json` there, then prints an HF push plan (dry-run unless a token is present and `--push` is set; upload itself is still refused in this plumbing).
+Stdout on Kaggle is a JSONL `.log` stream, so every measurement is a file under `/kaggle/working`. The kernel copies `train_log.jsonl`, `pilot_report.json`, checkpoints, `last.ckpt` if `train.py` wrote one, and `run_summary.json` there, then prints an HF push plan (dry-run unless a token is present and `--push` is set; upload itself is still refused).
