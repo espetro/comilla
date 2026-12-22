@@ -91,6 +91,25 @@ pub fn mac() -> CapturedInserter<comilla_insert::MacInserter> {
     })
 }
 
+#[cfg(target_os = "windows")]
+pub fn windows() -> CapturedInserter<comilla_insert::WindowsInserter> {
+    CapturedInserter::new(comilla_insert::WindowsInserter::new(), windows_frontmost)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_frontmost() -> Option<(i32, Option<String>)> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    let mut pid = 0u32;
+    // SAFETY: a null window handle is allowed and leaves `pid` at zero; `pid`
+    // outlives the call.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    i32::try_from(pid)
+        .ok()
+        .filter(|&pid| pid != 0)
+        .map(|pid| (pid, None))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -174,5 +193,11 @@ mod tests {
             Some((i32::try_from(std::process::id()).unwrap(), None))
         });
         assert_eq!(inserter.insert_text("a"), InsertOutcome::NoField);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_frontmost_is_callable() {
+        let _ = super::windows_frontmost();
     }
 }

@@ -45,6 +45,9 @@ objc2-foundation = { version = "0.3", features = [
     "NSURL",
 ] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_UI_WindowsAndMessaging"] }
+
 # Image sampling and beam search are far too slow unoptimized.
 [profile.dev.package.comilla-capture]
 opt-level = 2

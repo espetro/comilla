@@ -27,7 +27,18 @@ pub fn state(store: LocalStore, models: OnnxModels) -> DictationState {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Camera (nokhwa) + ONNX + UIA. Linux stays on stubs until AT-SPI exists.
+#[cfg(target_os = "windows")]
+pub fn state(store: LocalStore, models: OnnxModels) -> DictationState {
+    DictationState::with_backends(
+        store,
+        Box::new(capture::camera()),
+        Box::new(recognizer::onnx(models)),
+        Box::new(inserter::windows()),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn state(store: LocalStore, _: OnnxModels) -> DictationState {
     DictationState::new(store)
 }
