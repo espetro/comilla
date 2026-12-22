@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use gpui_kit::RenderImage;
 
+use crate::live_words::LiveWords;
 use crate::backends::{
     CameraAccess, CaptureSource, DownloadEvent, InsertOutcome, ModelDownloader, PreviewFrame, Recognizer,
     StubCaptureSource, StubModelDownloader, StubRecognizer, StubTextInserter, TextInserter, Transcript,
@@ -97,6 +98,10 @@ pub struct DictationState {
     pub transcript: String,
     pub draft: String,
     pub pending: String,
+    /// What has been typed of the utterance being read.
+    live: LiveWords,
+    /// An insert failed, so the captured field gets nothing more.
+    typing_stopped: bool,
     pub destination: Option<String>,
     pub preview_only: bool,
     pub has_preview_frame: bool,
@@ -163,6 +168,8 @@ impl DictationState {
             transcript: String::new(),
             draft: String::new(),
             pending: String::new(),
+            live: LiveWords::default(),
+            typing_stopped: false,
             destination: None,
             preview_only: false,
             has_preview_frame: false,
@@ -598,9 +605,12 @@ impl DictationState {
                 if let Some(error) = self.pump_capture() {
                     self.stop_camera();
                     self.recognizer.cancel();
+                    self.inserter.release();
+                    self.draft.clear();
                     self.phase = Phase::Problem(error);
                 } else {
                     self.take_preview();
+                    self.deliver_readings();
                 }
             }
             Phase::Reading => {
@@ -683,40 +693,66 @@ impl DictationState {
         self.complete(transcript);
     }
 
-    fn complete(&mut self, transcript: Transcript) {
-        let text = match transcript {
-            Transcript::Pending => return,
-            Transcript::Ready(Ok(text)) => text,
-            Transcript::Ready(Err(err)) => {
-                self.draft.clear();
-                self.phase = Phase::Problem(err);
-                return;
+    /// Types the words of each reading as they settle, like `run` in
+    /// `Sources/Comilla/Recognizer.swift`.
+    fn deliver_readings(&mut self) {
+        for reading in self.recognizer.take_readings() {
+            let mut live = self.live.clone();
+            let chunk = live.update(&reading.text, reading.is_final);
+            if !chunk.is_empty() && !self.write(&chunk, reading.is_final) {
+                // Not typed, so keep these words open to later readings.
+                self.draft = format!("{chunk} {}", live.draft()).trim_end().to_string();
+                continue;
             }
+            self.live = live;
+            self.draft = self.live.draft();
+        }
+    }
+
+    /// Returns false to keep the words of a partial reading open to corrections. After one failed
+    /// insert nothing more is typed, so words never land out of order or in a field the user moved
+    /// to. Finished words are held for review instead.
+    fn write(&mut self, text: &str, is_final: bool) -> bool {
+        let typed = !self.preview_only
+            && !self.typing_stopped
+            && self.inserter.insert_text(text) == InsertOutcome::Inserted;
+        if !typed {
+            self.typing_stopped = true;
+            self.destination = None;
+            if !is_final {
+                return false;
+            }
+            append_words(&mut self.pending, text);
+        }
+        append_words(&mut self.transcript, text);
+        true
+    }
+
+    fn complete(&mut self, transcript: Transcript) {
+        // Words read before the end go first.
+        self.deliver_readings();
+        let rest = match transcript {
+            Transcript::Pending => return,
+            Transcript::Ready(rest) => rest,
         };
         self.draft.clear();
-        if text.trim().is_empty() {
-            self.phase = Phase::Problem("No words recognized".into());
-            return;
-        }
-        self.transcript = text.clone();
-        if self.preview_only {
-            self.pending = text;
-            self.phase = Phase::Review;
-            return;
-        }
-        let outcome = self.inserter.insert_text(&text);
+        let failure = match rest {
+            Ok(rest) => {
+                if !rest.trim().is_empty() {
+                    self.write(&rest, true);
+                }
+                self.transcript
+                    .is_empty()
+                    .then(|| "No words recognized".to_string())
+            }
+            Err(err) => Some(err),
+        };
         self.inserter.release();
-        match outcome {
-            InsertOutcome::Inserted => {
-                self.pending.clear();
-                self.phase = Phase::Inserted;
-            }
-            InsertOutcome::NoAccess | InsertOutcome::NoField | InsertOutcome::Rejected => {
-                self.pending = text;
-                self.destination = None;
-                self.phase = Phase::Review;
-            }
-        }
+        self.phase = match failure {
+            Some(message) => Phase::Problem(message),
+            None if self.pending.is_empty() => Phase::Inserted,
+            None => Phase::Review,
+        };
     }
 
     pub fn insert_pending(&mut self) {
@@ -797,11 +833,20 @@ impl DictationState {
         self.transcript.clear();
         self.draft.clear();
         self.pending.clear();
+        self.live = LiveWords::default();
+        self.typing_stopped = false;
         self.destination = None;
         self.preview_only = false;
         self.has_preview_frame = false;
         self.seconds = 0;
     }
+}
+
+fn append_words(text: &mut String, more: &str) {
+    if !text.is_empty() {
+        text.push(' ');
+    }
+    text.push_str(more);
 }
 
 fn render_image(frame: PreviewFrame) -> Option<Arc<RenderImage>> {
@@ -815,7 +860,12 @@ pub fn format_duration(seconds: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
     use super::*;
+    use crate::backends::{MouthFrameMeta, Reading, RecognitionStep};
 
     #[test]
     fn dictation_happy_path_inserts_text() {
@@ -990,5 +1040,294 @@ mod tests {
         assert_eq!(format_duration(0), "0:00");
         assert_eq!(format_duration(12), "0:12");
         assert_eq!(format_duration(75), "1:15");
+    }
+
+    /// What the recognizer and the target field saw, shared with the test.
+    #[derive(Default)]
+    struct Script {
+        /// Readings made and not yet taken.
+        ready: VecDeque<Reading>,
+        /// Read only once the user has stopped.
+        last: Option<String>,
+        fails: Option<String>,
+        typed: Vec<String>,
+        /// How many inserts succeed before the field rejects them.
+        accepts: usize,
+        attempts: usize,
+    }
+
+    #[derive(Clone)]
+    struct Scripted(Rc<RefCell<Script>>);
+
+    impl Scripted {
+        /// A whole utterance.
+        fn say(&self, text: &str) {
+            self.read(text, true);
+        }
+
+        /// An utterance that is still being spoken.
+        fn hear(&self, text: &str) {
+            self.read(text, false);
+        }
+
+        fn read(&self, text: &str, is_final: bool) {
+            self.0.borrow_mut().ready.push_back(Reading {
+                text: text.into(),
+                is_final,
+            });
+        }
+
+        fn typed(&self) -> Vec<String> {
+            self.0.borrow().typed.clone()
+        }
+    }
+
+    impl Recognizer for Scripted {
+        fn prepare(&mut self, _: Language, _: &PhraseList) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn start_stream(&mut self, _: Language, _: &PhraseList) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn feed_frame(&mut self, _: &MouthFrameMeta) -> Option<RecognitionStep> {
+            None
+        }
+
+        fn take_readings(&mut self) -> Vec<Reading> {
+            self.0.borrow_mut().ready.drain(..).collect()
+        }
+
+        fn finish(&mut self) -> Transcript {
+            Transcript::Pending
+        }
+
+        fn poll_transcript(&mut self) -> Transcript {
+            let mut script = self.0.borrow_mut();
+            let last = script.last.take();
+            script.ready.extend(last.map(|text| Reading {
+                text,
+                is_final: true,
+            }));
+            Transcript::Ready(script.fails.take().map_or(Ok(String::new()), Err))
+        }
+    }
+
+    impl TextInserter for Scripted {
+        fn has_access(&self) -> bool {
+            true
+        }
+
+        fn frontmost_app_name(&self) -> Option<String> {
+            Some("Notes".into())
+        }
+
+        fn insert_text(&mut self, text: &str) -> InsertOutcome {
+            let mut script = self.0.borrow_mut();
+            script.attempts += 1;
+            if script.typed.len() == script.accepts {
+                return InsertOutcome::Rejected;
+            }
+            script.typed.push(text.into());
+            InsertOutcome::Inserted
+        }
+    }
+
+    fn recording(accepts: usize) -> (DictationState, Scripted) {
+        let script = Scripted(Rc::new(RefCell::new(Script {
+            accepts,
+            ..Script::default()
+        })));
+        let mut store = LocalStore::in_memory();
+        store.data.completed_setup = true;
+        let mut state = DictationState::with_backends(
+            store,
+            Box::new(StubCaptureSource::default()),
+            Box::new(script.clone()),
+            Box::new(script.clone()),
+        );
+        state.toggle();
+        (state, script)
+    }
+
+    fn finish(state: &mut DictationState) {
+        state.stop();
+        state.tick();
+    }
+
+    #[test]
+    fn utterances_are_typed_in_order_while_recording() {
+        let (mut state, script) = recording(9);
+        script.say("One two");
+        state.tick();
+        assert_eq!(script.typed(), ["One two"]);
+        script.say("three");
+        script.say("four");
+        state.tick();
+        assert_eq!(state.phase, Phase::Recording);
+        assert_eq!(script.typed(), ["One two", "three", "four"]);
+        assert_eq!(state.transcript, "One two three four");
+    }
+
+    #[test]
+    fn stop_types_the_last_utterance() {
+        let (mut state, script) = recording(9);
+        script.say("One");
+        state.tick();
+        script.0.borrow_mut().last = Some("two".into());
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Inserted);
+        assert_eq!(script.typed(), ["One", "two"]);
+        assert_eq!(state.transcript, "One two");
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn a_failed_insert_keeps_earlier_words_and_holds_the_rest() {
+        let (mut state, script) = recording(1);
+        for words in ["One", "two"] {
+            script.say(words);
+            state.tick();
+        }
+        assert_eq!(state.destination, None);
+        // The field would accept again, but words must not land after a gap.
+        script.0.borrow_mut().accepts = 9;
+        script.say("three");
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Review);
+        assert_eq!(script.typed(), ["One"]);
+        assert_eq!(script.0.borrow().attempts, 2);
+        assert_eq!(state.pending, "two three");
+        assert_eq!(state.transcript, "One two three");
+    }
+
+    #[test]
+    fn cancelling_keeps_what_was_already_typed() {
+        let (mut state, script) = recording(9);
+        script.say("One");
+        state.tick();
+        script.say("two");
+        state.cancel();
+        state.tick();
+        assert_eq!(state.phase, Phase::Idle);
+        assert_eq!(script.typed(), ["One"]);
+        assert!(state.transcript.is_empty());
+    }
+
+    #[test]
+    fn a_read_error_keeps_the_typed_and_held_words() {
+        let (mut state, script) = recording(1);
+        script.say("One");
+        script.say("two");
+        script.0.borrow_mut().fails = Some("bad read".into());
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Problem("bad read".into()));
+        assert_eq!(script.typed(), ["One"]);
+        assert_eq!(state.pending, "two");
+    }
+
+    #[test]
+    fn a_preview_types_nothing_and_holds_every_utterance() {
+        let (mut state, script) = recording(9);
+        state.cancel();
+        state.preview_camera();
+        script.say("One");
+        state.tick();
+        script.say("two");
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Review);
+        assert!(script.typed().is_empty());
+        assert_eq!(state.pending, "One two");
+    }
+
+    #[test]
+    fn a_dictation_with_no_utterances_says_so() {
+        let (mut state, _) = recording(9);
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Problem("No words recognized".into()));
+    }
+
+    #[test]
+    fn settled_words_are_typed_before_the_utterance_ends() {
+        let (mut state, script) = recording(9);
+        script.hear("I have a");
+        state.tick();
+        assert!(script.typed().is_empty());
+        assert_eq!(state.draft, "I have a");
+        script.hear("I have a plan");
+        state.tick();
+        assert_eq!(script.typed(), ["I have"]);
+        assert_eq!(state.transcript, "I have");
+        assert_eq!(state.draft, "a plan");
+
+        script.0.borrow_mut().last = Some("I have a plan for you".into());
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Inserted);
+        assert_eq!(script.typed(), ["I have", "a plan for you"]);
+        assert_eq!(state.transcript, "I have a plan for you");
+        assert!(state.draft.is_empty());
+    }
+
+    #[test]
+    fn the_next_utterance_starts_over() {
+        let (mut state, script) = recording(9);
+        script.hear("so it goes");
+        script.hear("so it goes on");
+        script.say("so it goes on");
+        script.hear("so it");
+        script.say("so it ends");
+        state.tick();
+        assert_eq!(script.typed(), ["so it", "goes on", "so it ends"]);
+    }
+
+    #[test]
+    fn a_failed_partial_insert_holds_the_words_as_last_read() {
+        let (mut state, script) = recording(0);
+        script.hear("I need a");
+        script.hear("I need a car");
+        state.tick();
+        assert!(state.pending.is_empty());
+        assert!(state.transcript.is_empty());
+        assert_eq!(state.draft, "I need a car");
+        assert_eq!(state.destination, None);
+
+        script.0.borrow_mut().accepts = 9;
+        script.hear("I need a card for");
+        script.say("I need a card for tomorrow");
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Review);
+        assert_eq!(script.0.borrow().attempts, 1);
+        assert_eq!(state.pending, "I need a card for tomorrow");
+        assert_eq!(state.transcript, state.pending);
+    }
+
+    #[test]
+    fn a_failure_after_typed_words_holds_only_the_rest() {
+        let (mut state, script) = recording(1);
+        script.hear("I have a");
+        script.hear("I have a plan");
+        script.say("I have a plan for you");
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Review);
+        assert_eq!(script.typed(), ["I have"]);
+        assert_eq!(state.pending, "a plan for you");
+    }
+
+    #[test]
+    fn cancelling_mid_utterance_keeps_typed_words_and_forgets_the_rest() {
+        let (mut state, script) = recording(9);
+        script.hear("I have a");
+        script.hear("I have a plan");
+        state.tick();
+        state.cancel();
+        assert_eq!(script.typed(), ["I have"]);
+        assert!(state.draft.is_empty());
+
+        // Nothing of the cancelled utterance counts as already written.
+        state.toggle();
+        script.say("I have time");
+        state.tick();
+        assert_eq!(script.typed(), ["I have", "I have time"]);
     }
 }
