@@ -5,6 +5,7 @@
 
 mod capture;
 mod inserter;
+mod preview;
 mod recognizer;
 mod segment;
 
@@ -171,7 +172,7 @@ mod tests {
         let mut store = LocalStore::in_memory();
         store.data.completed_setup = true;
         let capture = ThreadedCapture::new(
-            Arc::new(move || {
+            Arc::new(move |_| {
                 anyhow::ensure!(camera_opens, "no camera");
                 Ok(Box::new(Camera(Some(frames(0, 40, true)))) as Box<dyn FrameStream>)
             }),

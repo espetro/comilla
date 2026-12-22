@@ -1,16 +1,21 @@
 //! `CaptureSource` over `crates/capture`, pulled on a thread because it blocks per frame.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, PoisonError};
+use std::thread::JoinHandle;
 
 use comilla_capture::{CaptureSource as FrameStream, FaceState, Pipeline, Update};
 
-use crate::backends::{CameraAccess, CaptureSource, MouthFrameMeta};
+use super::preview::PreviewSlot;
+#[cfg(target_os = "macos")]
+use super::preview::Tap;
+use crate::backends::{CameraAccess, CaptureSource, MouthFrameMeta, PreviewFrame};
 
-/// Opens a stream on the capture thread, so the stream need not be `Send`.
-type Open = dyn Fn() -> anyhow::Result<Box<dyn FrameStream>> + Send + Sync;
+/// Opens a stream on the capture thread, so the stream need not be `Send`. A camera stream
+/// fills the preview slot.
+type Open = dyn Fn(PreviewSlot) -> anyhow::Result<Box<dyn FrameStream>> + Send + Sync;
 
 /// What a finished or running stream has produced, readable while the source is boxed.
 #[derive(Clone, Default)]
@@ -32,6 +37,8 @@ impl Progress {
 struct Running {
     updates: Receiver<Result<Option<Update>, String>>,
     stop: Arc<AtomicBool>,
+    preview: PreviewSlot,
+    thread: JoinHandle<()>,
 }
 
 pub struct ThreadedCapture {
@@ -39,6 +46,8 @@ pub struct ThreadedCapture {
     access: fn() -> CameraAccess,
     request: fn(),
     running: Option<Running>,
+    /// A stopped thread that may still hold the camera.
+    stopping: Option<JoinHandle<()>>,
     progress: Progress,
     seq: u64,
     face_visible: bool,
@@ -51,6 +60,7 @@ impl ThreadedCapture {
             access,
             request,
             running: None,
+            stopping: None,
             progress: Progress::default(),
             seq: 0,
             face_visible: false,
@@ -80,10 +90,20 @@ impl CaptureSource for ThreadedCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let (send, updates) = channel();
         let (open, stopped) = (self.open.clone(), stop.clone());
-        std::thread::Builder::new()
+        let preview = PreviewSlot::default();
+        let slot = preview.clone();
+        let previous = self.stopping.take();
+        let thread = std::thread::Builder::new()
             .name("comilla-capture".into())
             .spawn(move || {
-                let mut stream = match open() {
+                // One capture session at a time: the last one must have let go.
+                if let Some(previous) = previous {
+                    let _ = previous.join();
+                }
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut stream = match open(slot) {
                     Ok(stream) => stream,
                     Err(err) => {
                         let _ = send.send(Err(format!("{err:#}")));
@@ -100,14 +120,25 @@ impl CaptureSource for ThreadedCapture {
                 }
             })
             .map_err(|err| format!("Could not start capture: {err}"))?;
-        self.running = Some(Running { updates, stop });
+        self.running = Some(Running {
+            updates,
+            stop,
+            preview,
+            thread,
+        });
         Ok(())
     }
 
     fn stop(&mut self) {
         if let Some(running) = self.running.take() {
             running.stop.store(true, Ordering::Relaxed);
+            self.stopping = Some(running.thread);
         }
+    }
+
+    fn preview_frame(&mut self) -> Option<PreviewFrame> {
+        let slot = &self.running.as_ref()?.preview;
+        slot.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     fn next_frame(&mut self) -> Option<MouthFrameMeta> {
@@ -154,7 +185,7 @@ impl Drop for ThreadedCapture {
 /// A recording, decoded by `ffmpeg` on PATH. For the `--transcribe` check.
 pub fn file(video: PathBuf) -> (ThreadedCapture, Progress) {
     let source = ThreadedCapture::new(
-        Arc::new(move || {
+        Arc::new(move |_| {
             let file = comilla_capture::video::VideoFile::open(&video)?;
             Ok(Box::new(Pipeline::new(file)?) as Box<dyn FrameStream>)
         }),
@@ -168,9 +199,10 @@ pub fn file(video: PathBuf) -> (ThreadedCapture, Progress) {
 #[cfg(target_os = "macos")]
 pub fn camera() -> ThreadedCapture {
     ThreadedCapture::new(
-        Arc::new(|| {
+        Arc::new(|preview| {
             let camera = comilla_capture::camera::Camera::start()?;
-            Ok(Box::new(Pipeline::new(camera)?) as Box<dyn FrameStream>)
+            let tapped = Tap::new(camera, preview);
+            Ok(Box::new(Pipeline::new(tapped)?) as Box<dyn FrameStream>)
         }),
         camera_access,
         request_camera_access,
@@ -255,7 +287,7 @@ mod tests {
 
     #[test]
     fn frames_and_face_state_cross_the_thread() {
-        let mut source = source(Arc::new(|| {
+        let mut source = source(Arc::new(|_| {
             // Popped from the back.
             Ok(Box::new(Fake(vec![
                 Ok(update(FaceState::Detected, 3)),
@@ -270,8 +302,41 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_waits_for_the_camera_to_be_released() {
+        struct Held(Arc<AtomicUsize>);
+        impl FrameStream for Held {
+            fn next_update(&mut self) -> anyhow::Result<Option<Update>> {
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(Some(update(FaceState::Detected, 0)))
+            }
+        }
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let open_now = Arc::new(AtomicUsize::new(0));
+        let count = open_now.clone();
+        let mut source = source(Arc::new(move |_| {
+            anyhow::ensure!(count.fetch_add(1, Ordering::SeqCst) == 0, "two sessions");
+            Ok(Box::new(Held(count.clone())) as Box<dyn FrameStream>)
+        }));
+        for _ in 0..3 {
+            source.start().unwrap();
+            let meta = loop {
+                if let Some(meta) = source.next_frame() {
+                    break meta;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(meta.error, None);
+        }
+    }
+
+    #[test]
     fn a_stream_that_cannot_open_reports_why() {
-        let mut source = source(Arc::new(|| Err(anyhow::anyhow!("no camera"))));
+        let mut source = source(Arc::new(|_| Err(anyhow::anyhow!("no camera"))));
         source.start().unwrap();
         assert_eq!(drain(&mut source).2.as_deref(), Some("Camera: no camera"));
     }

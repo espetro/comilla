@@ -12,7 +12,7 @@ use crate::theme::{
     GRAPHITE, LEMON, Palette, SWITCH_GREEN, VERMILION, comilla_mark, dot_grid, icons, palette,
     ui_icon,
 };
-use crate::views::dashboard::{DashboardView, render_language_picker};
+use crate::views::dashboard::{DashboardView, render_camera_preview, render_language_picker};
 
 pub fn render_setup_body(
     state: &Entity<DictationState>,
@@ -32,6 +32,8 @@ pub fn render_setup_body(
     let shown_text = words[..shown_count].join(" ");
     let camera_access = s.camera_access;
     let camera_blocked = s.camera_blocked();
+    let camera_on = s.setup_preview;
+    let preview = s.preview.clone();
     let has_access = s.has_access;
     let active_keys: Vec<(String, String)> = s
         .shortcuts
@@ -114,7 +116,12 @@ pub fn render_setup_body(
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .child(comilla_mark(76.0, accent))
+                .child(match preview {
+                    Some(image) => {
+                        render_camera_preview(image, 200.0, 112.0, 12.0).into_any_element()
+                    }
+                    None => comilla_mark(76.0, accent).into_any_element(),
+                })
                 .child(
                     div()
                         .flex()
@@ -399,8 +406,12 @@ pub fn render_setup_body(
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.muted))
-            .child(ui_icon(icons::VIDEO_OFF, 13.0, p.muted))
-            .child("Camera off")
+            .child(ui_icon(
+                if camera_on { icons::VIDEO } else { icons::VIDEO_OFF },
+                13.0,
+                p.muted,
+            ))
+            .child(if camera_on { "Camera on" } else { "Camera off" })
             .into_any_element()
     };
 
