@@ -1,0 +1,21 @@
+{
+  "id": "fixture-smoke",
+  "title": "Fixture smoke: harness plumbing on synthetic clips",
+  "kind": "app-smoke",
+  "provenance": {
+    "status": "accepted",
+    "register": "docs/provenance-register.md (fixtures are generated locally, no third-party data)"
+  },
+  "lang": "en",
+  "metric": "wer",
+  "clips_dir": "../fixtures/clips",
+  "references": "../fixtures/references.jsonl",
+  "backend": {
+    "kind": "fixture",
+    "hypotheses": "../fixtures/hypotheses.jsonl"
+  },
+  "thresholds": {
+    "max_wer": 0.34
+  },
+  "notes": "Synthetic fixtures only. Scores here prove the harness computes, not that recognition works. The fixture backend replays a stored hypothesis, so a passing run says nothing about model quality."
+}

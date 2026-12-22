@@ -63,6 +63,17 @@ Policy (2026-12-23, from tiny-tts and restated in AGENTS.md rule 5): shipped cod
 | MuAViC / Seamless Interaction / GLips / CelebV-HQ / VSRo-200 / MDC lip sets / VidTIMIT / RAVDESS / MAVA / LipDigits / Chinese-LiPS / CREMA-D(ODbL) | various | NC/SA/ND variants | small-large | various | **rejected** | share-alike or non-commercial; full notes in research doc |
 | User-captured pairs (B5/M4 flywheel + future consented video capture) | user langs | user-owned, consent-first | grows | user-corrected | candidate | opt-in only; THE primary Track B data hope — note: history store holds no video; video capture needs a separate consented feature (gap flagged by tools worker spec) |
 
+## Evaluation assets
+
+Every asset that enters an evaluation suite is registered here. The harness refuses a `shipping-gate` suite whose provenance is not `accepted` (eval manifest loader, `eval/comilla_eval/suites.py`).
+
+| Asset | License chain | Status | Notes |
+|---|---|---|---|
+| Comilla eval fixtures (`eval/fixtures/`, 3 clips + reference/hypothesis rows) | generated locally from FFmpeg built-in test patterns; transcripts hand-written in this repo | **accepted** | synthetic, no third-party rights, no speech and no lip motion; a passing fixture run proves the harness computes a number, never that recognition works. `app-smoke` suite only, never a quality claim |
+| M1.4 ONNX-vs-MLX parity eval set (`eval/datasets/onnx-parity/`) | research-only clips (same lineage as the current checkpoints) | research-only | not built yet; waits on the M1.0 ONNX artifact and M1.2 decoder. Gates a runtime switch, never a shipping artifact |
+| M3.5 permissive held-out set (`eval/datasets/shipping-permissive-v1/`) | accepted-provenance data only (M3.1/M3.2 outputs + user-captured pairs) | accepted | not built yet; every clip needs its own row above before it lands here. The one suite that may gate a shipping artifact |
+| M3 research reference suite (`eval/datasets/research-reference-en/`) | research-only corpora (LRS3/GRID class) | research-only | informational only; isolated from the shipping gate |
+
 ## Conventions
 
 - Every row carries the license text source (URL + retrieval date) before status leaves `candidate`.
