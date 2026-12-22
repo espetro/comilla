@@ -8,7 +8,7 @@ use comilla_capture::MouthFrame;
 use comilla_decode::session::{Decoder, SIDE};
 
 use super::segment::Segmenter;
-use crate::backends::{MouthFrameMeta, RecognitionStep, Recognizer, Transcript};
+use crate::backends::{MouthFrameMeta, Reading, RecognitionStep, Recognizer, Transcript};
 use crate::models::{DecodeMode, OnnxModels};
 use crate::store::{Language, PhraseList, normalize_phrase};
 
@@ -153,8 +153,7 @@ enum Request {
 }
 
 enum Reply {
-    Draft(u64, String),
-    Utterance(u64, String),
+    Reading(u64, Reading),
     Final(u64, Result<(), String>),
 }
 
@@ -249,15 +248,14 @@ fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live
                     .map(|raw| format(&raw, capitalize)),
             };
             match result {
-                Ok(piece) if window.is_final => {
-                    if !piece.is_empty() {
-                        utterances.spoken = true;
-                        let _ = replies.send(Reply::Utterance(utterances.id, piece));
-                    }
-                    let _ = replies.send(Reply::Draft(utterances.id, String::new()));
-                }
-                Ok(piece) => {
-                    let _ = replies.send(Reply::Draft(utterances.id, piece));
+                Ok(text) => {
+                    utterances.spoken |= window.is_final && !text.is_empty();
+                    // An empty final reading still ends the utterance.
+                    let reading = Reading {
+                        text,
+                        is_final: window.is_final,
+                    };
+                    let _ = replies.send(Reply::Reading(utterances.id, reading));
                 }
                 Err(err) => utterances.error = Some(err),
             }
@@ -278,8 +276,7 @@ pub struct ThreadedRecognizer {
     live: Arc<AtomicU64>,
     next_id: u64,
     /// Replies already read from the channel and not yet asked for.
-    draft: Option<String>,
-    utterances: Vec<String>,
+    readings: Vec<Reading>,
     done: Option<Result<(), String>>,
     stopped: bool,
     failed: Option<String>,
@@ -302,8 +299,7 @@ impl ThreadedRecognizer {
             replies,
             live,
             next_id: 0,
-            draft: None,
-            utterances: Vec::new(),
+            readings: Vec::new(),
             done: None,
             stopped: false,
             failed,
@@ -319,11 +315,7 @@ impl ThreadedRecognizer {
         let id = self.id();
         loop {
             match self.replies.try_recv() {
-                Ok(Reply::Draft(of, text)) if of == id => self.draft = Some(text),
-                Ok(Reply::Utterance(of, text)) if of == id => {
-                    self.draft = None;
-                    self.utterances.push(text);
-                }
+                Ok(Reply::Reading(of, reading)) if of == id => self.readings.push(reading),
                 Ok(Reply::Final(of, result)) if of == id => self.done = Some(result),
                 Ok(_) => {}
                 Err(TryRecvError::Empty) => return,
@@ -336,8 +328,7 @@ impl ThreadedRecognizer {
     }
 
     fn discard(&mut self) {
-        self.draft = None;
-        self.utterances.clear();
+        self.readings.clear();
         self.done = None;
     }
 }
@@ -388,14 +379,12 @@ impl Recognizer for ThreadedRecognizer {
             frames: frame.frames.clone(),
             face_visible: frame.face_visible,
         });
-        self.receive();
-        let draft = self.draft.take()?;
-        Some(RecognitionStep { draft, done: false })
+        None
     }
 
-    fn take_utterances(&mut self) -> Vec<String> {
+    fn take_readings(&mut self) -> Vec<Reading> {
         self.receive();
-        std::mem::take(&mut self.utterances)
+        std::mem::take(&mut self.readings)
     }
 
     fn finish(&mut self) -> Transcript {
@@ -408,7 +397,7 @@ impl Recognizer for ThreadedRecognizer {
     fn poll_transcript(&mut self) -> Transcript {
         self.receive();
         match self.done.take() {
-            // Every word went out through `take_utterances`.
+            // Every word went out through `take_readings`.
             Some(result) => Transcript::Ready(result.map(|()| String::new())),
             None if self.stopped => Transcript::Ready(Err("The model stopped".into())),
             None => Transcript::Pending,
@@ -466,11 +455,19 @@ mod tests {
         });
     }
 
+    fn finals(readings: Vec<Reading>) -> Vec<String> {
+        readings
+            .into_iter()
+            .filter(|r| r.is_final && !r.text.is_empty())
+            .map(|r| r.text)
+            .collect()
+    }
+
     fn wait(recognizer: &mut ThreadedRecognizer) -> Result<String, String> {
         assert_eq!(recognizer.finish(), Transcript::Pending);
         for _ in 0..400 {
             if let Transcript::Ready(result) = recognizer.poll_transcript() {
-                let words = recognizer.take_utterances().join(" ");
+                let words = finals(recognizer.take_readings()).join(" ");
                 return result.map(|rest| words + &rest);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -500,7 +497,7 @@ mod tests {
                 ..MouthFrameMeta::default()
             });
             for _ in 0..400 {
-                let new = recognizer.take_utterances();
+                let new = finals(recognizer.take_readings());
                 if !new.is_empty() {
                     utterances.extend(new);
                     break;
@@ -510,6 +507,25 @@ mod tests {
         }
         assert_eq!(utterances, ["I think so", "I think so"]);
         assert_eq!(wait(&mut recognizer), Ok(String::new()));
+    }
+
+    #[test]
+    fn an_utterance_in_progress_is_read_from_its_start() {
+        let mut recognizer = fake();
+        speak(&mut recognizer, &PhraseList::default(), true);
+        let mut readings = Vec::new();
+        for _ in 0..400 {
+            readings = recognizer.take_readings();
+            if !readings.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let partial = Reading {
+            text: "I think".into(),
+            is_final: false,
+        };
+        assert_eq!(readings, [partial]);
     }
 
     #[test]

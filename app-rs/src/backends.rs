@@ -41,11 +41,18 @@ pub struct PreviewFrame {
 }
 
 /// The end of a dictation, which a real model produces off the UI thread. The text is what
-/// [`Recognizer::take_utterances`] has not handed out.
+/// [`Recognizer::take_readings`] has not handed out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transcript {
     Pending,
     Ready(Result<String, String>),
+}
+
+/// One read of an utterance, from its start. A final reading ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub text: String,
+    pub is_final: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +89,8 @@ pub trait Recognizer {
     fn start_stream(&mut self, language: Language, phrases: &PhraseList) -> Result<(), String>;
     /// Never blocks. Returns the newest draft, if there is one.
     fn feed_frame(&mut self, frame: &MouthFrameMeta) -> Option<RecognitionStep>;
-    /// The utterances completed since the last call, in spoken order. Never blocks.
-    fn take_utterances(&mut self) -> Vec<String> {
+    /// The readings made since the last call, in spoken order. Never blocks.
+    fn take_readings(&mut self) -> Vec<Reading> {
         Vec::new()
     }
     fn finish(&mut self) -> Transcript;
