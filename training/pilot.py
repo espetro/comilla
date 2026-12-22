@@ -389,7 +389,23 @@ def _summarize(times: list[float], batch_rows: list[int]) -> dict:
 
 
 def _resolve_data(args: argparse.Namespace, artifact_dir: Path) -> dict:
-    if args.synthetic_data or args.allow_cpu:
+    """Pick the tree to measure.
+
+    ``--synthetic-data`` always wins. Otherwise a real auto_avsr tree is used when the
+    requested root holds the label file, even on the CPU smoke, so a converted tree can
+    be validated locally. Without one, the CPU smoke falls back to its own crops and a
+    GPU run fails loudly on the missing label file.
+    """
+    data_root = Path(args.data_root)
+    label_path = data_root / "labels" / args.label_name
+    if args.synthetic_data:
+        smoke_root = artifact_dir / "smoke_data"
+        contract = write_smoke_dataset(smoke_root, seed=args.seed)
+        source = "synthetic"
+    elif label_path.is_file():
+        contract = inspect_root(args.data_root, args.label_name)
+        source = "data-root"
+    elif args.allow_cpu:
         smoke_root = artifact_dir / "smoke_data"
         contract = write_smoke_dataset(smoke_root, seed=args.seed)
         source = "synthetic"

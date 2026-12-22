@@ -57,7 +57,13 @@ Expected Kaggle input: `/kaggle/input/comilla-vsr/`, auto_avsr preparation layou
   <dataset>/<dataset>_text_seg16s/...    transcript .txt
 ```
 
-CSV row: `dataset,rel_path,input_length,token_id_str`. Mouth crops are 88x88 grayscale @25 fps after the preparation face-align + mouth ROI step (named `crop_mouth.py` in some forks; upstream uses `preparation/preprocess_*.py`). Only rows that already have an `accepted` provenance status may enter a real run; `research-only` data stays out of Track B. `--synthetic-data` builds a tiny stand-in tree for the CPU smoke and never touches the network.
+CSV row: `dataset,rel_path,input_length,token_id_str`, four comma-separated fields and nothing else, because upstream splits it into four names (`datamodule/av_dataset.py:56`). `rel_path` is relative to `<root>/<dataset>/` and upstream resolves the media as `<root>/<dataset>/<rel_path>` (`datamodule/av_dataset.py:62`).
+
+The stored frames are 96x96 grayscale @25 fps (`preparation/detectors/mediapipe/video_process.py:59-60`). Upstream crops them to 88x88 when it reads them: a random crop for train (`datamodule/transforms.py:94`) and the centre crop for val and test (`datamodule/transforms.py:102`). The centre 88x88 is the device crop, so a 96x96 frame is the correct thing to store. The preparation step is the face-align plus mouth ROI the forks call `crop_mouth.py`.
+
+`tools/vsr_data/to_auto_avsr.py convert` builds this tree from a `tools/vsr_data` export bundle, and `tools/vsr_data/proof_auto_avsr.py` proves the result against upstream's reading rules. The field mapping is in `tools/vsr_data/README.md`.
+
+Only rows that already have an `accepted` provenance status may enter a real run; `research-only` data stays out of Track B. `--synthetic-data` builds a tiny stand-in tree for the CPU smoke and never touches the network. When `--data-root` holds a label file, the pilot measures that tree, so a converted tree can be validated on the CPU smoke before any venue run.
 
 ## What is real and what is stubbed
 
