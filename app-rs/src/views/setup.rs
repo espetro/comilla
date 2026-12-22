@@ -397,13 +397,6 @@ pub fn render_setup_body(
                 this.state.update(cx, |st, cx| {
                     st.refresh_access();
                     st.repair_checked = true;
-                    if st.has_access {
-                        st.setup = Some(if st.camera_access == CameraAccess::Authorized {
-                            SetupStep::Practice
-                        } else {
-                            SetupStep::Camera
-                        });
-                    }
                     cx.notify();
                 });
             }))
@@ -518,10 +511,7 @@ pub fn render_setup_body(
                                 st.setup = Some(SetupStep::Typing);
                             }
                             SetupStep::Camera => {
-                                let status = st.request_camera();
-                                if status == CameraAccess::Authorized {
-                                    st.setup = Some(SetupStep::Typing);
-                                }
+                                st.request_camera();
                             }
                             SetupStep::Typing | SetupStep::Repair => {
                                 if st.has_access {

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::RenderImage;
 
@@ -11,6 +12,44 @@ use crate::models::{DownloadStage, ModelFailure, ModelFiles, ModelSetup};
 use crate::history::{DictationLog, Entry as HistoryEntry, InsertFailure};
 use crate::services::hotkeys::format_shortcut_label;
 use crate::store::{Language, LocalStore, PhraseList, ShortcutPref};
+
+/// The watchdog limits, as in `watchCamera` in `Sources/Comilla/Dictation.swift`.
+const FRAME_GAP: Duration = Duration::from_secs(4);
+const FACE_GAP: Duration = Duration::from_secs(12);
+const MAX_SECONDS: u64 = 120;
+/// The camera opens off the UI thread here, so the limits above start with its first frame.
+/// This bounds the wait for that frame, which covers loading the face models.
+const START_GAP: Duration = Duration::from_secs(30);
+
+/// When the camera and the face were last heard from during one dictation.
+#[derive(Debug, Clone, Copy)]
+struct Watch {
+    opened: Instant,
+    /// The first frame.
+    live_since: Option<Instant>,
+    last_frame: Instant,
+    last_face: Instant,
+}
+
+impl Watch {
+    fn new(now: Instant) -> Self {
+        Self {
+            opened: now,
+            live_since: None,
+            last_frame: now,
+            last_face: now,
+        }
+    }
+
+    fn frame(&mut self, now: Instant, face_visible: bool) {
+        let first = self.live_since.is_none();
+        self.live_since.get_or_insert(now);
+        self.last_frame = now;
+        if first || face_visible {
+            self.last_face = now;
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
@@ -114,6 +153,9 @@ pub struct DictationState {
     pub setup_preview: bool,
     setup_preview_failed: bool,
     pub seconds: u32,
+    /// Off for `--transcribe`, which reads a whole recording of any length.
+    pub watchdog: bool,
+    watch: Watch,
     pub camera_access: CameraAccess,
     pub has_access: bool,
     pub shortcuts: Vec<ShortcutStatus>,
@@ -186,6 +228,8 @@ impl DictationState {
             setup_preview: false,
             setup_preview_failed: false,
             seconds: 0,
+            watchdog: true,
+            watch: Watch::new(Instant::now()),
             camera_access,
             has_access,
             shortcuts,
@@ -505,12 +549,35 @@ impl DictationState {
     }
 
     pub fn refresh_access(&mut self) {
-        self.camera_access = self.capture.access_status();
-        self.has_access = self.inserter.has_access();
+        let camera = self.capture.access_status();
+        let typing = self.inserter.has_access();
+        self.update_access(camera, typing);
+    }
+
+    /// Records the permissions and moves the setup guide past one that was just granted, like
+    /// `updateAccess` in `Sources/Comilla/Dictation.swift`.
+    fn update_access(&mut self, camera: CameraAccess, typing: bool) {
+        let gained_typing = !self.has_access && typing;
+        let gained_camera = self.camera_access != CameraAccess::Authorized
+            && camera == CameraAccess::Authorized;
+        self.has_access = typing;
+        self.camera_access = camera;
+        let next = SetupStep::first(camera, typing).unwrap_or(SetupStep::Practice);
+        match self.setup {
+            Some(SetupStep::Practice) => self.setup = Some(next),
+            Some(SetupStep::Camera) if gained_camera => self.setup = Some(next),
+            Some(SetupStep::Typing | SetupStep::Repair) if gained_typing => {
+                // Held words take the screen back, so they can be inserted.
+                let held = !self.pending.is_empty() || self.holding_for_insert();
+                self.setup = (!held).then_some(next);
+            }
+            _ => {}
+        }
     }
 
     pub fn request_camera(&mut self) -> CameraAccess {
-        self.camera_access = self.capture.request_access();
+        self.capture.request_access();
+        self.refresh_access();
         self.camera_access
     }
 
@@ -600,12 +667,17 @@ impl DictationState {
             return;
         }
         self.phase = Phase::Recording;
+        self.watch = Watch::new(Instant::now());
         self.tick();
     }
 
     /// Moves frames from capture to recognition while recording, and collects the final text
     /// while reading.
     pub fn tick(&mut self) {
+        self.tick_at(Instant::now());
+    }
+
+    fn tick_at(&mut self, now: Instant) {
         if self.setup_preview {
             // Setup only looks at the picture; the crops are thrown away.
             let frame = self.capture.next_frame();
@@ -624,15 +696,12 @@ impl DictationState {
         }
         match self.phase {
             Phase::Recording => {
-                if let Some(error) = self.pump_capture() {
-                    self.stop_camera();
-                    self.recognizer.cancel();
-                    self.inserter.release();
-                    self.draft.clear();
-                    self.phase = Phase::Problem(error);
+                if let Some(error) = self.pump_capture(now) {
+                    self.fail(error);
                 } else {
                     self.take_preview();
                     self.deliver_readings();
+                    self.watch_camera(now);
                 }
             }
             Phase::Reading => {
@@ -641,6 +710,39 @@ impl DictationState {
             }
             _ => {}
         }
+    }
+
+    /// Ends a dictation that lost its camera or face, or ran too long.
+    fn watch_camera(&mut self, now: Instant) {
+        if !self.watchdog {
+            return;
+        }
+        let Some(since) = self.watch.live_since else {
+            if now.saturating_duration_since(self.watch.opened) > START_GAP {
+                self.fail("Camera disconnected".into());
+            }
+            return;
+        };
+        let elapsed = now.saturating_duration_since(since).as_secs();
+        self.seconds = elapsed as u32;
+        if now.saturating_duration_since(self.watch.last_frame) > FRAME_GAP {
+            self.fail("Camera disconnected".into());
+        } else if now.saturating_duration_since(self.watch.last_face) > FACE_GAP {
+            self.fail("Face not visible".into());
+        } else if elapsed >= MAX_SECONDS {
+            // Not a problem: what was said is still read and typed.
+            self.stop();
+        }
+    }
+
+    /// Stops a dictation with a problem. Typed and held words stay.
+    fn fail(&mut self, problem: String) {
+        self.stop_camera();
+        self.recognizer.cancel();
+        self.inserter.release();
+        self.draft.clear();
+        self.log = None;
+        self.phase = Phase::Problem(problem);
     }
 
     /// Turns the camera on for the camera setup step while its window is on screen, and off
@@ -702,11 +804,12 @@ impl DictationState {
     }
 
     /// Returns the capture error, if it failed.
-    fn pump_capture(&mut self) -> Option<String> {
+    fn pump_capture(&mut self, now: Instant) -> Option<String> {
         let frame = self.capture.next_frame()?;
         if frame.error.is_some() {
             return frame.error;
         }
+        self.watch.frame(now, frame.face_visible);
         self.has_preview_frame = !frame.tracking_lost;
         if frame.tracking_lost {
             self.drop_preview();
@@ -727,7 +830,7 @@ impl DictationState {
             return;
         }
         // Frames that arrived since the last tick are still part of the sentence.
-        let _ = self.pump_capture();
+        let _ = self.pump_capture(Instant::now());
         self.stop_camera();
         if let Some(log) = &mut self.log {
             log.stop();
@@ -904,6 +1007,14 @@ impl DictationState {
         self.draft.clear();
         self.reset_output();
         self.phase = Phase::Idle;
+    }
+
+    /// Cancels a dictation that can no longer go on: the window closed, or the Mac or its
+    /// screen is going to sleep, or another user took over the session.
+    pub fn interrupt(&mut self) {
+        if self.phase.is_active() || self.phase == Phase::Waiting {
+            self.cancel();
+        }
     }
 
     pub fn clear(&mut self) {
@@ -1153,6 +1264,171 @@ mod tests {
 
         state.toggle();
         assert_eq!(state.phase, Phase::Problem("Allow camera access".into()));
+    }
+
+    /// A camera that sends what the test queued, and nothing otherwise.
+    #[derive(Clone, Default)]
+    struct Feed(Rc<RefCell<VecDeque<MouthFrameMeta>>>);
+
+    impl Feed {
+        fn frame(&self, face_visible: bool) {
+            self.0.borrow_mut().push_back(MouthFrameMeta {
+                face_visible,
+                ..MouthFrameMeta::default()
+            });
+        }
+    }
+
+    impl CaptureSource for Feed {
+        fn access_status(&self) -> CameraAccess {
+            CameraAccess::Authorized
+        }
+
+        fn request_access(&mut self) -> CameraAccess {
+            CameraAccess::Authorized
+        }
+
+        fn start(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn stop(&mut self) {}
+
+        fn next_frame(&mut self) -> Option<MouthFrameMeta> {
+            self.0.borrow_mut().pop_front()
+        }
+    }
+
+    fn watched() -> (DictationState, Feed, Instant) {
+        let mut store = LocalStore::in_memory();
+        store.data.completed_setup = true;
+        let feed = Feed::default();
+        let mut state = DictationState::with_backends(
+            store,
+            Box::new(feed.clone()),
+            Box::new(StubRecognizer::default()),
+            Box::new(StubTextInserter::default()),
+        );
+        state.toggle();
+        (state, feed, Instant::now())
+    }
+
+    fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    fn problem(text: &str) -> Phase {
+        Phase::Problem(text.into())
+    }
+
+    #[test]
+    fn a_camera_gap_of_over_four_seconds_is_a_disconnect() {
+        let (mut state, feed, start) = watched();
+        feed.frame(true);
+        state.tick_at(start);
+        state.tick_at(start + secs(4));
+        assert_eq!(state.phase, Phase::Recording);
+        state.tick_at(start + Duration::from_millis(4500));
+        assert_eq!(state.phase, problem("Camera disconnected"));
+    }
+
+    #[test]
+    fn a_face_gone_for_over_twelve_seconds_ends_the_dictation() {
+        let (mut state, feed, start) = watched();
+        feed.frame(true);
+        state.tick_at(start);
+        for second in 1..=12 {
+            feed.frame(false);
+            state.tick_at(start + secs(second));
+        }
+        assert_eq!(state.phase, Phase::Recording);
+        feed.frame(false);
+        state.tick_at(start + secs(13));
+        assert_eq!(state.phase, problem("Face not visible"));
+    }
+
+    #[test]
+    fn two_minutes_stop_the_dictation_and_type_it() {
+        let (mut state, feed, start) = watched();
+        for second in 0..120 {
+            feed.frame(true);
+            state.tick_at(start + secs(second));
+        }
+        assert_eq!((state.phase.clone(), state.seconds), (Phase::Recording, 119));
+        feed.frame(true);
+        state.tick_at(start + secs(120));
+        assert_eq!(state.phase, Phase::Inserted);
+        assert!(!state.transcript.is_empty());
+    }
+
+    #[test]
+    fn the_limits_start_with_the_first_frame() {
+        let (mut state, feed, start) = watched();
+        state.tick_at(start + secs(20));
+        assert_eq!((state.phase.clone(), state.seconds), (Phase::Recording, 0));
+        feed.frame(false);
+        state.tick_at(start + secs(21));
+        state.tick_at(start + secs(24));
+        assert_eq!((state.phase.clone(), state.seconds), (Phase::Recording, 3));
+    }
+
+    #[test]
+    fn a_camera_that_never_sends_a_frame_is_a_disconnect() {
+        let (mut state, _, start) = watched();
+        state.tick_at(start + secs(31));
+        assert_eq!(state.phase, problem("Camera disconnected"));
+    }
+
+    #[test]
+    fn an_interruption_cancels_an_active_dictation_only() {
+        let (mut state, _, _) = watched();
+        state.interrupt();
+        assert_eq!(state.phase, Phase::Idle);
+
+        state.start_from_window();
+        state.interrupt();
+        assert_eq!(state.phase, Phase::Idle);
+
+        state.simulate_pending_review();
+        state.interrupt();
+        assert_eq!(state.phase, Phase::Review);
+    }
+
+    #[test]
+    fn the_setup_guide_moves_on_when_access_is_granted() {
+        use CameraAccess::{Authorized, NotDetermined};
+        let mut state = ready_state();
+        let mut after = |step, before: (CameraAccess, bool), now: (CameraAccess, bool)| {
+            (state.camera_access, state.has_access) = before;
+            state.setup = Some(step);
+            state.update_access(now.0, now.1);
+            state.setup
+        };
+        use SetupStep::{Camera, Practice, Repair, Typing};
+        let none = (NotDetermined, false);
+        let camera = (Authorized, false);
+        let both = (Authorized, true);
+        assert_eq!(after(Camera, none, camera), Some(Typing));
+        assert_eq!(after(Camera, (NotDetermined, true), both), Some(Practice));
+        assert_eq!(after(Typing, camera, both), Some(Practice));
+        assert_eq!(after(Repair, camera, both), Some(Practice));
+        assert_eq!(after(Typing, none, (NotDetermined, true)), Some(Camera));
+        // Nothing gained: the step the user opened stays.
+        assert_eq!(after(Camera, camera, camera), Some(Camera));
+        assert_eq!(after(Typing, both, both), Some(Typing));
+        // Practice goes back when access is lost.
+        assert_eq!(after(Practice, both, camera), Some(Typing));
+    }
+
+    #[test]
+    fn granting_access_with_held_words_closes_the_guide() {
+        let mut state = ready_state();
+        state.simulate_pending_review();
+        state.has_access = false;
+        state.setup = Some(SetupStep::Typing);
+        state.refresh_access();
+        assert_eq!(state.setup, None);
+        assert_eq!(state.phase, Phase::Review);
     }
 
     fn unmodelled_state(name: &str, downloader: StubModelDownloader) -> DictationState {
