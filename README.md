@@ -55,7 +55,7 @@ To [use a compatible English model](docs/models.md#custom-english-model), open *
 
 ## Privacy
 
-Comilla works offline after model setup. Camera frames and the last result stay in memory on your Mac. The app saves no clips or transcript history. It stores settings and saved phrases in local preferences. Clear sensitive phrases before you remove the app.
+Comilla works offline after model setup. Camera frames and the last result stay in memory on your Mac. The app saves no clips. It keeps no transcript history unless you turn on **Settings… → Record history**, which is off by default. History holds the recognized text, the destination app’s identifier, timing and local counts in `~/Library/Application Support/Comilla`. It never holds video. **Reset…** in the same place deletes it. Comilla stores settings and saved phrases in local preferences. Reset history and clear sensitive phrases before you remove the app.
 
 Accessibility lets Comilla read the active field and its selection. Comilla checks focus before writing. It refuses secure fields and secure keyboard input. Some editors do not support direct typing. The destination app controls what happens to text after insertion.
 
