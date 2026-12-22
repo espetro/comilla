@@ -196,23 +196,54 @@ class Converter(unittest.TestCase):
             self.assertTrue(statuses[name].startswith("accepted"), name)
         self.assertEqual(statuses[export_history.PROVENANCE_ID], "candidate")
 
+
+class HistoryExport(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.folder)
+
     def test_history_export(self):
-        entry = {"id": "A", "language": "en", "final_text": "hello word", "corrections": []}
+        entry = {"id": "A", "language": "en", "final_text": "hello word", "corrections": [],
+                 "model_version": "en-default@test", "latency_ms": 250, "ts": "2026-12-22T12:00:00Z"}
         history = self.folder / "history.jsonl"
         history.write_text("\n".join([
             json.dumps(entry),
             json.dumps({**entry, "corrections": [{"from": "word", "to": "world"}]}),
-            json.dumps({**entry, "id": "B"}),
+            json.dumps({**entry, "id": "B", "final_text": "goodbye", "corrections": []}),
             '{"id": "cut',
         ]))
-        out = self.folder / "rows.jsonl"
-        export_history.main(["--history", str(history), "--out", str(out)])
-        a, b = map(json.loads, out.read_text().splitlines())
-        self.assertEqual((a["transcript"], a["label_source"]), ("hello world", "user_corrected"))
+        out = self.folder / "bundle"
+        self.assertEqual(export_history.main(["--history", str(history), "--out", str(out),
+                                              "--speaker-id", "s1"]), 0)
+        manifest = json.loads((out / "manifest.json").read_text())
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(set(manifest), {
+            "schema_version", "exported_at", "counts", "date_range", "consent", "provenance", "crops"})
+        self.assertEqual(manifest["counts"], {"entries": 2, "corrected": 1, "no_crops": 2, "with_crops": 0})
+        self.assertEqual(manifest["provenance"]["checkpoint_label"], "research-only")
+        self.assertFalse(manifest["provenance"]["trainable"])
+        self.assertEqual(manifest["crops"]["status"], "no_crops")
+        self.assertEqual(manifest["crops"]["labels_rows"], 0)
+        self.assertTrue(manifest["consent"]["local_only"])
+        self.assertFalse(manifest["consent"]["video_capture"])
+        a, b = map(json.loads, (out / "entries.jsonl").read_text().splitlines())
+        self.assertEqual(set(a), {
+            "id", "ts", "language", "original", "corrected", "latency_ms", "duration_ms",
+            "model_id", "crop_status", "label_source", "transcript", "video_path",
+            "speaker_id", "split", "license", "provenance_id", "missing_fields"})
+        self.assertEqual((a["original"], a["corrected"], a["label_source"]),
+                         ("hello word", "hello world", "user_corrected"))
         self.assertEqual(b["label_source"], "model_output")
         self.assertIsNone(a["video_path"])
-        self.assertIn("video_path", a["missing_fields"])
-        self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+        self.assertIsNone(a["duration_ms"])
+        self.assertEqual(a["crop_status"], "no_crops")
+        self.assertEqual(a["speaker_id"], "s1")
+        self.assertEqual((out / "labels/train.csv").read_text(), "")
+        for name in ("manifest.json", "entries.jsonl", "labels/train.csv"):
+            self.assertEqual((out / name).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(export_history.main(["--history", str(history), "--out", str(out)]), 1)
 
 
 if __name__ == "__main__":
