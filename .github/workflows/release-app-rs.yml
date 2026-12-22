@@ -1,9 +1,9 @@
 # Packages the GPUI shell (app-rs) for macOS and Windows.
 #
-# A tag `release/vX.Y.Z`, where X.Y.Z is the version in app-rs/Cargo.toml, builds both and
-# creates a DRAFT release. A person publishes it. Pull requests that touch the packaging build
-# the same archives as workflow artifacts, with no secrets and no release.
-# Plain `v*` tags belong to the Swift app and do not run this.
+# A tag `vX.Y.Z-YYYYMMDD-N` — the app-rs/Cargo.toml version, a date and an iteration —
+# builds both and publishes a PRE-RELEASE (beta). Plain `vX.Y.Z` tags belong to the
+# Swift app and do not run this. Pull requests that touch the packaging build the same
+# archives as workflow artifacts, with no secrets and no release.
 #
 # Repository secrets, all optional. Without them the macOS build is ad-hoc signed and not
 # notarized, and the run carries a warning.
@@ -18,7 +18,7 @@
 name: Release app-rs
 on:
   push:
-    tags: ['release/*']
+    tags: ['v*-*-*']
   pull_request:
     paths:
       - .github/workflows/release-app-rs.yml
@@ -43,8 +43,9 @@ jobs:
         if: github.event_name == 'push'
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' app-rs/Cargo.toml | head -n 1)
-          if [ "$GITHUB_REF_NAME" != "release/v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match app-rs version $version."
+          tag="${GITHUB_REF_NAME#v}"
+          if ! [[ "$tag" =~ ^${version}-[0-9]{8}-[0-9]+$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME is not v${version}-YYYYMMDD-N for app-rs version $version."
             exit 1
           fi
       - name: Build
@@ -112,7 +113,7 @@ jobs:
           path: app-rs/target/dist/*.zip*
           if-no-files-found: error
 
-  draft:
+  release:
     needs: [macos, windows]
     # The Windows preview must not hold back the macOS archive.
     if: ${{ !cancelled() && github.event_name == 'push' && needs.macos.result == 'success' }}
@@ -125,7 +126,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Create or update the draft release
+      - name: Create or update the prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -133,9 +134,9 @@ jobs:
         run: |
           (cd dist && sha256sum -c ./*.sha256)
           cat > notes.md <<'NOTES'
-          Draft build of the app-rs shell. Check the signing warnings on the workflow run before publishing.
+          Beta build of the app-rs shell.
 
-          The archives hold no recognition model. The Windows zip uses the real camera, ONNX decode and UIA typing; it has not been run on Windows hardware.
+          The archives hold no recognition model; the app downloads weights on first run. The Windows zip uses the real camera, ONNX decode and UIA typing; it has not been run on Windows hardware.
           NOTES
           if draft=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
             if [ "$draft" != true ]; then
@@ -144,6 +145,6 @@ jobs:
             fi
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --draft --verify-tag --latest=false \
-              --title "Comilla app-rs ${TAG#release/v}" --notes-file notes.md
+            gh release create "$TAG" dist/* --verify-tag --latest=false --prerelease \
+              --title "Comilla app-rs ${TAG#v}" --notes-file notes.md
           fi

@@ -41,4 +41,6 @@ See `CONTRIBUTING.md` for the full check list and `docs/evaluation.md` for recog
 
 ## Milestone position
 
-Current: M1 complete (ONNX pipeline, Rust decode, parity gate, MLX-macOS/ONNX-portable split recorded). M2 in progress: GPUI shell runs real capture/decode/insert backends on macOS; camera preview and MediaPipe openness recalibration in flight. Next unblocked: M2.5 Windows/Linux bring-up after the macOS parity gate; M3.5/M3.6 wait on accepted-provenance data (issues #29/#42 are user decisions); M5 deferred.
+Integration branch: `develop` (all work lands there via PRs; `plan/autonomous-roadmap` is superseded). app-rs releases: tag `vX.Y.Z-YYYYMMDD-N` publishes a GitHub prerelease — see `docs/releasing-app-rs.md`.
+
+Current: M1 complete (ONNX pipeline, Rust decode, parity gate, MLX-macOS/ONNX-portable split recorded). M2 code-complete on all three OSes: GPUI shell runs real capture/decode/insert backends on macOS (AVFoundation/AX), Windows (Media Foundation+MJPEG/UIA) and Linux (V4L2+MJPEG/AT-SPI); pending only real-hardware verification. M3 in progress: YouTube-Commons fetch pipeline accepted and bulk-fetching; Kaggle auto_avsr recipe real; dataset manifest + M3.5 suite generator landed; M3.6 scratch training waits on accumulated clips. M5 deferred.

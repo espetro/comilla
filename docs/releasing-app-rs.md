@@ -1,6 +1,6 @@
 # Release app-rs
 
-`app-rs` is the GPUI shell. It is not the shipping app: the Swift app is, and has its [own release steps](releasing.md). Publishing any build is a person's decision (`docs/autonomy-policy.md`), so the workflow only ever creates drafts.
+`app-rs` is the GPUI shell. It is not the shipping app: the Swift app is, and has its [own release steps](releasing.md). Tags in the `vX.Y.Z-YYYYMMDD-N` scheme publish GitHub **pre-releases** (beta) automatically; anything else stays a person's decision (`docs/autonomy-policy.md`).
 
 ## What a release contains
 
@@ -17,10 +17,10 @@ Each comes with a `.sha256` file. Neither holds a recognition model. The English
 
 ## Cut a release
 
-1. Set the version, run `forge build` so `Cargo.lock` follows, and merge.
-2. Tag the commit `release/vX.Y.Z` and push the tag. Plain `v*` tags belong to the Swift app.
-3. Watch the `Release app-rs` run. It fails if the tag and the version differ. Read its warnings: they say whether the macOS app was signed and notarized.
-4. Download the draft's archives, check them on real machines, then publish the draft.
+1. Set the version in `app-rs/Cargo.toml`, run `forge build` so `Cargo.lock` follows, and merge to `develop`.
+2. Tag the commit `vX.Y.Z-YYYYMMDD-N` — the Cargo.toml version, the date, and an iteration number starting at 1 — and push the tag. Plain `vX.Y.Z` tags belong to the Swift app and do not trigger this workflow.
+3. The `Release app-rs` run builds macOS and Windows and publishes a **prerelease** on that tag. It fails if the tag's version does not match `Cargo.toml`. Read its warnings: they say whether the macOS app was signed and notarized.
+4. Check the prerelease's archives on real machines. Iteration N+1 on the same day gets the next number; the tag and version must still match.
 
 A pull request that touches the packaging files builds the same archives as workflow artifacts, without secrets and without a release.
 
