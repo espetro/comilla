@@ -79,6 +79,7 @@ Every asset that enters an evaluation suite is registered here. The harness refu
 | M3.5 permissive held-out set (`eval/datasets/shipping-permissive-v1/`) | accepted-provenance data only (M3.1/M3.2 outputs + user-captured pairs) | accepted | not built yet; every clip needs its own row above before it lands here. The one suite that may gate a shipping artifact |
 | M3 research reference suite (`eval/datasets/research-reference-en/`) | research-only corpora (LRS3/GRID class) | research-only | informational only; isolated from the shipping gate |
 | M2.3 offset-study clip (NASA astronaut-candidate interview, `jsc2021m000284`, 12 s cut) | NASA media usage guidelines; not committed to the repo, fetched per `crates/capture/README.md` recipe | accepted (fixture only) | landmark-parity measurement in `tools/offset-study/`; test data only, never training data |
+| M2.3 offset-study rerun clips (`nasa2` = same `jsc2021m000284` video, `-ss 280 -t 12`; `grid-s4` = ten concatenated GRID speaker-4 sentences, `s4_*.mpg` re-encoded 25 fps) | NASA media usage guidelines (same video as the row above); GRID CC BY 4.0 Cooke et al. 2006, same accepted source as `vsr-eval-grid` | accepted (fixture only) | landmark-parity rerun in `tools/offset-study/` (issue #10 follow-up, 2026-12-22); measurement inputs only, never training data; media not committed |
 
 ## Conventions
 
