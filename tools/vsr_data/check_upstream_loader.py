@@ -117,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "ok": not problems,
                     "upstream": str(args.upstream),
+                    "torch": torch.__version__,
                     "subset": args.subset,
                     "clips": len(dataset),
                     "batches": batches,
