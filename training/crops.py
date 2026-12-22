@@ -10,9 +10,16 @@ such as ``/kaggle/input/comilla-vsr/``:
 
 CSV row: ``dataset,rel_path,input_length,token_id_str`` where ``rel_path``
 is relative to ``<root>/<dataset>/`` and ``input_length`` is the frame
-count. Mouth crops are 88x88 grayscale @25 fps after
-``preparation/`` face-align + mouth ROI (the step some forks call
-``crop_mouth.py``).
+count. The row is four comma-separated fields and nothing else: upstream
+splits it into four names (``datamodule/av_dataset.py:56``) and resolves the
+media as ``<root>/<dataset>/<rel_path>``
+(``datamodule/av_dataset.py:62``).
+
+The stored frames are 96x96 grayscale @25 fps
+(``preparation/detectors/mediapipe/video_process.py:59-60``); upstream crops
+them to 88x88 when it reads them (``datamodule/transforms.py:94`` for train,
+``datamodule/transforms.py:102`` for val and test). The preparation step is
+the face-align plus mouth ROI the forks call ``crop_mouth.py``.
 
 This module validates that layout and can build a tiny synthetic tree for
 the local CPU smoke. It does not download datasets and does not implement
@@ -35,7 +42,9 @@ LABEL_NAME = f"{DATASET_NAME}_train_transcript_lengths_seg16s.csv"
 KAGGLE_INPUT = Path("/kaggle/input/comilla-vsr")
 
 # Production invariant. Smoke crops are smaller so the local run stays in seconds.
-PRODUCTION_CROP_HW = (88, 88)
+# Upstream stores 96x96 mouth patches and crops them to 88x88 at read time.
+PRODUCTION_CROP_HW = (96, 96)
+LOAD_CROP_HW = (88, 88)
 SMOKE_CROP_HW = (16, 16)
 SMOKE_FRAMES = 8
 
@@ -89,6 +98,20 @@ def read_crop(path: os.PathLike | str) -> tuple[int, int, int, bytes]:
         return frames, height, width, payload
 
 
+def read_media(path: os.PathLike | str) -> tuple[int, bytes]:
+    """Return ``(frames, payload)`` for a smoke crop or for a real media file.
+
+    A real tree holds mp4 mouth crops, so the stub model cannot read pixels out of them.
+    For those files the frame count is unknown and the payload is the file bytes, which
+    is enough to measure load throughput.
+    """
+    try:
+        frames, _height, _width, payload = read_crop(path)
+        return frames, payload
+    except ValueError:
+        return 0, Path(path).read_bytes()
+
+
 def crop_mean(payload: bytes) -> float:
     if not payload:
         return 0.0
@@ -96,9 +119,36 @@ def crop_mean(payload: bytes) -> float:
 
 
 def parse_label_line(line: str) -> tuple[str, str, int, tuple[int, ...]]:
-    dataset, rel_path, input_length, token_id_str = line.split(",", 3)
-    tokens = tuple(int(part) for part in token_id_str.split() if part)
-    return dataset, rel_path, int(input_length), tokens
+    """Parse one auto_avsr label row.
+
+    Upstream splits the row on every comma and unpacks it into four names
+    (``datamodule/av_dataset.py:56``), so a row with a fifth comma breaks the
+    loader. This parser keeps that rule: exactly four fields, and a token
+    field that holds only integers separated by whitespace. A pair of double
+    quotes around the token field is stripped, because older Comilla exports
+    wrote one and upstream would choke on it.
+    """
+    fields = line.split(",")
+    if len(fields) != 4:
+        raise ValueError(
+            f"expected 4 comma-separated fields, found {len(fields)}: {line!r}"
+        )
+    dataset, rel_path, input_length, token_id_str = (part.strip() for part in fields)
+    if token_id_str.startswith('"') and token_id_str.endswith('"') and len(token_id_str) >= 2:
+        token_id_str = token_id_str[1:-1].strip()
+    if not dataset or not rel_path:
+        raise ValueError(f"empty dataset or rel_path: {line!r}")
+    try:
+        frames = int(input_length)
+    except ValueError as error:
+        raise ValueError(f"input_length is not an integer: {line!r}") from error
+    if frames <= 0:
+        raise ValueError(f"input_length must be positive: {line!r}")
+    try:
+        tokens = tuple(int(part) for part in token_id_str.split() if part)
+    except ValueError as error:
+        raise ValueError(f"token id is not an integer: {line!r}") from error
+    return dataset, rel_path, frames, tokens
 
 
 def inspect_root(root: os.PathLike | str, label_name: str = LABEL_NAME) -> DataContract:
@@ -109,11 +159,14 @@ def inspect_root(root: os.PathLike | str, label_name: str = LABEL_NAME) -> DataC
     missing: list[str] = []
     if not label_path.is_file():
         return DataContract(root, label_path, (), (str(label_path),))
-    for raw in label_path.read_text().splitlines():
+    for number, raw in enumerate(label_path.read_text().splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        dataset, rel_path, input_length, tokens = parse_label_line(line)
+        try:
+            dataset, rel_path, input_length, tokens = parse_label_line(line)
+        except ValueError as error:
+            raise ValueError(f"{label_path}:{number}: {error}") from error
         path = root / dataset / rel_path
         record = CropRecord(dataset, rel_path, input_length, tokens, path)
         records.append(record)
@@ -161,7 +214,7 @@ def measure_crop_throughput(contract: DataContract) -> dict:
     start = time.perf_counter()
     total_bytes = 0
     for record in contract.records:
-        _, _, _, payload = read_crop(record.path)
+        _, payload = read_media(record.path)
         total_bytes += len(payload)
     seconds = time.perf_counter() - start
     crops = len(contract.records)

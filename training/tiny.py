@@ -10,7 +10,7 @@ import hashlib
 import random
 from dataclasses import dataclass
 
-from training.crops import CropRecord, crop_mean, read_crop
+from training.crops import CropRecord, crop_mean, read_media
 
 
 @dataclass
@@ -55,7 +55,7 @@ class TinyVSR:
         return {"backend": self.name, "width": self.config.width, "lr": self.config.lr}
 
     def step_on_crop(self, record: CropRecord) -> tuple[float, int]:
-        _frames, _h, _w, payload = read_crop(record.path)
+        _frames, payload = read_media(record.path)
         mean = crop_mean(payload)
         target = (sum(record.token_ids) / max(len(record.token_ids), 1)) / 50.0
         pred = (sum(self.weights) / len(self.weights)) * mean + self.bias
