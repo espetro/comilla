@@ -25,6 +25,7 @@ import sentencepiece
 sys.path.insert(0, str(Path(__file__).parent))
 import crop_video as cv
 import export_history
+import youtube_fetch as yf
 
 REGISTER = """## Corpora
 | Dataset | License | Status |
@@ -195,6 +196,62 @@ class Converter(unittest.TestCase):
         for name in ("GRID", "AMI Meeting Corpus", "Lombard GRID", "DeepLips"):
             self.assertTrue(statuses[name].startswith("accepted"), name)
         self.assertEqual(statuses[export_history.PROVENANCE_ID], "candidate")
+
+
+class YoutubeFetch(unittest.TestCase):
+    JSON3 = json.dumps({"events": [
+        {"tStartMs": 0, "dDurationMs": 0, "segs": []},
+        {"tStartMs": 1000, "dDurationMs": 2000, "segs": [{"utf8": "hello "}, {"utf8": "world"}]},
+        {"tStartMs": 3200, "dDurationMs": 1500, "segs": [{"utf8": "again\n"}]},
+        {"tStartMs": 9000, "dDurationMs": 3000, "segs": [{"utf8": "later clip"}]},
+    ]})
+
+    VTT = """WEBVTT
+
+00:00:01.000 --> 00:00:03.000
+<i>hello world</i>
+
+00:00:05.500 --> 00:00:07.000
+second cue
+"""
+
+    def test_parse_json3(self):
+        cues = yf.parse_json3(self.JSON3)
+        self.assertEqual([(c.start, c.end, c.text) for c in cues],
+                         [(1.0, 3.0, "hello world"), (3.2, 4.7, "again"), (9.0, 12.0, "later clip")])
+
+    def test_parse_vtt(self):
+        cues = yf.parse_vtt(self.VTT)
+        self.assertEqual([(c.start, c.end, c.text) for c in cues],
+                         [(1.0, 3.0, "hello world"), (5.5, 7.0, "second cue")])
+
+    def test_windows_group_and_pad(self):
+        cues = yf.parse_json3(self.JSON3)
+        windows = yf.windows_from_cues(cues, min_s=4.0, max_s=14.0)
+        # First two cues are 0.2 s apart and merge into one ~4.45 s window; the third is separate.
+        self.assertEqual(len(windows), 1)  # "later clip" is only 3.3 s < min_s
+        self.assertAlmostEqual(windows[0].start, 0.7)
+        self.assertAlmostEqual(windows[0].end, 5.0)
+        self.assertEqual(windows[0].text, "hello world again")
+
+    def test_license_and_language_gates(self):
+        row = {"license": "Creative Commons Attribution license (reuse allowed)",
+               "transcription_language": "en", "original_language": "en"}
+        self.assertTrue(yf.license_ok(row))
+        self.assertTrue(yf.language_ok(row, "en"))
+        self.assertFalse(yf.language_ok({**row, "transcription_language": "de"}, "en"))
+        self.assertFalse(yf.language_ok({**row, "original_language": "de"}, "en"))
+        self.assertTrue(yf.language_ok({**row, "original_language": "de"}, "en",
+                                       strict_original=False))
+        self.assertFalse(yf.license_ok({**row, "license": "Standard YouTube License"}))
+
+    def test_pick_caption_track_prefers_manual_and_json3(self):
+        info = {"subtitles": {"en": [{"ext": "vtt"}]},
+                "automatic_captions": {"en": [{"ext": "json3"}, {"ext": "vtt"}], "de": [{"ext": "vtt"}]}}
+        self.assertEqual(yf.pick_caption_track(info, "en"), ("subs", "vtt"))
+        self.assertEqual(yf.pick_caption_track({"automatic_captions": info["automatic_captions"]}, "en"),
+                         ("auto", "json3"))
+        self.assertIsNone(yf.pick_caption_track(info, "es"))
 
 
 class HistoryExport(unittest.TestCase):
