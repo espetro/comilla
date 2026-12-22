@@ -82,6 +82,10 @@ Mouth one saved phrase. Pause for about a second before the next one. Comilla wa
 
 Each language has its own list of up to 50 phrases. Each phrase can have up to 160 characters. Turn off **Match only these phrases** to return to free dictation. Click **Clear** and **Save** to remove a list.
 
+## History
+
+Turn on **Settings… → Record history** to keep dictated text, app identifiers and counts on this Mac. It is off by default and never stores video. **Export dataset…** writes a local folder of text pairs you choose (`manifest.json` and `entries.jsonl`); nothing leaves the Mac. **Reset…** deletes the store.
+
 ## Update or remove Comilla
 
 Keep any unsent text. Click the smiling quotes in the menu bar. Choose **Quit Comilla**. Closing the window leaves the app in the menu bar.
