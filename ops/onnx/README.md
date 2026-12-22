@@ -78,7 +78,7 @@ differences: at most 5e-3 of drift and at least 99% frame agreement for the FP32
 
 ## Measured
 
-On an Apple silicon Mac, Python 3.11, torch 2.8.0, onnxruntime 1.23.2:
+On an Apple silicon Mac, Python 3.11, torch 2.8.0, onnx 1.24.0, onnxruntime 1.32.0:
 
 | graph | size | against PyTorch |
 |---|---|---|
