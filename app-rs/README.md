@@ -50,7 +50,7 @@ This runs the recording through the same capture, segmentation, model and state 
 
 As in the Swift app, words are typed while you mouth them, once two reads agree, into the field that had focus when you started. Typed words are never revised, so the text can differ from what a last read of the whole utterance would give. If a write fails, nothing more is typed and the rest is held for review. Cancelling leaves what was already typed. The lip-movement thresholds that split utterances (START=0.043, SUSTAIN=0.030) were tuned on Apple Vision; on GRID they match MediaPipe's six-frame spread, so they stay.
 
-History is opt-in and off by default, same files as the Swift app (`history.jsonl`, `metrics.json`, `profile.json` under Application Support/Comilla). Learn-from-history builds a permille bonus vector for beam and hybrid decode; greedy CTC (the default) and phrase match ignore it. There is no review-screen editor yet, so history rows are model output with empty corrections. Dataset export stays on the Swift settings button.
+History is opt-in and off by default, same files as the Swift app (`history.jsonl`, `metrics.json`, `profile.json` under Application Support/Comilla). Learn-from-history builds a permille bonus vector for beam and hybrid decode; greedy CTC (the default) and phrase match ignore it. Held words can be edited before Insert, and a changed text is recorded as a correction. Dataset export stays on the Swift settings button.
 
 ## Flags
 
