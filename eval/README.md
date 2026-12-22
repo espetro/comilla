@@ -100,6 +100,8 @@ A `fixture` backend reads stored hypotheses from the JSONL file named in `hypoth
 
 When a manifest has a `compare` block, the harness runs both backends over the same clips and reports the metric as the difference: `wer_delta` is the candidate's error rate minus the reference's. `max_wer_delta` in the thresholds caps it. This is the shape of the M1.4 parity gate.
 
+Latency bounds are opt-in threshold keys: `max_window_latency_ms_37` caps the candidate backend's mean `window_latency_ms` at T=37, `max_compare_window_latency_ms_73` caps the compare backend's, and dropping the `_<T>` suffix bounds every reported window length. They apply to the per-T means the sidecar reports, fail the run when exceeded, and fail when a declared window length was never reported. Records evaluated against a bound gain a `window_latency_thresholds` column with the observed means. See `docs/eval-plan.md` for the MLX budget these keys enforce.
+
 ## Score records
 
 One JSONL row per run, appended to `eval/results.jsonl`:

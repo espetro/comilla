@@ -371,6 +371,122 @@ class FixtureRunTests(unittest.TestCase):
         self.assertNotEqual(first, second)
 
 
+class WindowLatencyThresholdTests(unittest.TestCase):
+    def _run(self, directory, thresholds, compare_windows):
+        root = Path(directory)
+        (root / "clips").mkdir()
+        (root / "clips" / "a.gray").write_bytes(b"clip")
+        (root / "refs.jsonl").write_text(
+            '{"id": "a", "text": "one two"}\n', encoding="utf-8"
+        )
+        candidate = root / "candidate.py"
+        reference = root / "reference.py"
+        candidate.write_text(
+            "import sys\n"
+            "print('one two')\n"
+            "print('COMILLA_EVAL {\"window_latency_ms\": {\"37\": 100.0}}', "
+            "file=sys.stderr)\n",
+            encoding="utf-8",
+        )
+        windows = json.dumps(compare_windows)
+        reference.write_text(
+            "import sys\n"
+            "print('one two')\n"
+            f"print('COMILLA_EVAL {{\"window_latency_ms\": {windows}}}', "
+            "file=sys.stderr)\n",
+            encoding="utf-8",
+        )
+        manifest = root / "parity.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "id": "parity-latency",
+                    "kind": "runtime-parity",
+                    "provenance": {"status": "research-only"},
+                    "lang": "en",
+                    "clips_dir": "clips",
+                    "references": "refs.jsonl",
+                    "backend": {
+                        "kind": "command",
+                        "command": ["python3", str(candidate)],
+                        "args": ["{clip}"],
+                    },
+                    "compare": {
+                        "kind": "command",
+                        "command": ["python3", str(reference)],
+                        "args": ["{clip}"],
+                    },
+                    "thresholds": thresholds,
+                }
+            ),
+            encoding="utf-8",
+        )
+        suite = suites.load_manifest(manifest)
+        return score_suite(suite, results_path=root / "results.jsonl")
+
+    def test_no_latency_threshold_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = self._run(directory, {"max_wer_delta": 0.01}, {"37": 99999.0})
+            self.assertEqual(outcome.verdict, "pass")
+            self.assertNotIn("window_latency_thresholds", outcome.record)
+
+    def test_met_latency_threshold_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = self._run(
+                directory,
+                {"max_compare_window_latency_ms_37": 552.0},
+                {"37": 367.7},
+            )
+            self.assertEqual(outcome.verdict, "pass")
+            self.assertEqual(outcome.failures, [])
+            checked = outcome.record["window_latency_thresholds"]
+            self.assertEqual(checked["max_compare_window_latency_ms_37@T37"]["bound_ms"], 552.0)
+            self.assertEqual(checked["max_compare_window_latency_ms_37@T37"]["observed_ms"], 367.7)
+
+    def test_exceeded_latency_threshold_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = self._run(
+                directory,
+                {"max_compare_window_latency_ms_37": 552.0},
+                {"37": 900.0},
+            )
+            self.assertEqual(outcome.verdict, "fail")
+            self.assertTrue(
+                any("window latency" in f and "900.0 ms" in f for f in outcome.failures)
+            )
+
+    def test_unreported_window_length_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = self._run(
+                directory,
+                {"max_compare_window_latency_ms_151": 997.0},
+                {"37": 100.0},
+            )
+            self.assertEqual(outcome.verdict, "fail")
+            self.assertTrue(any("T=151" in f for f in outcome.failures))
+
+    def test_candidate_side_latency_threshold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = self._run(
+                directory,
+                {"max_window_latency_ms_37": 50.0},
+                {"37": 10.0},
+            )
+            self.assertEqual(outcome.verdict, "fail")
+            self.assertTrue(any("100.0 ms" in f for f in outcome.failures))
+
+    def test_unsuffixed_bound_covers_every_reported_length(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = self._run(
+                directory,
+                {"max_compare_window_latency_ms": 500.0},
+                {"37": 100.0, "73": 600.0},
+            )
+            self.assertEqual(outcome.verdict, "fail")
+            self.assertTrue(any("T=73" in f for f in outcome.failures))
+            self.assertFalse(any("T=37" in f for f in outcome.failures))
+
+
 class GridEvalSetTests(unittest.TestCase):
     COMMANDS = {"bin", "lay", "place", "set"}
     COLORS = {"blue", "green", "red", "white"}

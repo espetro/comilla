@@ -84,7 +84,7 @@ Gate bounds for M1.4, as recorded in the roadmap:
 | --- | --- | --- |
 | WER delta, ONNX-int8 vs MLX | not worse than the reference by more than 1.0 point | harness `wer_delta`, threshold `max_wer_delta` |
 | Mean per-clip argmax-frame agreement vs MLX | at least 0.95 | backend reports frame-level agreement; the harness records it as an extra column when M1.2 lands |
-| Latency per window at T=37/73/151 (macOS MLX encode) | 552 / 884 / 997 ms | `compare_window_latency_ms`; documented budget, not a harness threshold yet |
+| Latency per window at T=37/73/151 (macOS MLX encode) | 552 / 884 / 997 ms | `compare_window_latency_ms`; harness thresholds `max_compare_window_latency_ms_<T>` |
 | No clip empty where the reference is not | hard failure | backend reports it |
 
 Wired 2026-12-22: the candidate is `eval/backends/onnx.py` → compiled `decode --eval` (ONNX-int8 CTC beam); the compare backend is `eval/backends/mlx.py` → compiled `lipread --eval` (MLX hybrid). Both consume the same `.gray` mouth crops. Argmax agreement and window latency come from a `COMILLA_EVAL` JSON sidecar on stderr. The harness scores those compiled binaries, not a Python model (AGENTS.md rule 4).
@@ -102,9 +102,9 @@ Decode tiers (M1.1 mapping, macOS MLX path):
 
 ONNX/ORT has no macOS latency obligation. Portable-runtime bounds wait on Windows/Linux bring-up (M2.5). The ORT EP spike (decisions.md, 2026-12-22) measured best-correct ORT still ~2.7-3.6x slower than MLX on encode; that is why this budget is MLX-only.
 
-These numbers are a documented budget. They are not wired into suite manifests, so a slower MLX window does not fail the harness until a later change adds a threshold.
+These numbers are now wired into the manifests as opt-in latency thresholds (2026-12-22). `compare_window_latency_ms` is unambiguously the compare backend's sidecar field, and in both parity suites the compare backend is `eval/backends/mlx.py` (`lipread --eval`, MLX), so the bound lands on the MLX side it was derived from. `onnx-mlx-parity` carries all three bounds; `vsr-eval-grid` carries T=37/73 only because its clips never reach T=151 and a declared bound on an unreported window length fails the run. The bounds are machine-specific (measured on this Mac's MLX path); a run on different hardware can fail them, which is the intended signal, not noise to route around.
 
-Thresholds in `eval/suites/onnx-mlx-parity.json`, kept from this table: `max_wer_delta` 0.01 (one WER point) and `min_argmax_agreement` 0.95 (the INT8-vs-PyTorch speech-clip bound in `ops/onnx/regress.py`). Changing either needs a migration note. The latency budget is not a manifest threshold.
+Thresholds in `eval/suites/onnx-mlx-parity.json`, kept from this table: `max_wer_delta` 0.01 (one WER point), `min_argmax_agreement` 0.95 (the INT8-vs-PyTorch speech-clip bound in `ops/onnx/regress.py`), and the three `max_compare_window_latency_ms_<T>` bounds above. Changing any of them needs a migration note. The candidate-side `max_window_latency_ms_<T>` keys exist for the same check on `window_latency_ms`; no manifest sets them yet (ORT bounds wait on M2.5).
 
 ### M3.5: permissive shipping gate
 
@@ -160,7 +160,8 @@ The note goes here, in this section, with the date, what changed, which records 
 - 2026-12-23: the harness and the normalization version `v1` landed together, before any quality number existed.
 - 2026-12-22 (M1.4 wiring): command backends may emit a `COMILLA_EVAL` sidecar; `.gray` crops are accepted as clips; a reference row with empty `text` is kept out of corpus WER (latency/argmax probe) so insertions on unlabeled clips cannot inflate the number. Records from before this date have no `argmax_agreement` column and are not comparable on that check. `v1` text numbers are still comparable.
 - 2026-12-22 (labeled GRID set): new suite `vsr-eval-grid` (kind `runtime-parity`, provenance `accepted`). Same backends and thresholds as `onnx-mlx-parity`. Different clips, so its `dataset_hash` is not comparable with the two-clip smoke rows. Thresholds unchanged.
-- 2026-12-22 (M1.4 latency budget): the latency row of the M1.4 table now has concrete macOS MLX encode-window bounds (552 / 884 / 997 ms at T=37/73/151), derived as `ceil(recorded mean × 1.5)` from `compare_window_latency_ms`. Existing records remain comparable on that field. The bound is not a harness threshold, so old rows are not retroactively pass/fail on latency. ONNX/ORT bounds are not set here.
+- 2026-12-22 (M1.4 latency budget): the latency row of the M1.4 table now has concrete macOS MLX encode-window bounds (552 / 884 / 997 ms at T=37/73/151), derived as `ceil(recorded mean × 1.5)` from `compare_window_latency_ms`. Existing records remain comparable on that field. ONNX/ORT bounds are not set here.
+- 2026-12-22 (latency thresholds wired): the budget above is now enforced. Suite manifests gained opt-in `max_(compare_)?window_latency_ms[_<T>]` threshold keys that fail the run when the recorded mean window latency exceeds the bound; `onnx-mlx-parity` sets all three MLX bounds and `vsr-eval-grid` sets T=37/73. Old records carry the same `compare_window_latency_ms` means, so they can be checked against the bounds after the fact, but no old row was pass/fail on latency and none is retroactively. Records also gain a `window_latency_thresholds` column with the observed means when a bound is declared.
 
 ## How this connects to the rest of the repository
 
