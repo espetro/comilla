@@ -1,6 +1,8 @@
 mod backends;
+mod history;
 mod live_words;
 mod models;
+mod personalization;
 mod platform;
 mod real;
 mod services;

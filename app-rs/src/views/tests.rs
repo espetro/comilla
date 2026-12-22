@@ -244,3 +244,20 @@ fn recording_previews_and_stopping_hides_it(cx: &mut TestAppContext) {
     pump(&state, false, cx);
     assert!(!shows_preview(cx));
 }
+
+#[gpui::test]
+fn settings_history_toggles_redraw(cx: &mut TestAppContext) {
+    let (state, view, cx) = open(cx, ready());
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_settings(window, cx)));
+    redraw(cx);
+    state.update(cx, |st, _| st.set_record_history(true));
+    redraw(cx);
+    state.update(cx, |st, _| st.set_learn_history(true));
+    redraw(cx);
+    state.update(cx, |st, _| st.set_learn_history(false));
+    redraw(cx);
+    state.read_with(cx, |st, _| {
+        assert!(st.store.data.history.record_enabled);
+        assert!(!st.store.data.history.learn_enabled);
+    });
+}

@@ -8,6 +8,7 @@ use crate::backends::{
     StubCaptureSource, StubModelDownloader, StubRecognizer, StubTextInserter, TextInserter, Transcript,
 };
 use crate::models::{DownloadStage, ModelFailure, ModelFiles, ModelSetup};
+use crate::history::{DictationLog, Entry as HistoryEntry, InsertFailure};
 use crate::services::hotkeys::format_shortcut_label;
 use crate::store::{Language, LocalStore, PhraseList, ShortcutPref};
 
@@ -127,6 +128,11 @@ pub struct DictationState {
     /// Set while no language model is installed; it replaces every other screen.
     pub model_setup: Option<ModelSetup>,
     pub downloader: Box<dyn ModelDownloader>,
+    /// In-memory dictation log; written to history.jsonl only if recording is on.
+    log: Option<DictationLog>,
+    /// Last held history entry, so a later insert can mark it done. No edit
+    /// surface exists yet, so corrections stay empty.
+    held: Option<HistoryEntry>,
 }
 
 impl DictationState {
@@ -190,6 +196,8 @@ impl DictationState {
             languages: Language::ALL.to_vec(),
             model_setup: None,
             downloader: Box::new(StubModelDownloader::default()),
+            log: None,
+            held: None,
         };
         if !state.store.data.completed_setup {
             state.setup = SetupStep::first(state.camera_access, state.has_access);
@@ -574,6 +582,14 @@ impl DictationState {
         }
         let lang = self.language();
         let phrases = self.phrases();
+        self.recognizer.set_decode_bonus(self.decode_bonus());
+        if !preview_only && self.store.data.history.record_enabled {
+            let mut log = DictationLog::new(lang.key(), self.model_version());
+            log.destination_app = self.destination.clone();
+            self.log = Some(log);
+        } else {
+            self.log = None;
+        }
         if let Err(err) = self.recognizer.start_stream(lang, &phrases) {
             self.stop_camera();
             self.phase = Phase::Problem(err);
@@ -676,7 +692,12 @@ impl DictationState {
         }
         self.has_preview_frame = frame.face_visible;
         if let Some(step) = self.recognizer.feed_frame(&frame) {
-            self.draft = step.draft;
+            self.draft = step.draft.clone();
+            if !self.draft.is_empty() {
+                if let Some(log) = &mut self.log {
+                    log.reading(&self.draft, false);
+                }
+            }
         }
         None
     }
@@ -688,6 +709,9 @@ impl DictationState {
         // Frames that arrived since the last tick are still part of the sentence.
         let _ = self.pump_capture();
         self.stop_camera();
+        if let Some(log) = &mut self.log {
+            log.stop();
+        }
         self.phase = Phase::Reading;
         let transcript = self.recognizer.finish();
         self.complete(transcript);
@@ -713,6 +737,11 @@ impl DictationState {
     /// insert nothing more is typed, so words never land out of order or in a field the user moved
     /// to. Finished words are held for review instead.
     fn write(&mut self, text: &str, is_final: bool) -> bool {
+        if is_final {
+            if let Some(log) = &mut self.log {
+                log.reading(text, true);
+            }
+        }
         let typed = !self.preview_only
             && !self.typing_stopped
             && self.inserter.insert_text(text) == InsertOutcome::Inserted;
@@ -749,9 +778,18 @@ impl DictationState {
         };
         self.inserter.release();
         self.phase = match failure {
-            Some(message) => Phase::Problem(message),
-            None if self.pending.is_empty() => Phase::Inserted,
-            None => Phase::Review,
+            Some(message) => {
+                self.log = None;
+                Phase::Problem(message)
+            }
+            None if self.pending.is_empty() => {
+                self.finish_log(false, None);
+                Phase::Inserted
+            }
+            None => {
+                self.finish_log(true, Some(InsertFailure::Rejected));
+                Phase::Review
+            }
         };
     }
 
@@ -769,11 +807,45 @@ impl DictationState {
         match self.inserter.insert_text(&text) {
             InsertOutcome::Inserted => {
                 self.destination = self.inserter.frontmost_app_name();
+                if let (Some(entry), Some(history)) =
+                    (self.held.take(), self.store.history_store())
+                {
+                    history.inserted(
+                        self.store.data.history.record_enabled,
+                        entry.clone(),
+                        &entry.final_text,
+                        &text,
+                        self.destination.clone(),
+                    );
+                }
                 self.pending.clear();
                 self.phase = Phase::Inserted;
             }
-            InsertOutcome::NoAccess => self.show_setup(SetupStep::Typing),
-            InsertOutcome::NoField | InsertOutcome::Rejected => {
+            InsertOutcome::NoAccess => {
+                if let Some(history) = self.store.history_store() {
+                    history.insert_failed(
+                        self.store.data.history.record_enabled,
+                        InsertFailure::NoAccess,
+                    );
+                }
+                self.show_setup(SetupStep::Typing);
+            }
+            InsertOutcome::NoField => {
+                if let Some(history) = self.store.history_store() {
+                    history.insert_failed(
+                        self.store.data.history.record_enabled,
+                        InsertFailure::NoField,
+                    );
+                }
+                self.phase = Phase::Problem("Choose an editable field".into());
+            }
+            InsertOutcome::Rejected => {
+                if let Some(history) = self.store.history_store() {
+                    history.insert_failed(
+                        self.store.data.history.record_enabled,
+                        InsertFailure::Rejected,
+                    );
+                }
                 self.phase = Phase::Problem("Choose an editable field".into());
             }
         }
@@ -839,6 +911,79 @@ impl DictationState {
         self.preview_only = false;
         self.has_preview_frame = false;
         self.seconds = 0;
+        self.log = None;
+        self.held = None;
+    }
+
+    pub fn set_record_history(&mut self, on: bool) {
+        self.store.data.history.record_enabled = on;
+        if !on {
+            self.store.data.history.learn_enabled = false;
+            self.store.forget_profile();
+        }
+        let _ = self.store.save();
+    }
+
+    pub fn set_learn_history(&mut self, on: bool) {
+        if !self.store.data.history.record_enabled {
+            return;
+        }
+        self.store.data.history.learn_enabled = on;
+        if !on {
+            self.store.forget_profile();
+        }
+        let _ = self.store.save();
+    }
+
+    fn model_version(&self) -> String {
+        let lang = self.language().key();
+        let kind = if self.store.data.model.use_custom {
+            "custom"
+        } else {
+            "default"
+        };
+        format!("{lang}-{kind}@gpui")
+    }
+
+    /// Empty when learning is off or the profile has nothing to say.
+    fn decode_bonus(&self) -> Vec<i32> {
+        let Some(history) = self.store.history_store() else {
+            return Vec::new();
+        };
+        if !self.store.may_learn() {
+            history.forget_profile();
+            return Vec::new();
+        }
+        let tokens = self.models.token_table();
+        crate::personalization::bonus_vector(&history, &self.store, self.language(), &tokens)
+    }
+
+    fn finish_log(&mut self, held: bool, failure: Option<InsertFailure>) {
+        let Some(mut log) = self.log.take() else {
+            return;
+        };
+        if let Some(failure) = failure {
+            log.failed(failure);
+        }
+        let Some(history) = self.store.history_store() else {
+            return;
+        };
+        let text = self.transcript.clone();
+        if text.trim().is_empty() {
+            return;
+        }
+        let entry = log.save(
+            &history,
+            self.store.data.history.record_enabled,
+            &text,
+            held,
+        );
+        if held {
+            self.held = Some(entry);
+        }
+        if self.store.may_learn() {
+            let _ = crate::personalization::profile(&history, &self.store);
+        }
     }
 }
 
@@ -1329,5 +1474,81 @@ mod tests {
         script.say("I have time");
         state.tick();
         assert_eq!(script.typed(), ["I have", "I have time"]);
+    }
+
+    fn temp_store(tag: &str) -> (std::path::PathBuf, LocalStore) {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "comilla-state-hist-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = LocalStore::load_from(dir.join("prefs.json"));
+        store.data.completed_setup = true;
+        (dir, store)
+    }
+
+    fn dictate(state: &mut DictationState) {
+        state.toggle();
+        state.stop();
+    }
+
+    #[test]
+    fn off_by_default_writes_no_history() {
+        let (dir, store) = temp_store("off");
+        let mut state = DictationState::new(store);
+        dictate(&mut state);
+        assert_eq!(state.phase, Phase::Inserted);
+        assert!(!dir.join("history.jsonl").exists());
+        assert!(!dir.join("profile.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_on_writes_model_output_only() {
+        let (dir, mut store) = temp_store("on");
+        store.data.history.record_enabled = true;
+        let mut state = DictationState::new(store);
+        dictate(&mut state);
+        let history = crate::history::History::new(dir.clone());
+        let entries = history.entries();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].corrections.is_empty());
+        assert!(!entries[0].final_text.is_empty());
+        assert!(entries[0].insert_ok);
+        assert!(!dir.join("profile.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learn_off_is_an_empty_bonus() {
+        let (dir, mut store) = temp_store("learn-off");
+        store.data.history.record_enabled = true;
+        store.data.history.learn_enabled = false;
+        let mut state = DictationState::new(store);
+        assert!(state.decode_bonus().is_empty());
+        dictate(&mut state);
+        assert!(!dir.join("profile.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_clears_history_and_profile() {
+        let (dir, mut store) = temp_store("reset");
+        store.data.history.record_enabled = true;
+        store.data.history.learn_enabled = true;
+        let mut state = DictationState::new(store);
+        dictate(&mut state);
+        let history = crate::history::History::new(dir.clone());
+        let _ = crate::personalization::profile(&history, &state.store);
+        assert!(history.profile_path().exists());
+        assert!(!history.entries().is_empty());
+        state.store.reset_history().unwrap();
+        assert!(!history.profile_path().exists());
+        assert!(history.entries().is_empty());
+        assert!(state.store.data.history.record_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

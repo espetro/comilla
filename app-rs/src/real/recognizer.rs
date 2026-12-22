@@ -21,6 +21,7 @@ pub trait Engine {
         frames: &[MouthFrame],
         phrases: &[String],
     ) -> Result<Option<usize>, String>;
+    fn set_bonus(&mut self, _bonus: Vec<i32>) {}
 }
 
 struct Onnx {
@@ -94,6 +95,10 @@ impl Engine for Onnx {
             .match_phrase(&encoded.log_probs, frames.len(), &ids);
         Ok(usize::try_from(index).ok())
     }
+
+    fn set_bonus(&mut self, bonus: Vec<i32>) {
+        self.decoder.set_bonus(bonus);
+    }
 }
 
 /// Greedy longest-match split into English subwords, as `Phrases.header` does.
@@ -144,6 +149,7 @@ enum Request {
     Start {
         id: u64,
         phrases: Option<Vec<String>>,
+        bonus: Vec<i32>,
     },
     Frames {
         frames: Vec<MouthFrame>,
@@ -163,6 +169,7 @@ struct Utterances {
     phrases: Option<Vec<String>>,
     /// A word has gone out, so the next utterance continues the sentence.
     spoken: bool,
+    bonus: Vec<i32>,
     error: Option<String>,
 }
 
@@ -181,13 +188,17 @@ fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live
                         engine = load().map_err(|err| eprintln!("model: {err}")).ok();
                     }
                 }
-                Request::Start { id, phrases } => {
+                Request::Start { id, phrases, bonus } => {
                     finishing = false;
+                    if let Some(engine) = &mut engine {
+                        engine.set_bonus(bonus.clone());
+                    }
                     current = Some(Utterances {
                         id,
                         segmenter: Segmenter::new(phrases.is_some()),
                         phrases,
                         spoken: false,
+                        bonus,
                         error: None,
                     });
                 }
@@ -225,7 +236,10 @@ fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live
             }
             if engine.is_none() {
                 match load() {
-                    Ok(loaded) => engine = Some(loaded),
+                    Ok(mut loaded) => {
+                        loaded.set_bonus(utterances.bonus.clone());
+                        engine = Some(loaded);
+                    }
                     Err(err) => {
                         utterances.error = Some(err);
                         break;
@@ -280,6 +294,7 @@ pub struct ThreadedRecognizer {
     done: Option<Result<(), String>>,
     stopped: bool,
     failed: Option<String>,
+    bonus: Vec<i32>,
 }
 
 impl ThreadedRecognizer {
@@ -303,6 +318,7 @@ impl ThreadedRecognizer {
             done: None,
             stopped: false,
             failed,
+            bonus: Vec::new(),
         }
     }
 
@@ -370,8 +386,13 @@ impl Recognizer for ThreadedRecognizer {
         let _ = self.requests.send(Request::Start {
             id: self.next_id,
             phrases: phrases.enabled.then(|| phrases.lines.clone()),
+            bonus: self.bonus.clone(),
         });
         Ok(())
+    }
+
+    fn set_decode_bonus(&mut self, bonus: Vec<i32>) {
+        self.bonus = bonus;
     }
 
     fn feed_frame(&mut self, frame: &MouthFrameMeta) -> Option<RecognitionStep> {
@@ -572,5 +593,58 @@ mod tests {
     fn english_text_is_cased_like_the_swift_app() {
         assert_eq!(format(" WELL I'M HERE ", true), "Well I'm here");
         assert_eq!(format("AND I KNOW", false), "and I know");
+    }
+
+    struct RecordingFake {
+        seen: Arc<std::sync::Mutex<Vec<i32>>>,
+    }
+
+    impl Engine for RecordingFake {
+        fn draft(&mut self, _: &[MouthFrame]) -> Result<String, String> {
+            Ok("I THINK".into())
+        }
+        fn read(&mut self, _: &[MouthFrame]) -> Result<String, String> {
+            Ok("I THINK SO".into())
+        }
+        fn match_phrase(
+            &mut self,
+            _: &[MouthFrame],
+            phrases: &[String],
+        ) -> Result<Option<usize>, String> {
+            Ok(Some(phrases.len() - 1))
+        }
+        fn set_bonus(&mut self, bonus: Vec<i32>) {
+            *self.seen.lock().unwrap() = bonus;
+        }
+    }
+
+    #[test]
+    fn start_stream_forwards_the_bonus() {
+        let seen = Arc::new(std::sync::Mutex::new(vec![99]));
+        let seen_load = seen.clone();
+        let mut recognizer = recognizer(Arc::new(move || {
+            Ok(Box::new(RecordingFake {
+                seen: seen_load.clone(),
+            }) as Box<dyn Engine>)
+        }));
+        recognizer.set_decode_bonus(vec![0, 1000]);
+        speak(&mut recognizer, &PhraseList::default(), true);
+        assert_eq!(wait(&mut recognizer), Ok("I think so".into()));
+        assert_eq!(*seen.lock().unwrap(), vec![0, 1000]);
+    }
+
+    #[test]
+    fn learn_off_sends_an_empty_bonus() {
+        let seen = Arc::new(std::sync::Mutex::new(vec![99]));
+        let seen_load = seen.clone();
+        let mut recognizer = recognizer(Arc::new(move || {
+            Ok(Box::new(RecordingFake {
+                seen: seen_load.clone(),
+            }) as Box<dyn Engine>)
+        }));
+        recognizer.set_decode_bonus(Vec::new());
+        speak(&mut recognizer, &PhraseList::default(), true);
+        assert_eq!(wait(&mut recognizer), Ok("I think so".into()));
+        assert!(seen.lock().unwrap().is_empty());
     }
 }
