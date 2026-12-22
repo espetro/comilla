@@ -1,6 +1,6 @@
 //! Live camera smoke test. `--status` reports access without turning the camera on.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn main() -> anyhow::Result<()> {
     use comilla_capture::{camera, CaptureSource, Pipeline};
     use std::time::Instant;
@@ -32,8 +32,8 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn main() {
-    eprintln!("camera capture is implemented for macOS only");
+    eprintln!("camera capture is implemented for macOS, Windows and Linux only");
     std::process::exit(1);
 }
