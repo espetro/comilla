@@ -10,7 +10,6 @@
 //! `tokens.json` is a JSON array of strings with `<blank>` first and `<eos>` last.
 
 use std::path::Path;
-use std::sync::Mutex;
 
 use anyhow::{ensure, Context, Result};
 use ort::{
@@ -28,20 +27,6 @@ pub const SIDE: usize = 88;
 /// Attention-decoder hidden size and layer count, matching `ops/onnx/export_decoder.py`.
 pub const DECODER_DIM: usize = 768;
 pub const DECODER_LAYERS: usize = 6;
-
-/// ONNX Runtime allows one environment per process, so every [`Decoder`]
-/// shares this one. Telemetry is off: nothing about the user's video may
-/// leave the device.
-fn environment() -> Result<Environment> {
-    static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
-    let mut shared = ENVIRONMENT
-        .lock()
-        .map_err(|_| anyhow::anyhow!("environment lock poisoned"))?;
-    if shared.is_none() {
-        *shared = Some(ort::init().with_telemetry(false).build()?);
-    }
-    shared.clone().context("no ONNX Runtime environment")
-}
 
 fn cpu_session(env: &Environment, model: &Path) -> Result<Session> {
     // CPU only. ort 2.0's default auto-device policy on macOS registers
@@ -85,7 +70,7 @@ impl Decoder {
     /// the `with_memory` sibling from `expose_memory.py`), `tokens` the matching
     /// `tokens.json`.
     pub fn load(model: &Path, tokens: &Path) -> Result<Self> {
-        let env = environment()?;
+        let env = comilla_ort_env::environment()?;
         let session = cpu_session(&env, model)?;
         let text =
             std::fs::read_to_string(tokens).with_context(|| format!("reading {}", tokens.display()))?;
@@ -121,7 +106,7 @@ impl Decoder {
 
     /// Attach `decoder_step.onnx` onto an already-loaded encoder session.
     pub fn attach_decoder(&mut self, decoder: &Path) -> Result<()> {
-        let env = environment()?;
+        let env = comilla_ort_env::environment()?;
         let session = cpu_session(&env, decoder)?;
         ensure!(
             session.inputs().iter().any(|o| o.name() == "tokens"),
