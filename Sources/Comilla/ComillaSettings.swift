@@ -12,6 +12,8 @@ struct ComillaSettings: View {
     @State private var error: String?
     @State private var confirmingReset = false
     @State private var resetError: String?
+    @State private var confirmingExport = false
+    @State private var exportStatus: String?
     @State private var recorder = ShortcutRecorder()
     @State private var recording: Shortcut.Slot?
     @State private var captureMessage: String?
@@ -126,6 +128,17 @@ struct ComillaSettings: View {
                 .toggleStyle(.switch).controlSize(.small).disabled(!history.enabled)
             Text("Keeps dictated text, app identifiers and counts on this Mac. Never video.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let exportStatus {
+                Text(exportStatus).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            Button("Export dataset…") { confirmingExport = true }
+                .disabled(!history.enabled)
+                .confirmationDialog("Export dictation history?", isPresented: $confirmingExport) {
+                    Button("Choose folder…") { exportDataset(from: history) }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("The folder stays on this Mac. It contains dictated text pairs only: the recognized words and any corrections. No video, frames or audio.")
+                }
             if let resetError {
                 Text(resetError).font(.callout).fixedSize(horizontal: false, vertical: true)
             }
@@ -144,6 +157,18 @@ struct ComillaSettings: View {
                     Text("You cannot undo this.")
                 }
         }
+    }
+
+    private func exportDataset(from history: History) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Export"
+        panel.message = "Choose a folder. Comilla writes a new Comilla Dataset bundle inside it."
+        guard panel.runModal() == .OK, let parent = panel.url else { return }
+        exportStatus = history.exportDataset(into: parent)
     }
 
     private var modelSettings: some View {
