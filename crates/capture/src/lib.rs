@@ -23,6 +23,8 @@ pub mod camera {
     pub use crate::camera_nokhwa::*;
 }
 
+use std::time::Instant;
+
 use anyhow::Result;
 
 pub use geometry::{Point, SIDE};
@@ -55,9 +57,24 @@ pub struct Update {
     pub timestamp: f64,
     pub state: FaceState,
     /// Zero or more 25 fps frames completed by this input. Empty unless `state` is `Detected`.
+    /// Dictation reads only this; some camera-rate inputs emit nothing here.
     pub frames: Vec<MouthFrame>,
+    /// The mouth crop from this input frame, before 25 fps resampling. Preview uses this so a
+    /// 30 fps camera is not stuck waiting for a 40 ms slot. `None` when there was no usable face.
+    pub crop: Option<[u8; SIDE * SIDE]>,
     /// Image-left eye, image-right eye and mouth center in source pixels, for parity checks.
     pub anchors: Option<[Point; 3]>,
+}
+
+/// Microseconds spent in each stage of the last [`Processor::process`] call.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StageTimes {
+    pub faces_us: u64,
+    pub mesh_us: u64,
+    pub mesh_sample_us: u64,
+    pub mesh_infer_us: u64,
+    pub crop_us: u64,
+    pub resample_us: u64,
 }
 
 /// A camera or a recording that delivers raw frames with timestamps.
@@ -102,6 +119,7 @@ pub struct Processor {
     tracker: geometry::Tracker,
     resampler: resample::Resampler<([u8; SIDE * SIDE], f32)>,
     last_face: Option<f64>,
+    last_times: StageTimes,
 }
 
 impl Processor {
@@ -111,7 +129,13 @@ impl Processor {
             tracker: Default::default(),
             resampler: Default::default(),
             last_face: None,
+            last_times: StageTimes::default(),
         })
+    }
+
+    /// Timing of the last [`process`](Self::process) call, for preview-fps notes.
+    pub fn last_times(&self) -> StageTimes {
+        self.last_times
     }
 
     pub fn process(&mut self, time: f64, image: &Image) -> Result<Update> {
@@ -119,10 +143,23 @@ impl Processor {
             .landmarker
             .detect(image)?
             .map(|p| landmarks::face_from_mesh(&p));
+        let faces_us = self.landmarker.last_faces_us();
+        let mesh_us = self.landmarker.last_mesh_us();
+        let mesh_sample_us = self.landmarker.last_mesh_sample_us();
+        let mesh_infer_us = self.landmarker.last_mesh_infer_us();
         let anchors = face
             .as_ref()
             .and_then(|f| f.anchors(image.width(), image.height()));
+        let cropped = Instant::now();
         let Some(crop) = self.tracker.update(image, time, face.as_ref()) else {
+            self.last_times = StageTimes {
+                faces_us,
+                mesh_us,
+                mesh_sample_us,
+                mesh_infer_us,
+                crop_us: elapsed_us(cropped),
+                resample_us: 0,
+            };
             self.resampler.reset();
             let recent = self
                 .last_face
@@ -136,9 +173,12 @@ impl Processor {
                 timestamp: time,
                 state,
                 frames: Vec::new(),
+                crop: None,
                 anchors: None,
             });
         };
+        let crop_us = elapsed_us(cropped);
+        let resampled = Instant::now();
         self.last_face = Some(time);
         let frames = self
             .resampler
@@ -150,11 +190,24 @@ impl Processor {
                 timestamp,
             })
             .collect();
+        self.last_times = StageTimes {
+            faces_us,
+            mesh_us,
+            mesh_sample_us,
+            mesh_infer_us,
+            crop_us,
+            resample_us: elapsed_us(resampled),
+        };
         Ok(Update {
             timestamp: time,
             state: FaceState::Detected,
             frames,
+            crop: Some(crop.gray),
             anchors,
         })
     }
+}
+
+fn elapsed_us(start: Instant) -> u64 {
+    start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
 }

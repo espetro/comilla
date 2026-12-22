@@ -40,8 +40,12 @@ impl Preview {
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if !held {
             *slot = None;
-        } else if let Some(crop) = update.frames.last() {
-            *slot = Some(mirrored(&crop.gray));
+        } else if let Some(gray) = update
+            .crop
+            .as_ref()
+            .or_else(|| update.frames.last().map(|frame| &frame.gray))
+        {
+            *slot = Some(mirrored(gray));
         }
         held
     }
@@ -79,10 +83,12 @@ mod tests {
     }
 
     fn update(timestamp: f64, state: FaceState, frames: Vec<MouthFrame>) -> Update {
+        let crop = frames.last().map(|frame| frame.gray);
         Update {
             timestamp,
             state,
             frames,
+            crop,
             anchors: None,
         }
     }
@@ -123,5 +129,17 @@ mod tests {
 
         assert!(!preview.observe(&update(1.4, FaceState::TrackingLost, vec![])));
         assert!(taken(&slot).is_none());
+    }
+
+    #[test]
+    fn a_crop_updates_the_picture_when_the_25fps_slot_is_empty() {
+        let slot = PreviewSlot::default();
+        let mut preview = Preview::new(slot.clone());
+        let mut empty = update(1.0, FaceState::Detected, vec![]);
+        empty.crop = Some(crop(9).gray);
+        assert!(preview.observe(&empty));
+
+        let picture = taken(&slot).unwrap();
+        assert_eq!(picture.bgra[..4], [9, 9, 9, 255]);
     }
 }

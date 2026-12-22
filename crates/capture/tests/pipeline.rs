@@ -58,8 +58,55 @@ fn finds_the_mouth() {
     assert!(left.x < right.x && mouth.y > left.y && mouth.y > right.y);
     assert!(mouth.x > left.x && mouth.x < right.x);
     assert_eq!(update.frames.len(), 1);
+    assert_eq!(update.crop.as_ref(), Some(&update.frames[0].gray));
     // A broad smile with teeth: the lips are apart.
     assert!(update.frames[0].openness > 0.05 && update.frames[0].openness < 0.5);
+}
+
+/// Stage timings without a camera: `forge test --release stage_times -- --ignored --nocapture`.
+#[test]
+#[ignore = "a timing report, not a check"]
+fn stage_times() {
+    let image = posed(&portrait(), SIZE * 16 / 9, 0.0, (0.0, 0.0));
+    let mut processor = Processor::new().unwrap();
+    let mut samples: [Vec<u64>; 6] = Default::default();
+    for i in 0..121 {
+        let started = std::time::Instant::now();
+        let update = processor.process(f64::from(i) / 30.0, &image).unwrap();
+        let total = started.elapsed().as_micros() as u64;
+        assert_eq!(update.state, FaceState::Detected);
+        // The first frame also pays for ORT's lazy setup.
+        if i > 0 {
+            let t = processor.last_times();
+            let row = [total, t.faces_us, t.mesh_sample_us, t.mesh_infer_us, t.crop_us, t.resample_us];
+            samples.iter_mut().zip(row).for_each(|(s, v)| s.push(v));
+        }
+    }
+    let names = ["total", "faces", "mesh_sample", "mesh_infer", "crop", "resample"];
+    for (name, mut s) in names.into_iter().zip(samples) {
+        s.sort_unstable();
+        let ms = |i: usize| s[i] as f64 / 1000.0;
+        println!("{name}: p50 {:.2} ms, p95 {:.2} ms", ms(s.len() / 2), ms(s.len() * 95 / 100));
+    }
+}
+
+#[test]
+fn a_30fps_input_keeps_the_crop_when_the_25fps_slot_is_empty() {
+    let image = posed(&portrait(), SIZE, 0.0, (0.0, 0.0));
+    let mut processor = Processor::new().unwrap();
+    let first = processor.process(0.0, &image).unwrap();
+    assert_eq!(first.frames.len(), 1);
+    assert!(first.crop.is_some());
+
+    let second = processor.process(1.0 / 30.0, &image).unwrap();
+    assert!(
+        second.frames.is_empty(),
+        "a 33 ms step does not complete a 40 ms slot"
+    );
+    assert_eq!(second.state, FaceState::Detected);
+    let crop = second.crop.expect("camera-rate crop is independent of the slot");
+    let d = difference(first.crop.as_ref().unwrap(), &crop);
+    assert!(d < 6.0, "same face: crop mean |diff| {d}");
 }
 
 #[test]
