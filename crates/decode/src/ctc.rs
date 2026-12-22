@@ -237,21 +237,30 @@ pub fn candidate_ids(size: usize) -> impl Iterator<Item = i32> {
     2..size as i32 - 1
 }
 
+/// Per-frame argmax of a CTC log-probability matrix. Used by the M1.4
+/// parity sidecar: agreement is computed on these ids, not on collapsed text.
+pub fn argmax_ids(ctc: &[f32], frames: usize, size: usize) -> Vec<i32> {
+    (0..frames)
+        .map(|t| {
+            let row = &ctc[t * size..(t + 1) * size];
+            let mut best = 0usize;
+            for (i, &v) in row.iter().enumerate() {
+                if v > row[best] {
+                    best = i;
+                }
+            }
+            best as i32
+        })
+        .collect()
+}
+
 /// Greedy CTC decode, the same rule as `ops/onnx/regress.py::decode`: best
 /// token per frame, consecutive repeats collapsed, blank (0) and end
 /// (`size - 1`) dropped. Returns the surviving token ids.
 pub fn greedy_ids(ctc: &[f32], frames: usize, size: usize) -> Vec<i32> {
     let mut ids = Vec::new();
     let mut previous = -1i32;
-    for t in 0..frames {
-        let row = &ctc[t * size..(t + 1) * size];
-        let mut best = 0usize;
-        for (i, &v) in row.iter().enumerate() {
-            if v > row[best] {
-                best = i;
-            }
-        }
-        let id = best as i32;
+    for id in argmax_ids(ctc, frames, size) {
         if id != previous && id > 0 && id < size as i32 - 1 {
             ids.push(id);
         }

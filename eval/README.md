@@ -85,7 +85,11 @@ A manifest is JSON. See `eval/suites/fixture-smoke.json` for a complete working 
 
 ### Backends
 
-A `command` backend is an executable plus arguments. `{clip}` is replaced by the clip path and `{model}` by `COMILLA_EVAL_MODEL_PATH` from the manifest's `env` (resolved relative to the manifest). The backend prints one line of hypothesis text on stdout; the last non-empty line wins. A non-zero exit or empty output fails the clip and fails the run.
+A `command` backend is an executable plus arguments. `{clip}` is replaced by the clip path, `{model}` by `COMILLA_EVAL_MODEL_PATH`, and `{tokens}` by `COMILLA_EVAL_TOKENS_PATH`, all from the manifest `env` (resolved relative to the manifest). The backend prints one line of hypothesis text on stdout; the last non-empty line wins. Empty stdout is a valid empty hypothesis. A non-zero exit fails the clip and fails the run.
+
+Clips may be video (`mp4`, `mov`, `webm`, `mkv`, `avi`) or pre-cropped mouth frames (`.gray`, 88x88 uint8, concatenated). The M1.4 suite uses `.gray` so capture is not in the comparison.
+
+A command backend may also write one stderr line `COMILLA_EVAL {…}` with JSON keys `argmax` (per-frame CTC ids), `encode_ms`, `window_latency_ms` (T=37/73/151), and `greedy_text`. The harness records those as extra columns. For a parity suite it computes mean frame argmax agreement and `greedy_wer_delta`. A clip whose reference text is empty is scored for those extras and kept out of corpus WER.
 
 The backend is a separate process on purpose. The harness imports no torch, no onnxruntime and no numpy, so it runs anywhere with a Python interpreter and it always scores the shipped binary rather than a Python re-implementation of it.
 
@@ -107,7 +111,7 @@ One JSONL row per run, appended to `eval/results.jsonl`:
  "threshold": 0.34, "verdict": "pass", "dry_run": false}
 ```
 
-A parity suite adds `compare_command`, `compare_model_hash`, `compare_value` and `compare_reference_units`. A run with a real backend also records `latency_ms_mean` and `latency_ms_max` when the backend reports timing.
+A parity suite adds `compare_command`, `compare_model_hash`, `compare_value` and `compare_reference_units`. When both backends emit the sidecar it also records `argmax_agreement`, `window_latency_ms`, `compare_window_latency_ms`, and `greedy_wer_delta`. A run with a real backend also records `latency_ms_mean` and `latency_ms_max`.
 
 `model_hash` and `dataset_hash` are what make a number reproducible later. `model_hash` is the SHA-256 of the model file the backend was pointed at. `dataset_hash` covers every clip byte plus the references file, so a changed clip or a changed transcript changes the hash. `command` is the exact backend invocation. `normalization` is the version of the normalization that produced the number.
 

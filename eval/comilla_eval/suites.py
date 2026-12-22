@@ -46,15 +46,6 @@ class Backend:
     hypotheses: str | None = None  # fixture backend: JSONL of {id, text}
     env: dict[str, str] = field(default_factory=dict)
 
-
-@dataclass(frozen=True)
-class Backend:
-    kind: str
-    command: tuple[str, ...] = ()
-    args: tuple[str, ...] = ()
-    hypotheses: str | None = None  # fixture backend: JSONL of {id, text}
-    env: dict[str, str] = field(default_factory=dict)
-
     def describe(self) -> str:
         if self.kind == "fixture":
             return f"fixture:{self.hypotheses}"
@@ -78,10 +69,6 @@ class Suite:
     path: Path
     notes: str = ""
     compare: Backend | None = None
-
-    @property
-    def is_shipping_gate(self) -> bool:
-        return self.kind == "shipping-gate"
 
     @property
     def is_shipping_gate(self) -> bool:

@@ -71,7 +71,13 @@ cargo run --release --bin decode -- \
 per frame); the binary applies the `(x / 255 - 0.421) / 0.165` normalisation.
 Modes: `greedy` (default draft), `beam`, `phrase` (needs `--phrases file`
 with one token-id sequence per line, prints the match index). `--ids` prints
-token ids instead of text; `--width N` overrides the beam width.
+token ids instead of text; `--width N` overrides the beam width. `--eval`
+keeps the transcript on stdout and writes one `COMILLA_EVAL {…}` JSON line
+on stderr (per-frame CTC argmax, greedy text, encode ms, T=37/73/151
+window times) for `eval/run.py`.
+
+The session pins `AutoDevicePolicy::PreferCPU`. ort 2.0's macOS default
+registers CoreML, which runs this int8 graph as all-blank CTC.
 
 ## Latency notes
 

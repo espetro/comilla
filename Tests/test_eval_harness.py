@@ -21,7 +21,12 @@ if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
 from comilla_eval import metrics, normalization, records, suites  # noqa: E402
-from comilla_eval.runner import score_suite  # noqa: E402
+from comilla_eval.runner import (  # noqa: E402
+    argmax_agreement,
+    find_clips,
+    parse_sidecar,
+    score_suite,
+)
 
 
 class NormalizationTests(unittest.TestCase):
@@ -225,6 +230,131 @@ class FixtureRunTests(unittest.TestCase):
             # One substitution over four reference words is 0.25.
             self.assertAlmostEqual(outcome.value, 0.25)
             self.assertEqual(outcome.verdict, "pass")
+
+    def test_gray_clips_are_discovered(self):
+        with tempfile.TemporaryDirectory() as directory:
+            clips = Path(directory) / "clips"
+            clips.mkdir()
+            (clips / "a.gray").write_bytes(b"x" * 88 * 88)
+            (clips / "ignore.txt").write_text("no", encoding="utf-8")
+            found = find_clips(clips)
+            self.assertEqual([p.name for p in found], ["a.gray"])
+
+    def test_sidecar_parses_argmax_and_windows(self):
+        sidecar = parse_sidecar(
+            "noise\nCOMILLA_EVAL "
+            '{"argmax": [0, 2, 2], "encode_ms": 12.5, '
+            '"window_latency_ms": {"37": 10.0}, "greedy_text": "hi"}\n'
+        )
+        self.assertEqual(sidecar.argmax, (0, 2, 2))
+        self.assertEqual(sidecar.encode_ms, 12.5)
+        self.assertEqual(sidecar.window_latency_ms, {"37": 10.0})
+        self.assertEqual(sidecar.greedy_text, "hi")
+        self.assertAlmostEqual(argmax_agreement((0, 2, 2), (0, 2, 9)), 2 / 3)
+
+    def test_empty_reference_is_kept_out_of_wer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "clips").mkdir()
+            (root / "clips" / "talk.mp4").write_bytes(b"talk")
+            (root / "clips" / "probe.mp4").write_bytes(b"probe")
+            (root / "refs.jsonl").write_text(
+                '{"id": "talk", "text": "one two"}\n{"id": "probe", "text": ""}\n',
+                encoding="utf-8",
+            )
+            (root / "hyp.jsonl").write_text(
+                '{"id": "talk", "text": "one two"}\n{"id": "probe", "text": "garbage words"}\n',
+                encoding="utf-8",
+            )
+            (root / "base.jsonl").write_text(
+                '{"id": "talk", "text": "one two"}\n{"id": "probe", "text": "other garbage"}\n',
+                encoding="utf-8",
+            )
+            manifest = root / "parity.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "id": "parity-empty-ref",
+                        "kind": "runtime-parity",
+                        "provenance": {"status": "research-only"},
+                        "lang": "en",
+                        "clips_dir": "clips",
+                        "references": "refs.jsonl",
+                        "backend": {"kind": "fixture", "hypotheses": "hyp.jsonl"},
+                        "compare": {"kind": "fixture", "hypotheses": "base.jsonl"},
+                        "thresholds": {"max_wer_delta": 0.01},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            suite = suites.load_manifest(manifest)
+            outcome = score_suite(suite, results_path=root / "results.jsonl")
+            self.assertEqual(outcome.counts.reference_units, 2)
+            self.assertAlmostEqual(outcome.value, 0.0)
+            self.assertEqual(outcome.verdict, "pass")
+
+    def test_command_sidecar_records_argmax_agreement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "clips").mkdir()
+            (root / "clips" / "a.gray").write_bytes(b"clip")
+            (root / "refs.jsonl").write_text(
+                '{"id": "a", "text": "one two"}\n', encoding="utf-8"
+            )
+            candidate = root / "candidate.py"
+            reference = root / "reference.py"
+            candidate.write_text(
+                "import sys\n"
+                "print('one two')\n"
+                "print('COMILLA_EVAL {\"argmax\": [1, 2, 3], "
+                "\"encode_ms\": 11, \"window_latency_ms\": {\"37\": 9.5}, "
+                "\"greedy_text\": \"one two\"}', file=sys.stderr)\n",
+                encoding="utf-8",
+            )
+            reference.write_text(
+                "import sys\n"
+                "print('one two')\n"
+                "print('COMILLA_EVAL {\"argmax\": [1, 2, 9], "
+                "\"encode_ms\": 12, \"window_latency_ms\": {\"37\": 10.0}, "
+                "\"greedy_text\": \"one two\"}', file=sys.stderr)\n",
+                encoding="utf-8",
+            )
+            manifest = root / "parity.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "id": "parity-sidecar",
+                        "kind": "runtime-parity",
+                        "provenance": {"status": "research-only"},
+                        "lang": "en",
+                        "clips_dir": "clips",
+                        "references": "refs.jsonl",
+                        "backend": {
+                            "kind": "command",
+                            "command": ["python3", str(candidate)],
+                            "args": ["{clip}"],
+                        },
+                        "compare": {
+                            "kind": "command",
+                            "command": ["python3", str(reference)],
+                            "args": ["{clip}"],
+                        },
+                        "thresholds": {
+                            "max_wer_delta": 0.01,
+                            "min_argmax_agreement": 0.5,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            suite = suites.load_manifest(manifest)
+            outcome = score_suite(suite, results_path=root / "results.jsonl")
+            self.assertEqual(outcome.verdict, "pass")
+            row = records.read_records(root / "results.jsonl")[0]
+            self.assertEqual(row["argmax_agreement"], 0.666667)
+            self.assertEqual(row["window_latency_ms"]["37"], 9.5)
+            self.assertEqual(row["compare_window_latency_ms"]["37"], 10.0)
+            self.assertEqual(row["greedy_wer_delta"], 0.0)
 
     def test_dataset_hash_changes_when_the_references_change(self):
         manifest = EVAL_DIR / "suites" / "fixture-smoke.json"

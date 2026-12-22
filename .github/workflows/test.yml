@@ -43,3 +43,16 @@ jobs:
         run: |
           which ffmpeg || brew install ffmpeg
           uv run tools/vsr_data/test_vsr_data.py
+
+  app-rs:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build and test the GPUI shell
+        working-directory: app-rs
+        run: |
+          cargo build --locked
+          cargo test --locked
