@@ -1,7 +1,3 @@
-# /// script
-# requires-python = ">=3.11,<3.12"
-# dependencies = []
-# ///
 """Run upstream's own auto_avsr loader against a converted tree.
 
     /path/to/venv/bin/python tools/vsr_data/check_upstream_loader.py \
