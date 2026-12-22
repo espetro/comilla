@@ -1,6 +1,6 @@
 use crate::backends::{
     CameraAccess, CaptureSource, DownloadEvent, InsertOutcome, ModelDownloader, Recognizer,
-    StubCaptureSource, StubModelDownloader, StubRecognizer, StubTextInserter, TextInserter,
+    StubCaptureSource, StubModelDownloader, StubRecognizer, StubTextInserter, TextInserter, Transcript,
 };
 use crate::models::{DownloadStage, ModelFailure, ModelFiles, ModelSetup};
 use crate::services::hotkeys::format_shortcut_label;
@@ -191,7 +191,7 @@ impl DictationState {
         match self.languages.first() {
             None => {
                 self.sheet = None;
-                self.model_setup = Some(ModelSetup::default());
+                self.model_setup = Some(self.models.setup());
             }
             Some(&first) => {
                 self.model_setup = None;
@@ -209,7 +209,10 @@ impl DictationState {
         let Some(setup) = &self.model_setup else {
             return;
         };
-        if setup.stage.is_some() {
+        if setup.manual.is_some() {
+            // Nothing to download: look for the files again.
+            self.refresh_models();
+        } else if setup.stage.is_some() {
             self.cancel_model_download();
         } else {
             self.downloader.start();
@@ -223,7 +226,7 @@ impl DictationState {
     pub fn cancel_model_download(&mut self) {
         if self.model_setup.is_some() {
             self.downloader.cancel();
-            self.model_setup = Some(ModelSetup::default());
+            self.model_setup = Some(self.models.setup());
         }
     }
 
@@ -238,7 +241,7 @@ impl DictationState {
                 self.model_setup = Some(ModelSetup {
                     stage: Some(stage),
                     percent,
-                    error: None,
+                    ..ModelSetup::default()
                 });
                 return false;
             }
@@ -538,35 +541,79 @@ impl DictationState {
         } else {
             self.inserter.frontmost_app_name()
         };
+        // Take the target field before anything can move focus.
+        if preview_only {
+            self.inserter.release();
+        } else {
+            self.inserter.begin();
+        }
         let lang = self.language();
         let phrases = self.phrases();
-        self.recognizer.start_stream(lang, &phrases);
-        self.phase = Phase::Recording;
-        self.tick_stub();
-    }
-
-    /// Advances the stub capture + recognition stream by one tick while recording.
-    pub fn tick_stub(&mut self) {
-        if self.phase != Phase::Recording {
+        if let Err(err) = self.recognizer.start_stream(lang, &phrases) {
+            self.capture.stop();
+            self.phase = Phase::Problem(err);
             return;
         }
-        if let Some(frame) = self.capture.next_frame() {
-            self.has_preview_frame = frame.face_visible;
-            if let Some(step) = self.recognizer.feed_frame(&frame) {
-                self.draft = step.draft;
+        self.phase = Phase::Recording;
+        self.tick();
+    }
+
+    /// Moves frames from capture to recognition while recording, and collects the final text
+    /// while reading.
+    pub fn tick(&mut self) {
+        match self.phase {
+            Phase::Recording => {
+                if let Some(error) = self.pump_capture() {
+                    self.capture.stop();
+                    self.recognizer.cancel();
+                    self.has_preview_frame = false;
+                    self.phase = Phase::Problem(error);
+                }
             }
+            Phase::Reading => {
+                let transcript = self.recognizer.poll_transcript();
+                self.complete(transcript);
+            }
+            _ => {}
         }
+    }
+
+    /// Returns the capture error, if it failed.
+    fn pump_capture(&mut self) -> Option<String> {
+        let frame = self.capture.next_frame()?;
+        if frame.error.is_some() {
+            return frame.error;
+        }
+        self.has_preview_frame = frame.face_visible;
+        if let Some(step) = self.recognizer.feed_frame(&frame) {
+            self.draft = step.draft;
+        }
+        None
     }
 
     pub fn stop(&mut self) {
         if self.phase != Phase::Recording {
             return;
         }
+        // Frames that arrived since the last tick are still part of the sentence.
+        let _ = self.pump_capture();
         self.capture.stop();
         self.has_preview_frame = false;
         self.phase = Phase::Reading;
+        let transcript = self.recognizer.finish();
+        self.complete(transcript);
+    }
 
-        let text = self.recognizer.finish().unwrap_or_else(|| self.draft.clone());
+    fn complete(&mut self, transcript: Transcript) {
+        let text = match transcript {
+            Transcript::Pending => return,
+            Transcript::Ready(Ok(text)) => text,
+            Transcript::Ready(Err(err)) => {
+                self.draft.clear();
+                self.phase = Phase::Problem(err);
+                return;
+            }
+        };
         self.draft.clear();
         if text.trim().is_empty() {
             self.phase = Phase::Problem("No words recognized".into());
@@ -578,7 +625,9 @@ impl DictationState {
             self.phase = Phase::Review;
             return;
         }
-        match self.inserter.insert_text(&text) {
+        let outcome = self.inserter.insert_text(&text);
+        self.inserter.release();
+        match outcome {
             InsertOutcome::Inserted => {
                 self.pending.clear();
                 self.phase = Phase::Inserted;
@@ -601,6 +650,7 @@ impl DictationState {
             return;
         }
         let text = self.pending.clone();
+        self.inserter.release();
         match self.inserter.insert_text(&text) {
             InsertOutcome::Inserted => {
                 self.destination = self.inserter.frontmost_app_name();
@@ -616,6 +666,8 @@ impl DictationState {
 
     pub fn cancel(&mut self) {
         self.capture.stop();
+        self.recognizer.cancel();
+        self.inserter.release();
         self.has_preview_frame = false;
         self.draft.clear();
         self.reset_output();
@@ -630,6 +682,7 @@ impl DictationState {
     /// Cycle through visual states for shell verification / demo.
     pub fn show_demo_problem(&mut self, msg: impl Into<String>) {
         self.capture.stop();
+        self.recognizer.cancel();
         self.has_preview_frame = false;
         self.draft.clear();
         self.transcript.clear();
@@ -639,6 +692,7 @@ impl DictationState {
 
     pub fn simulate_pending_review(&mut self) {
         self.capture.stop();
+        self.recognizer.cancel();
         self.has_preview_frame = false;
         self.draft.clear();
         let text = match self.language() {
@@ -693,7 +747,7 @@ mod tests {
         assert_eq!(state.phase, Phase::Recording);
         assert!(!state.draft.is_empty());
 
-        state.tick_stub();
+        state.tick();
         state.stop();
         assert_eq!(state.phase, Phase::Inserted);
         assert!(!state.transcript.is_empty());

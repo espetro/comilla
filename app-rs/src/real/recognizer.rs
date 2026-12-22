@@ -1,0 +1,513 @@
+//! `Recognizer` over `crates/decode`. The model lives on a worker thread.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+
+use comilla_capture::MouthFrame;
+use comilla_decode::session::{Decoder, SIDE};
+
+use super::segment::Segmenter;
+use crate::backends::{MouthFrameMeta, RecognitionStep, Recognizer, Transcript};
+use crate::models::{DecodeMode, OnnxModels};
+use crate::store::{Language, PhraseList, normalize_phrase};
+
+/// What the worker needs from a loaded model. `read` returns raw model text.
+pub trait Engine {
+    fn draft(&mut self, frames: &[MouthFrame]) -> Result<String, String>;
+    fn read(&mut self, frames: &[MouthFrame]) -> Result<String, String>;
+    fn match_phrase(
+        &mut self,
+        frames: &[MouthFrame],
+        phrases: &[String],
+    ) -> Result<Option<usize>, String>;
+}
+
+struct Onnx {
+    decoder: Decoder,
+    mode: DecodeMode,
+}
+
+impl Onnx {
+    fn load(models: &OnnxModels) -> anyhow::Result<Self> {
+        let mut decoder = Decoder::load(&models.encoder(), &models.tokens())?;
+        if models.mode == DecodeMode::Hybrid {
+            decoder.attach_decoder(&models.decoder_step())?;
+        }
+        Ok(Self {
+            decoder,
+            mode: models.mode,
+        })
+    }
+
+    fn encode(&mut self, frames: &[MouthFrame]) -> Result<comilla_decode::session::Encode, String> {
+        // The normalisation `Engine/Model.cpp` applies before the model.
+        let video: Vec<f32> = frames
+            .iter()
+            .flat_map(|f| f.gray.iter())
+            .map(|&px| (f32::from(px) / 255.0 - 0.421) / 0.165)
+            .collect();
+        debug_assert_eq!(video.len(), frames.len() * SIDE * SIDE);
+        self.decoder
+            .encode(&video, frames.len())
+            .map_err(|err| format!("{err:#}"))
+    }
+}
+
+impl Engine for Onnx {
+    fn draft(&mut self, frames: &[MouthFrame]) -> Result<String, String> {
+        let encoded = self.encode(frames)?;
+        Ok(self.decoder.greedy_text(&encoded.log_probs, frames.len()))
+    }
+
+    fn read(&mut self, frames: &[MouthFrame]) -> Result<String, String> {
+        let encoded = self.encode(frames)?;
+        let (log_probs, n) = (&encoded.log_probs, frames.len());
+        match self.mode {
+            DecodeMode::Greedy => Ok(self.decoder.greedy_text(log_probs, n)),
+            DecodeMode::Beam => Ok(self.decoder.beam_text(log_probs, n, 0)),
+            DecodeMode::Hybrid => {
+                let memory = encoded
+                    .memory
+                    .as_ref()
+                    .ok_or("The encoder graph has no memory output")?;
+                self.decoder
+                    .hybrid_text(log_probs, n, 0, memory)
+                    .map_err(|err| format!("{err:#}"))
+            }
+        }
+    }
+
+    fn match_phrase(
+        &mut self,
+        frames: &[MouthFrame],
+        phrases: &[String],
+    ) -> Result<Option<usize>, String> {
+        let ids = phrases
+            .iter()
+            .map(|line| phrase_ids(&self.decoder.tokens, line))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("A saved phrase cannot be spelled by the model")?;
+        let encoded = self.encode(frames)?;
+        let index = self
+            .decoder
+            .match_phrase(&encoded.log_probs, frames.len(), &ids);
+        Ok(usize::try_from(index).ok())
+    }
+}
+
+/// Greedy longest-match split into English subwords, as `Phrases.header` does.
+fn phrase_ids(tokens: &[String], line: &str) -> Option<Vec<i32>> {
+    let words = normalize_phrase(Language::English, line)?;
+    let text = format!("▁{}", words.to_uppercase().replace(' ', "▁"));
+    let mut rest = text.as_str();
+    let mut ids = Vec::new();
+    while !rest.is_empty() {
+        let (id, token) = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, token)| !token.is_empty() && rest.starts_with(token.as_str()))
+            .max_by_key(|(_, token)| token.len())?;
+        ids.push(i32::try_from(id).ok()?);
+        rest = &rest[token.len()..];
+    }
+    Some(ids)
+}
+
+/// `Language.format` for English: lower case, "I", and a capital at the start of a dictation.
+fn format(raw: &str, capitalize: bool) -> String {
+    let words: Vec<String> = raw
+        .split_whitespace()
+        .map(|word| {
+            let word = word.to_lowercase();
+            if word == "i" || word.starts_with("i'") {
+                word.replacen('i', "I", 1)
+            } else {
+                word
+            }
+        })
+        .collect();
+    let mut text = words.join(" ");
+    if capitalize {
+        if let Some(first) = text.chars().next() {
+            text.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
+        }
+    }
+    text
+}
+
+type Load = dyn Fn() -> Result<Box<dyn Engine>, String> + Send + Sync;
+type Check = dyn Fn() -> Result<(), String>;
+
+enum Request {
+    Load,
+    Start {
+        id: u64,
+        phrases: Option<Vec<String>>,
+    },
+    Frames {
+        frames: Vec<MouthFrame>,
+        face_visible: bool,
+    },
+    Finish,
+}
+
+enum Reply {
+    Draft(u64, String),
+    Final(u64, Result<String, String>),
+}
+
+struct Utterances {
+    id: u64,
+    segmenter: Segmenter,
+    phrases: Option<Vec<String>>,
+    text: String,
+    error: Option<String>,
+}
+
+impl Utterances {
+    fn append(&mut self, piece: &str) -> String {
+        match (self.text.is_empty(), piece.is_empty()) {
+            (_, true) => self.text.clone(),
+            (true, false) => piece.to_string(),
+            (false, false) => format!("{} {piece}", self.text),
+        }
+    }
+}
+
+fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live: &AtomicU64) {
+    let mut engine: Option<Box<dyn Engine>> = None;
+    let mut current: Option<Utterances> = None;
+    while let Ok(first) = requests.recv() {
+        // Take everything queued, so a slow read is followed by the freshest frames.
+        let mut queue = vec![first];
+        queue.extend(requests.try_iter());
+        let mut finishing = false;
+        for request in queue {
+            match request {
+                Request::Load => {
+                    if engine.is_none() {
+                        engine = load().map_err(|err| eprintln!("model: {err}")).ok();
+                    }
+                }
+                Request::Start { id, phrases } => {
+                    finishing = false;
+                    current = Some(Utterances {
+                        id,
+                        segmenter: Segmenter::new(phrases.is_some()),
+                        phrases,
+                        text: String::new(),
+                        error: None,
+                    });
+                }
+                Request::Frames {
+                    frames,
+                    face_visible,
+                } => {
+                    if let Some(current) = &mut current {
+                        frames.into_iter().for_each(|f| current.segmenter.append(f));
+                        if !face_visible {
+                            current.segmenter.end_utterance();
+                        }
+                    }
+                }
+                Request::Finish => finishing = true,
+            }
+        }
+        let Some(utterances) = &mut current else {
+            continue;
+        };
+        if utterances.id != live.load(Ordering::Acquire) {
+            current = None;
+            continue;
+        }
+        if finishing {
+            utterances.segmenter.end_utterance();
+        }
+        while let Some(window) = utterances.segmenter.next_window() {
+            if utterances.id != live.load(Ordering::Acquire) || utterances.error.is_some() {
+                break;
+            }
+            // A final read replaces a draft, so skip drafts once the user has stopped.
+            if finishing && !window.is_final {
+                continue;
+            }
+            if engine.is_none() {
+                match load() {
+                    Ok(loaded) => engine = Some(loaded),
+                    Err(err) => {
+                        utterances.error = Some(err);
+                        break;
+                    }
+                }
+            }
+            let Some(engine) = &mut engine else { break };
+            let capitalize = utterances.text.is_empty();
+            let result = match &utterances.phrases {
+                Some(phrases) => engine.match_phrase(&window.frames, phrases).map(|found| {
+                    found
+                        .and_then(|i| phrases.get(i).cloned())
+                        .unwrap_or_default()
+                }),
+                None if window.is_final => engine
+                    .read(&window.frames)
+                    .map(|raw| format(&raw, capitalize)),
+                None => engine
+                    .draft(&window.frames)
+                    .map(|raw| format(&raw, capitalize)),
+            };
+            match result {
+                Ok(piece) => {
+                    let text = utterances.append(&piece);
+                    if window.is_final {
+                        utterances.text = text.clone();
+                    }
+                    let _ = replies.send(Reply::Draft(utterances.id, text));
+                }
+                Err(err) => utterances.error = Some(err),
+            }
+        }
+        if finishing {
+            let result = match utterances.error.take() {
+                Some(err) => Err(err),
+                None => Ok(std::mem::take(&mut utterances.text)),
+            };
+            let _ = replies.send(Reply::Final(utterances.id, result));
+            current = None;
+        }
+    }
+}
+
+pub struct ThreadedRecognizer {
+    check: Box<Check>,
+    requests: Sender<Request>,
+    replies: Receiver<Reply>,
+    /// The stream whose replies count; the worker drops work for any other.
+    live: Arc<AtomicU64>,
+    next_id: u64,
+    failed: Option<String>,
+}
+
+impl ThreadedRecognizer {
+    pub fn new(check: Box<Check>, load: Arc<Load>) -> Self {
+        let (requests, worker_requests) = channel();
+        let (worker_replies, replies) = channel();
+        let live = Arc::new(AtomicU64::new(0));
+        let worker_live = live.clone();
+        let failed = std::thread::Builder::new()
+            .name("comilla-model".into())
+            .spawn(move || work(&*load, &worker_requests, &worker_replies, &worker_live))
+            .err()
+            .map(|err| format!("Could not start the model: {err}"));
+        Self {
+            check,
+            requests,
+            replies,
+            live,
+            next_id: 0,
+            failed,
+        }
+    }
+
+    fn id(&self) -> u64 {
+        self.live.load(Ordering::Acquire)
+    }
+}
+
+pub fn onnx(models: OnnxModels) -> ThreadedRecognizer {
+    let check = models.clone();
+    ThreadedRecognizer::new(
+        Box::new(move || check.check()),
+        Arc::new(move || {
+            Onnx::load(&models)
+                .map(|engine| Box::new(engine) as Box<dyn Engine>)
+                .map_err(|err| format!("{err:#}"))
+        }),
+    )
+}
+
+impl Recognizer for ThreadedRecognizer {
+    /// Loads the model in the background so the first dictation does not wait for it.
+    fn prepare(&mut self, language: Language, _: &PhraseList) -> Result<(), String> {
+        if language != Language::English {
+            return Err("Only English has an ONNX model".into());
+        }
+        (self.check)()?;
+        let _ = self.requests.send(Request::Load);
+        Ok(())
+    }
+
+    fn start_stream(&mut self, language: Language, phrases: &PhraseList) -> Result<(), String> {
+        if let Some(err) = &self.failed {
+            return Err(err.clone());
+        }
+        if language != Language::English {
+            return Err("Only English has an ONNX model".into());
+        }
+        (self.check)()?;
+        self.next_id += 1;
+        self.live.store(self.next_id, Ordering::Release);
+        let _ = self.requests.send(Request::Start {
+            id: self.next_id,
+            phrases: phrases.enabled.then(|| phrases.lines.clone()),
+        });
+        Ok(())
+    }
+
+    fn feed_frame(&mut self, frame: &MouthFrameMeta) -> Option<RecognitionStep> {
+        let _ = self.requests.send(Request::Frames {
+            frames: frame.frames.clone(),
+            face_visible: frame.face_visible,
+        });
+        let id = self.id();
+        let draft = self
+            .replies
+            .try_iter()
+            .filter_map(|reply| match reply {
+                Reply::Draft(of, text) if of == id => Some(text),
+                _ => None,
+            })
+            .last()?;
+        Some(RecognitionStep {
+            draft,
+            final_chunk: None,
+            done: false,
+        })
+    }
+
+    fn finish(&mut self) -> Transcript {
+        if self.requests.send(Request::Finish).is_err() {
+            return Transcript::Ready(Err("The model stopped".into()));
+        }
+        Transcript::Pending
+    }
+
+    fn poll_transcript(&mut self) -> Transcript {
+        loop {
+            match self.replies.try_recv() {
+                Ok(Reply::Final(id, result)) if id == self.id() => {
+                    return Transcript::Ready(result);
+                }
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => return Transcript::Pending,
+                Err(TryRecvError::Disconnected) => {
+                    return Transcript::Ready(Err("The model stopped".into()));
+                }
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.next_id += 1;
+        self.live.store(self.next_id, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::real::segment::tests::frames;
+
+    struct Fake;
+
+    impl Engine for Fake {
+        fn draft(&mut self, _: &[MouthFrame]) -> Result<String, String> {
+            Ok("I THINK".into())
+        }
+
+        fn read(&mut self, _: &[MouthFrame]) -> Result<String, String> {
+            Ok("I THINK SO".into())
+        }
+
+        fn match_phrase(
+            &mut self,
+            _: &[MouthFrame],
+            phrases: &[String],
+        ) -> Result<Option<usize>, String> {
+            Ok(Some(phrases.len() - 1))
+        }
+    }
+
+    fn recognizer(load: Arc<Load>) -> ThreadedRecognizer {
+        ThreadedRecognizer::new(Box::new(|| Ok(())), load)
+    }
+
+    fn fake() -> ThreadedRecognizer {
+        recognizer(Arc::new(|| Ok(Box::new(Fake) as Box<dyn Engine>)))
+    }
+
+    fn speak(recognizer: &mut ThreadedRecognizer, phrases: &PhraseList, moving: bool) {
+        recognizer.start_stream(Language::English, phrases).unwrap();
+        recognizer.feed_frame(&MouthFrameMeta {
+            face_visible: true,
+            frames: frames(0, 40, moving),
+            ..MouthFrameMeta::default()
+        });
+    }
+
+    fn wait(recognizer: &mut ThreadedRecognizer) -> Result<String, String> {
+        assert_eq!(recognizer.finish(), Transcript::Pending);
+        for _ in 0..400 {
+            if let Transcript::Ready(result) = recognizer.poll_transcript() {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no transcript");
+    }
+
+    #[test]
+    fn a_dictation_ends_with_formatted_text() {
+        let mut recognizer = fake();
+        speak(&mut recognizer, &PhraseList::default(), true);
+        assert_eq!(wait(&mut recognizer), Ok("I think so".into()));
+    }
+
+    #[test]
+    fn still_lips_give_no_words() {
+        let mut recognizer = fake();
+        speak(&mut recognizer, &PhraseList::default(), false);
+        assert_eq!(wait(&mut recognizer), Ok(String::new()));
+    }
+
+    #[test]
+    fn phrase_mode_returns_the_saved_line() {
+        let mut recognizer = fake();
+        let phrases = PhraseList::from_text("Hi there.\nSee you, Bo!", true);
+        speak(&mut recognizer, &phrases, true);
+        assert_eq!(wait(&mut recognizer), Ok("See you, Bo!".into()));
+    }
+
+    #[test]
+    fn a_cancelled_dictation_leaves_nothing_for_the_next() {
+        let mut recognizer = fake();
+        speak(&mut recognizer, &PhraseList::default(), true);
+        recognizer.cancel();
+        speak(&mut recognizer, &PhraseList::default(), false);
+        assert_eq!(wait(&mut recognizer), Ok(String::new()));
+    }
+
+    #[test]
+    fn a_model_that_cannot_load_reports_why() {
+        let mut recognizer = recognizer(Arc::new(|| Err("bad graph".into())));
+        speak(&mut recognizer, &PhraseList::default(), true);
+        assert_eq!(wait(&mut recognizer), Err("bad graph".into()));
+    }
+
+    #[test]
+    fn phrases_split_into_the_longest_subwords() {
+        let tokens: Vec<String> = ["<blank>", "▁SEE", "▁", "S", "▁YOU"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(phrase_ids(&tokens, "See you!"), Some(vec![1, 4]));
+        assert_eq!(phrase_ids(&tokens, "zebra"), None);
+    }
+
+    #[test]
+    fn english_text_is_cased_like_the_swift_app() {
+        assert_eq!(format(" WELL I'M HERE ", true), "Well I'm here");
+        assert_eq!(format("AND I KNOW", false), "and I know");
+    }
+}
