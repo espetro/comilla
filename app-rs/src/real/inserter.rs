@@ -10,7 +10,9 @@ type Frontmost = fn() -> Option<(i32, Option<String>)>;
 
 pub struct CapturedInserter<I: PlatformInserter> {
     inner: I,
-    frontmost: Frontmost,
+    /// `None` where the platform has no frontmost-app query; the inserter then finds the
+    /// focused field itself and must skip Comilla's own.
+    frontmost: Option<Frontmost>,
     /// Set between `begin` and `release`, including a failed capture: text must not land in
     /// a field the user moved to later.
     target: Option<Result<I::Target, InsertFailure>>,
@@ -20,13 +22,25 @@ impl<I: PlatformInserter> CapturedInserter<I> {
     pub fn new(inner: I, frontmost: Frontmost) -> Self {
         Self {
             inner,
-            frontmost,
+            frontmost: Some(frontmost),
+            target: None,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn unhinted(inner: I) -> Self {
+        Self {
+            inner,
+            frontmost: None,
             target: None,
         }
     }
 
     fn capture(&self) -> Result<I::Target, InsertFailure> {
-        match (self.frontmost)() {
+        let Some(frontmost) = self.frontmost else {
+            return self.inner.capture();
+        };
+        match frontmost() {
             // Never type into Comilla itself.
             Some((pid, _)) if u32::try_from(pid) != Ok(std::process::id()) => {
                 self.inner.capture_in_pid(pid)
@@ -42,7 +56,7 @@ impl<I: PlatformInserter> TextInserter for CapturedInserter<I> {
     }
 
     fn frontmost_app_name(&self) -> Option<String> {
-        (self.frontmost)()
+        (self.frontmost?)()
             .filter(|(pid, _)| u32::try_from(*pid) != Ok(std::process::id()))
             .and_then(|(_, name)| name)
     }
@@ -108,6 +122,13 @@ fn windows_frontmost() -> Option<(i32, Option<String>)> {
         .ok()
         .filter(|&pid| pid != 0)
         .map(|pid| (pid, None))
+}
+
+/// X11 and Wayland share no frontmost-app query, and AT-SPI already knows which field has
+/// focus (excluding this process), so there is no pid hint.
+#[cfg(target_os = "linux")]
+pub fn linux() -> CapturedInserter<comilla_insert::AtSpiInserter> {
+    CapturedInserter::unhinted(comilla_insert::AtSpiInserter::new())
 }
 
 #[cfg(test)]
@@ -199,5 +220,17 @@ mod tests {
     #[test]
     fn windows_frontmost_is_callable() {
         let _ = super::windows_frontmost();
+    }
+
+    #[test]
+    fn without_a_frontmost_query_the_inserter_finds_the_field() {
+        let fake = Fake::default();
+        let writes = fake.writes.clone();
+        let mut inserter = CapturedInserter::unhinted(fake);
+        assert_eq!(inserter.frontmost_app_name(), None);
+        inserter.begin();
+        assert_eq!(inserter.insert_text("a"), InsertOutcome::Inserted);
+        assert_eq!(inserter.insert_text("b"), InsertOutcome::Inserted);
+        assert_eq!(*writes.borrow(), [(1, "a".into()), (1, "b".into())]);
     }
 }

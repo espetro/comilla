@@ -1,6 +1,6 @@
 # Comilla GPUI shell
 
-The cross-platform shell for roadmap M2. On macOS and Windows a plain launch dictates with the real crates: camera and mouth crops from `crates/capture`, the ONNX model from `crates/decode`, and typing into the focused field from `crates/insert` (Accessibility on macOS, UI Automation on Windows). Linux still uses the stub backends until AT-SPI insert exists. The Swift app in `Sources/` is still what ships. The Windows path has not been run on Windows hardware.
+The cross-platform shell for roadmap M2. On macOS, Windows and Linux a plain launch dictates with the real crates: camera and mouth crops from `crates/capture`, the ONNX model from `crates/decode`, and typing into the focused field from `crates/insert` (Accessibility on macOS, UI Automation on Windows, AT-SPI on Linux). The Swift app in `Sources/` is still what ships. The Windows and Linux paths have not been run on a Windows or Linux desktop.
 
 **Research only.** The English ONNX weights are derivatives of checkpoints trained on LRS2, LRS3, VoxCeleb2 and AVSpeech. Do not ship or redistribute them, and do not read anything here as a recognition quality claim.
 
@@ -9,6 +9,16 @@ The cross-platform shell for roadmap M2. On macOS and Windows a plain launch dic
 ~/.forge/bin/forge test
 ./bundle.sh                # target/Comilla GPUI.app, a menu-bar app (LSUIElement)
 ```
+
+## Building on Linux
+
+There is no Linux package yet. On Debian or Ubuntu these are the libraries the CI job installs before `cargo build`:
+
+```sh
+sudo apt-get install clang libclang-dev libc++-dev libc++abi-dev pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libv4l-dev
+```
+
+ONNX Runtime is linked statically, so there is no `.so` to ship, but the binary needs `libc++1` and `libc++abi1` at run time.
 
 ## Release builds
 
@@ -20,7 +30,7 @@ The cross-platform shell for roadmap M2. On macOS and Windows a plain launch dic
 
 ## Model files
 
-Put them in `~/Library/Application Support/Comilla/Models/onnx-en-v1/`, or point `COMILLA_MODEL_DIR` somewhere else. The app only reads that folder. Until the files are there it shows the model setup screen with a "Check again" button.
+Put them in `~/Library/Application Support/Comilla/Models/onnx-en-v1/`, or point `COMILLA_MODEL_DIR` somewhere else. On Windows the folder is under `%APPDATA%` and on Linux under `~/.local/share`. The app only reads that folder. Until the files are there it shows the model setup screen with a "Check again" button.
 
 | File | Needed for | Made by |
 | --- | --- | --- |
@@ -42,6 +52,13 @@ The camera step of setup, the floating bar and the dashboard show a small mirror
 The app asks for Camera access on the first dictation and needs Accessibility to type. `bundle.sh` signs ad hoc, so macOS may forget both grants after a rebuild. A bare `cargo run` binary has no usage description and cannot ask for the camera; use the bundle.
 
 On Windows there is no TCC equivalent: dictation opens the camera and a failed open is a Problem. Typing uses UI Automation; an elevated window of another integrity level cannot be reached.
+
+On Linux the camera is read through V4L2 and there is no permission prompt either. Typing needs the accessibility bus (AT-SPI), and apps have to expose their fields on it; see `crates/insert/README.md` for what Chromium, Qt and Wayland need. The app asks AT-SPI which field has focus and never types into itself, so it has no app name to show as the destination. Other limits of the Linux path:
+
+- The tray icon is a StatusNotifierItem. GNOME shows it only with the AppIndicator extension.
+- Global shortcuts are X11 grabs. Under Wayland they do not fire while a native Wayland window has focus.
+- Closing the main window does nothing, as on Windows. Quit from the tray menu or the window's options menu.
+- Setup and error text still uses macOS wording, and the buttons that open system settings do nothing.
 
 ```sh
 open "target/Comilla GPUI.app"

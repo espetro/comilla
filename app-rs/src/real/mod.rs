@@ -16,7 +16,7 @@ use crate::models::{ModelFiles, OnnxModels};
 use crate::state::{DictationState, Phase};
 use crate::store::{Language, LocalStore};
 
-/// The dictation state over the camera, the ONNX model and Accessibility.
+/// The dictation state over the camera, the ONNX model and the accessibility API.
 #[cfg(target_os = "macos")]
 pub fn state(store: LocalStore, models: OnnxModels) -> DictationState {
     DictationState::with_backends(
@@ -27,7 +27,7 @@ pub fn state(store: LocalStore, models: OnnxModels) -> DictationState {
     )
 }
 
-/// Camera (nokhwa) + ONNX + UIA. Linux stays on stubs until AT-SPI exists.
+/// Camera (nokhwa) + ONNX + UIA.
 #[cfg(target_os = "windows")]
 pub fn state(store: LocalStore, models: OnnxModels) -> DictationState {
     DictationState::with_backends(
@@ -38,7 +38,18 @@ pub fn state(store: LocalStore, models: OnnxModels) -> DictationState {
     )
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Camera (nokhwa over V4L2) + ONNX + AT-SPI.
+#[cfg(target_os = "linux")]
+pub fn state(store: LocalStore, models: OnnxModels) -> DictationState {
+    DictationState::with_backends(
+        store,
+        Box::new(capture::camera()),
+        Box::new(recognizer::onnx(models)),
+        Box::new(inserter::linux()),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn state(store: LocalStore, _: OnnxModels) -> DictationState {
     DictationState::new(store)
 }

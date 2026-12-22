@@ -58,3 +58,24 @@ jobs:
         run: |
           cargo build --locked
           cargo test --locked
+
+  app-rs-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # libc++ for the static ONNX Runtime, libclang for the V4L2 bindings, the rest for GPUI.
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev libc++-dev libc++abi-dev pkg-config \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libv4l-dev
+      - name: Build and test the GPUI shell
+        working-directory: app-rs
+        run: |
+          cargo build --locked
+          cargo test --locked
