@@ -5,11 +5,13 @@ use gpui_kit::RenderImage;
 
 use crate::live_words::LiveWords;
 use crate::backends::{
-    CameraAccess, CaptureSource, DownloadEvent, InsertOutcome, ModelDownloader, PreviewFrame, Recognizer,
-    StubCaptureSource, StubModelDownloader, StubRecognizer, StubTextInserter, TextInserter, Transcript,
+    CameraAccess, CaptureSource, DownloadEvent, InsertOutcome, ModelDownloader, PreviewFrame,
+    ReadFailure, Recognizer, StubCaptureSource, StubModelDownloader, StubRecognizer,
+    StubTextInserter, TextInserter, Transcript,
 };
 use crate::models::{DownloadStage, ModelFailure, ModelFiles, ModelSetup};
 use crate::history::{DictationLog, Entry as HistoryEntry, InsertFailure};
+use crate::platform::{self, PrivacyPane};
 use crate::services::hotkeys::format_shortcut_label;
 use crate::store::{Language, LocalStore, PhraseList, ShortcutPref};
 
@@ -177,6 +179,22 @@ pub struct DictationState {
     /// The held words as they were read. `pending` is what the user has made of
     /// them, and may be empty while they are still being edited.
     held_words: String,
+    /// A camera picture reached the preview this dictation, like Swift's
+    /// `lastPreview.isFinite` for the no-motion message.
+    saw_frame: bool,
+    /// `IsSecureEventInputEnabled` on macOS, false elsewhere. History is never
+    /// written while it is on.
+    secure_input: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Watching System Settings for a permission grant, like `accessCheck`.
+    access_poll: Option<AccessPoll>,
+}
+
+/// The pane just opened and how long to keep watching for the grant.
+#[derive(Debug, Clone, Copy)]
+struct AccessPoll {
+    pane: PrivacyPane,
+    deadline: Instant,
+    last: Instant,
 }
 
 impl DictationState {
@@ -245,6 +263,9 @@ impl DictationState {
             log: None,
             held: None,
             held_words: String::new(),
+            saw_frame: false,
+            secure_input: Arc::new(|| false),
+            access_poll: None,
         };
         if !state.store.data.completed_setup {
             state.setup = SetupStep::first(state.camera_access, state.has_access);
@@ -260,6 +281,16 @@ impl DictationState {
         self.models = models;
         self.downloader = downloader;
         self.refresh_models();
+        self
+    }
+
+    /// Overrides the secure-keyboard probe. The real state wires the platform
+    /// call; tests drive it.
+    pub fn with_secure_input(
+        mut self,
+        probe: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.secure_input = Arc::new(probe);
         self
     }
 
@@ -575,6 +606,55 @@ impl DictationState {
         }
     }
 
+    /// `Dictation.openSettings` in `Sources/Comilla/Dictation.swift`: prompt for
+    /// Accessibility trust when needed, open the pane, then watch for the grant.
+    pub fn open_privacy_settings(&mut self, pane: PrivacyPane) {
+        self.refresh_access();
+        if pane == PrivacyPane::Accessibility && !self.has_access {
+            platform::prompt_accessibility_trust();
+        }
+        platform::open_privacy_settings(pane);
+        self.watch_access(pane);
+    }
+
+    /// Starts watching a privacy pane for the grant, like the `accessCheck`
+    /// task in `Dictation.openSettings`. Pair with `platform::open_privacy_settings`.
+    pub fn watch_access(&mut self, pane: PrivacyPane) {
+        let now = Instant::now();
+        self.access_poll = Some(AccessPoll {
+            pane,
+            deadline: now + Duration::from_secs(90),
+            last: now,
+        });
+    }
+
+    /// One step of the access poll: refreshes about once a second for 90 s,
+    /// like Swift. True when it refreshed, so the shell can redraw.
+    pub fn tick_access_poll(&mut self) -> bool {
+        let Some(mut poll) = self.access_poll else {
+            return false;
+        };
+        let now = Instant::now();
+        if now >= poll.deadline {
+            self.access_poll = None;
+            return false;
+        }
+        if now.duration_since(poll.last) < Duration::from_secs(1) {
+            return false;
+        }
+        poll.last = now;
+        self.access_poll = Some(poll);
+        self.refresh_access();
+        let granted = match poll.pane {
+            PrivacyPane::Accessibility => self.has_access,
+            PrivacyPane::Camera => self.camera_access == CameraAccess::Authorized,
+        };
+        if granted {
+            self.access_poll = None;
+        }
+        true
+    }
+
     pub fn request_camera(&mut self) -> CameraAccess {
         self.capture.request_access();
         self.refresh_access();
@@ -640,23 +720,37 @@ impl DictationState {
             return;
         }
 
-        self.destination = if preview_only {
+        let app = if preview_only {
             None
         } else {
-            self.inserter.frontmost_app_name()
+            self.inserter.frontmost_app()
         };
         // Take the target field before anything can move focus.
-        if preview_only {
+        let field = if preview_only {
             self.inserter.release();
+            false
         } else {
-            self.inserter.begin();
-        }
+            self.inserter.begin()
+        };
+        // The HUD shows the name; history records the bundle identifier, and
+        // only when a field was actually captured, like `Dictation.start`.
+        self.destination = if field {
+            app.as_ref().and_then(|app| app.name.clone())
+        } else {
+            None
+        };
         let lang = self.language();
         let phrases = self.phrases();
         self.recognizer.set_decode_bonus(self.decode_bonus());
-        if !preview_only && self.store.data.history.record_enabled {
+        // A preview is practice, and secure input can mean a password. Keep neither.
+        if !preview_only
+            && self.store.data.history.record_enabled
+            && !(self.secure_input)()
+        {
             let mut log = DictationLog::new(lang.key(), self.model_version());
-            log.destination_app = self.destination.clone();
+            if field {
+                log.destination_app = app.and_then(|app| app.bundle_id);
+            }
             self.log = Some(log);
         } else {
             self.log = None;
@@ -787,6 +881,7 @@ impl DictationState {
         let Some(image) = self.capture.preview_frame().and_then(render_image) else {
             return false;
         };
+        self.saw_frame = true;
         self.retired_previews.extend(self.preview.replace(image));
         true
     }
@@ -865,12 +960,27 @@ impl DictationState {
                 log.reading(text, true);
             }
         }
-        let typed = !self.preview_only
-            && !self.typing_stopped
-            && self.inserter.insert_text(text) == InsertOutcome::Inserted;
+        let outcome = if self.preview_only || self.typing_stopped {
+            None
+        } else {
+            Some(self.inserter.insert_text(text))
+        };
+        let typed = outcome == Some(InsertOutcome::Inserted);
         if !typed {
             self.typing_stopped = true;
             self.destination = None;
+            // The first failure is the one history counts, like `log?.failed`.
+            if let (Some(outcome), Some(log)) = (outcome, self.log.as_mut()) {
+                let failure = match outcome {
+                    InsertOutcome::Inserted => None,
+                    InsertOutcome::NoAccess => Some(InsertFailure::NoAccess),
+                    InsertOutcome::NoField => Some(InsertFailure::NoField),
+                    InsertOutcome::Rejected => Some(InsertFailure::Rejected),
+                };
+                if let Some(failure) = failure {
+                    log.failed(failure);
+                }
+            }
             if !is_final {
                 return false;
             }
@@ -894,11 +1004,16 @@ impl DictationState {
                 if !rest.trim().is_empty() {
                     self.write(&rest, true);
                 }
-                self.transcript
-                    .is_empty()
-                    .then(|| "No words recognized".to_string())
+                self.transcript.is_empty().then(|| {
+                    let failure = if self.phrases().enabled {
+                        ReadFailure::NoMatch
+                    } else {
+                        ReadFailure::NoWords
+                    };
+                    failure.message(self.saw_frame)
+                })
             }
-            Err(err) => Some(err),
+            Err(err) => Some(err.message(self.saw_frame)),
         };
         self.inserter.release();
         self.phase = match failure {
@@ -907,11 +1022,11 @@ impl DictationState {
                 Phase::Problem(message)
             }
             None if self.pending.is_empty() => {
-                self.finish_log(false, None);
+                self.finish_log(false);
                 Phase::Inserted
             }
             None => {
-                self.finish_log(true, Some(InsertFailure::Rejected));
+                self.finish_log(true);
                 Phase::Review
             }
         };
@@ -945,10 +1060,12 @@ impl DictationState {
             return;
         }
         let text = self.pending.clone();
+        // The frontmost app is read before the insert, like `externalApp`.
+        let app = self.inserter.frontmost_app();
         self.inserter.release();
         match self.inserter.insert_text(&text) {
             InsertOutcome::Inserted => {
-                self.destination = self.inserter.frontmost_app_name();
+                self.destination = app.as_ref().and_then(|app| app.name.clone());
                 let held_words = std::mem::take(&mut self.held_words);
                 if text != held_words {
                     if let Some(start) = self.transcript.rfind(&held_words) {
@@ -964,7 +1081,7 @@ impl DictationState {
                         entry,
                         &held_words,
                         &text,
-                        self.destination.clone(),
+                        app.and_then(|app| app.bundle_id),
                     );
                 }
                 self.pending.clear();
@@ -1069,6 +1186,7 @@ impl DictationState {
         self.destination = None;
         self.preview_only = false;
         self.has_preview_frame = false;
+        self.saw_frame = false;
         self.seconds = 0;
         self.log = None;
         self.held = None;
@@ -1102,7 +1220,8 @@ impl DictationState {
         } else {
             "default"
         };
-        format!("{lang}-{kind}@gpui")
+        // Never the custom file's name; the app version, like `modelVersion`.
+        format!("{lang}-{kind}@{}", env!("CARGO_PKG_VERSION"))
     }
 
     /// Empty when learning is off or the profile has nothing to say.
@@ -1118,12 +1237,13 @@ impl DictationState {
         crate::personalization::bonus_vector(&history, &self.store, self.language(), &tokens)
     }
 
-    fn finish_log(&mut self, held: bool, failure: Option<InsertFailure>) {
-        let Some(mut log) = self.log.take() else {
+    fn finish_log(&mut self, held: bool) {
+        let Some(log) = self.log.take() else {
             return;
         };
-        if let Some(failure) = failure {
-            log.failed(failure);
+        // Secure input can switch on mid-dictation; `saveLog` checks again.
+        if (self.secure_input)() {
+            return;
         }
         let Some(history) = self.store.history_store() else {
             return;
@@ -1170,7 +1290,10 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::backends::{MouthFrameMeta, Reading, RecognitionStep};
+    use crate::backends::{
+        FrontmostApp, MouthFrameMeta, PreviewFrame, Reading, RecognitionStep,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn dictation_happy_path_inserts_text() {
@@ -1519,7 +1642,14 @@ mod tests {
         ready: VecDeque<Reading>,
         /// Read only once the user has stopped.
         last: Option<String>,
-        fails: Option<String>,
+        fails: Option<ReadFailure>,
+        /// The insert outcome once `accepts` inserts have gone through; `None`
+        /// keeps inserting.
+        failure: Option<InsertOutcome>,
+        /// Whether `begin` finds a field.
+        field: bool,
+        /// Whether the inserter reports Accessibility access.
+        access: bool,
         typed: Vec<String>,
         /// How many inserts succeed before the field rejects them.
         accepts: usize,
@@ -1586,16 +1716,30 @@ mod tests {
 
     impl TextInserter for Scripted {
         fn has_access(&self) -> bool {
-            true
+            self.0.borrow().access
         }
 
-        fn frontmost_app_name(&self) -> Option<String> {
-            Some("Notes".into())
+        fn frontmost_app(&self) -> Option<FrontmostApp> {
+            Some(FrontmostApp {
+                pid: 1,
+                name: Some("Notes".into()),
+                bundle_id: Some("com.example.notes".into()),
+            })
+        }
+
+        fn begin(&mut self) -> bool {
+            self.0.borrow().field
         }
 
         fn insert_text(&mut self, text: &str) -> InsertOutcome {
             let mut script = self.0.borrow_mut();
             script.attempts += 1;
+            if !script.field {
+                return InsertOutcome::NoField;
+            }
+            if let Some(failure) = script.failure {
+                return failure;
+            }
             if script.typed.len() == script.accepts {
                 return InsertOutcome::Rejected;
             }
@@ -1613,6 +1757,8 @@ mod tests {
     fn recording_into(store: LocalStore, accepts: usize) -> (DictationState, Scripted) {
         let script = Scripted(Rc::new(RefCell::new(Script {
             accepts,
+            field: true,
+            access: true,
             ..Script::default()
         })));
         let mut state = DictationState::with_backends(
@@ -1694,7 +1840,7 @@ mod tests {
         let (mut state, script) = recording(1);
         script.say("One");
         script.say("two");
-        script.0.borrow_mut().fails = Some("bad read".into());
+        script.0.borrow_mut().fails = Some(ReadFailure::Engine("bad read".into()));
         finish(&mut state);
         assert_eq!(state.phase, Phase::Problem("bad read".into()));
         assert_eq!(script.typed(), ["One"]);
@@ -1720,6 +1866,62 @@ mod tests {
         let (mut state, _) = recording(9);
         finish(&mut state);
         assert_eq!(state.phase, Phase::Problem("No words recognized".into()));
+    }
+
+    #[test]
+    fn recognizer_failures_map_to_the_swift_messages() {
+        for (failure, message) in [
+            (ReadFailure::NoMotion, "Face not visible"),
+            (ReadFailure::NoWords, "No words recognized"),
+            (ReadFailure::NoMatch, "No clear phrase match"),
+            (ReadFailure::TooLong, "Try a shorter phrase"),
+        ] {
+            let (mut state, script) = recording(9);
+            script.0.borrow_mut().fails = Some(failure.clone());
+            finish(&mut state);
+            assert_eq!(state.phase, Phase::Problem(message.into()), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn no_motion_with_a_preview_says_no_lip_movement() {
+        let mut store = LocalStore::in_memory();
+        store.data.completed_setup = true;
+        let script = Scripted(Rc::new(RefCell::new(Script {
+            accepts: 9,
+            field: true,
+            access: true,
+            fails: Some(ReadFailure::NoMotion),
+            ..Script::default()
+        })));
+        let mut capture = StubCaptureSource::default();
+        capture.preview = Some(PreviewFrame {
+            width: 1,
+            height: 1,
+            bgra: vec![0; 4],
+        });
+        let mut state = DictationState::with_backends(
+            store,
+            Box::new(capture),
+            Box::new(script.clone()),
+            Box::new(script.clone()),
+        );
+        state.toggle();
+        assert!(state.pump_preview());
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Problem("No lip movement".into()));
+    }
+
+    #[test]
+    fn an_empty_phrase_dictation_says_no_match() {
+        let mut store = LocalStore::in_memory();
+        store.data.completed_setup = true;
+        store
+            .data
+            .set_phrases(Language::English, PhraseList::from_text("Hi there.", true));
+        let (mut state, _) = recording_into(store, 9);
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Problem("No clear phrase match".into()));
     }
 
     #[test]
@@ -1849,6 +2051,104 @@ mod tests {
         assert!(entries[0].insert_ok);
         assert!(!dir.join("profile.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_records_the_bundle_id_and_model_version() {
+        let (dir, mut store) = temp_store("meta");
+        store.data.history.record_enabled = true;
+        let mut state = DictationState::new(store);
+        dictate(&mut state);
+        let entry = only_entry(&dir);
+        // The HUD shows the name; history keeps the bundle identifier only.
+        assert_eq!(entry.destination_app.as_deref(), Some("com.example.notes"));
+        assert_eq!(
+            entry.model_version,
+            format!("en-default@{}", env!("CARGO_PKG_VERSION"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secure_input_never_writes_history() {
+        let (dir, mut store) = temp_store("secure");
+        store.data.history.record_enabled = true;
+        let mut state =
+            DictationState::new(store).with_secure_input(|| true);
+        dictate(&mut state);
+        // Dictation itself still works; only the record is kept back.
+        assert_eq!(state.phase, Phase::Inserted);
+        assert!(!dir.join("history.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secure_input_switched_on_mid_dictation_drops_the_log() {
+        let secure = Arc::new(AtomicBool::new(false));
+        let probe = secure.clone();
+        let (dir, mut store) = temp_store("secure-mid");
+        store.data.history.record_enabled = true;
+        let mut state = DictationState::new(store)
+            .with_secure_input(move || probe.load(Ordering::Relaxed));
+        state.toggle();
+        secure.store(true, Ordering::Relaxed);
+        state.stop();
+        assert!(!dir.join("history.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_insert_failure_kind_reaches_metrics() {
+        for (outcome, kind) in [
+            (Some(InsertOutcome::NoAccess), "no_access"),
+            (Some(InsertOutcome::Rejected), "rejected"),
+            (None, "no_field"),
+        ] {
+            let tag = format!("kind-{kind}");
+            let (dir, mut store) = temp_store(&tag);
+            store.data.history.record_enabled = true;
+            let script = Scripted(Rc::new(RefCell::new(Script {
+                accepts: 9,
+                field: outcome.is_some(),
+                access: true,
+                failure: outcome,
+                ..Script::default()
+            })));
+            let mut state = DictationState::with_backends(
+                store,
+                Box::new(StubCaptureSource::default()),
+                Box::new(script.clone()),
+                Box::new(script.clone()),
+            );
+            state.toggle();
+            script.say("hello");
+            finish(&mut state);
+            let metrics = crate::history::History::new(dir.clone()).metrics();
+            assert_eq!(metrics.insert_failures.get(kind), Some(&1), "{kind}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_access_poll_refreshes_until_the_grant() {
+        let (mut state, script) = recording(9);
+        state.cancel();
+        script.0.borrow_mut().access = false;
+        state.watch_access(PrivacyPane::Accessibility);
+        // The first tick is inside the one-second cadence: nothing refreshes.
+        assert!(!state.tick_access_poll());
+        state.access_poll.as_mut().unwrap().last =
+            Instant::now() - Duration::from_secs(2);
+        assert!(state.tick_access_poll());
+        assert!(state.access_poll.is_some(), "still waiting for the grant");
+        assert!(!state.has_access);
+
+        script.0.borrow_mut().access = true;
+        state.access_poll.as_mut().unwrap().last =
+            Instant::now() - Duration::from_secs(2);
+        assert!(state.tick_access_poll());
+        assert!(state.access_poll.is_none());
+        assert!(state.has_access);
     }
 
     /// "the plan" typed, then a second "the plan" the field refused.

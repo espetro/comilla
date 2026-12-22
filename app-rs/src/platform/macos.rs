@@ -89,6 +89,30 @@ pub fn show_about_panel() {
     }
 }
 
+/// `IsSecureEventInputEnabled`: secure input (a password field, a SUDO prompt)
+/// is on, so dictated text must not be recorded.
+pub fn secure_input_enabled() -> bool {
+    comilla_insert::macos::secure_input_enabled()
+}
+
+/// `AXIsProcessTrustedWithOptions` with the prompt flag, the first half of
+/// `Dictation.openSettings` in the Swift app. Only prompts while untrusted.
+pub fn prompt_accessibility_trust() {
+    use core_foundation::base::TCFType;
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
+
+    let key = CFString::new("AXTrustedCheckOptionPrompt");
+    let options = CFDictionary::from_CFType_pairs(&[(
+        key.as_CFType(),
+        CFBoolean::true_value().as_CFType(),
+    )]);
+    unsafe {
+        accessibility_sys::AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef());
+    }
+}
+
 pub fn open_privacy_settings(pane: PrivacyPane) {
     let suffix = match pane {
         PrivacyPane::Camera => "Camera",

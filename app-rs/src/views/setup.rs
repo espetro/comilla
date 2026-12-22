@@ -505,7 +505,7 @@ pub fn render_setup_body(
                                 st.finish_setup();
                             }
                             SetupStep::Camera if st.camera_blocked() => {
-                                platform::open_privacy_settings(PrivacyPane::Camera);
+                                st.open_privacy_settings(PrivacyPane::Camera);
                             }
                             SetupStep::Camera if st.camera_access == CameraAccess::Authorized => {
                                 st.setup = Some(SetupStep::Typing);
@@ -522,7 +522,7 @@ pub fn render_setup_body(
                                             SetupStep::Camera
                                         });
                                 } else {
-                                    platform::open_privacy_settings(PrivacyPane::Accessibility);
+                                    st.open_privacy_settings(PrivacyPane::Accessibility);
                                 }
                             }
                             SetupStep::Practice => {
