@@ -104,12 +104,8 @@ def upstream():
     return source
 
 
-def load_model(max_frames=500):
-    """The converted checkpoint as one module.
-
-    Input: video (1, 1, T, 88, 88) float32, normalised mouth crops. Output: log-probabilities
-    (T, vocabulary).
-    """
+def load_network():
+    """The converted checkpoint as the upstream E2E module, in eval mode."""
     import torch
 
     config = json.loads((OUT / "model.json").read_text())
@@ -122,6 +118,18 @@ def load_model(max_frames=500):
     if missing or unexpected:
         raise SystemExit(f"the checkpoint does not fit the network: {missing} missing, "
                          f"{unexpected} unexpected")
+    return network.eval()
+
+
+def load_model(max_frames=500):
+    """The converted checkpoint as one module.
+
+    Input: video (1, 1, T, 88, 88) float32, normalised mouth crops. Output: log-probabilities
+    (T, vocabulary).
+    """
+    import torch
+
+    network = load_network()
 
     encoder = network.encoder
     table = encoder.embed[0].pe
@@ -143,9 +151,33 @@ def load_model(max_frames=500):
             self.ctc_lo = network.ctc.ctc_lo
 
         def forward(self, video):
+            return torch.log_softmax(self.ctc_lo(self.encode(video)), dim=-1)[0]
+
+        def encode(self, video):
             # The upstream front-end reads (batch, time, channel, height, width).
             features = self.proj_encoder(self.frontend(video.transpose(1, 2)))
-            features, _ = self.encoder(features, None)
-            return torch.log_softmax(self.ctc_lo(features), dim=-1)[0]
+            return self.encoder(features, None)[0]
 
     return EncoderCTC().eval()
+
+
+# The decoder's absolute-position table ships with 5000 rows; beam outputs never come close.
+# Trim it like the encoder's table so it does not ride along at full size.
+DECODER_POSITION_ROWS = 5000
+DECODER_MAX_OUTPUT = 500
+
+
+def load_decoder(max_output=DECODER_MAX_OUTPUT):
+    """The upstream attention decoder module, in eval mode, with a trimmed position table.
+
+    The published checkpoint carries the full decoder (vsr.decoder.*), not just the CTC head;
+    see docs/decisions.md for what that means for the decode tiers.
+    """
+    network = load_network()
+    pe = network.decoder.embed[1].pe
+    if pe is None or pe.shape[1] != DECODER_POSITION_ROWS:
+        raise SystemExit("unexpected absolute-position table in the decoder")
+    if max_output > DECODER_POSITION_ROWS:
+        raise SystemExit(f"decoder outputs are capped at {DECODER_POSITION_ROWS} tokens")
+    network.decoder.embed[1].pe = pe[:, :max_output].contiguous()
+    return network.decoder
