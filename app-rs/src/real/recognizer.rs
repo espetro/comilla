@@ -8,7 +8,9 @@ use comilla_capture::MouthFrame;
 use comilla_decode::session::{Decoder, SIDE};
 
 use super::segment::Segmenter;
-use crate::backends::{MouthFrameMeta, Reading, RecognitionStep, Recognizer, Transcript};
+use crate::backends::{
+    MouthFrameMeta, ReadFailure, Reading, RecognitionStep, Recognizer, Transcript,
+};
 use crate::models::{DecodeMode, OnnxModels};
 use crate::store::{Language, PhraseList, normalize_phrase};
 
@@ -160,7 +162,7 @@ enum Request {
 
 enum Reply {
     Reading(u64, Reading),
-    Final(u64, Result<(), String>),
+    Final(u64, Result<(), ReadFailure>),
 }
 
 struct Utterances {
@@ -170,7 +172,9 @@ struct Utterances {
     /// A word has gone out, so the next utterance continues the sentence.
     spoken: bool,
     bonus: Vec<i32>,
-    error: Option<String>,
+    /// A window reached the decoder, like Swift's `session != nil`.
+    motion: bool,
+    error: Option<ReadFailure>,
 }
 
 fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live: &AtomicU64) {
@@ -199,6 +203,7 @@ fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live
                         phrases,
                         spoken: false,
                         bonus,
+                        motion: false,
                         error: None,
                     });
                 }
@@ -230,6 +235,12 @@ fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live
             if utterances.id != live.load(Ordering::Acquire) || utterances.error.is_some() {
                 break;
             }
+            // `Recognizer.run` throws `tooLong` before opening a read.
+            if window.frames.len() > 250 {
+                utterances.error = Some(ReadFailure::TooLong);
+                break;
+            }
+            utterances.motion = true;
             // A final read replaces a draft, so skip drafts once the user has stopped.
             if finishing && !window.is_final {
                 continue;
@@ -241,7 +252,7 @@ fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live
                         engine = Some(loaded);
                     }
                     Err(err) => {
-                        utterances.error = Some(err);
+                        utterances.error = Some(ReadFailure::Engine(err));
                         break;
                     }
                 }
@@ -271,11 +282,16 @@ fn work(load: &Load, requests: &Receiver<Request>, replies: &Sender<Reply>, live
                     };
                     let _ = replies.send(Reply::Reading(utterances.id, reading));
                 }
-                Err(err) => utterances.error = Some(err),
+                Err(err) => utterances.error = Some(ReadFailure::Engine(err)),
             }
         }
         if finishing {
-            let result = utterances.error.take().map_or(Ok(()), Err);
+            // `Recognizer.run` ends with `noMotion` when no read ever ran.
+            let result = match utterances.error.take() {
+                Some(failure) => Err(failure),
+                None if !utterances.motion => Err(ReadFailure::NoMotion),
+                None => Ok(()),
+            };
             let _ = replies.send(Reply::Final(utterances.id, result));
             current = None;
         }
@@ -291,7 +307,7 @@ pub struct ThreadedRecognizer {
     next_id: u64,
     /// Replies already read from the channel and not yet asked for.
     readings: Vec<Reading>,
-    done: Option<Result<(), String>>,
+    done: Option<Result<(), ReadFailure>>,
     stopped: bool,
     failed: Option<String>,
     bonus: Vec<i32>,
@@ -410,7 +426,7 @@ impl Recognizer for ThreadedRecognizer {
 
     fn finish(&mut self) -> Transcript {
         if self.requests.send(Request::Finish).is_err() {
-            return Transcript::Ready(Err("The model stopped".into()));
+            return Transcript::Ready(Err(ReadFailure::Engine("The model stopped".into())));
         }
         Transcript::Pending
     }
@@ -420,7 +436,9 @@ impl Recognizer for ThreadedRecognizer {
         match self.done.take() {
             // Every word went out through `take_readings`.
             Some(result) => Transcript::Ready(result.map(|()| String::new())),
-            None if self.stopped => Transcript::Ready(Err("The model stopped".into())),
+            None if self.stopped => {
+                Transcript::Ready(Err(ReadFailure::Engine("The model stopped".into())))
+            }
             None => Transcript::Pending,
         }
     }
@@ -489,7 +507,9 @@ mod tests {
         for _ in 0..400 {
             if let Transcript::Ready(result) = recognizer.poll_transcript() {
                 let words = finals(recognizer.take_readings()).join(" ");
-                return result.map(|rest| words + &rest);
+                return result
+                    .map(|rest| words + &rest)
+                    .map_err(|failure| failure.message(false));
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -550,10 +570,25 @@ mod tests {
     }
 
     #[test]
-    fn still_lips_give_no_words() {
+    fn still_lips_are_no_motion() {
         let mut recognizer = fake();
         speak(&mut recognizer, &PhraseList::default(), false);
-        assert_eq!(wait(&mut recognizer), Ok(String::new()));
+        assert_eq!(wait(&mut recognizer), Err("Face not visible".into()));
+    }
+
+    #[test]
+    fn an_overlong_phrase_window_is_too_long() {
+        let mut recognizer = fake();
+        let phrases = PhraseList::from_text("Hi there.", true);
+        recognizer
+            .start_stream(Language::English, &phrases)
+            .unwrap();
+        recognizer.feed_frame(&MouthFrameMeta {
+            face_visible: true,
+            frames: frames(0, 300, true),
+            ..MouthFrameMeta::default()
+        });
+        assert_eq!(wait(&mut recognizer), Err("Try a shorter phrase".into()));
     }
 
     #[test]
@@ -570,7 +605,7 @@ mod tests {
         speak(&mut recognizer, &PhraseList::default(), true);
         recognizer.cancel();
         speak(&mut recognizer, &PhraseList::default(), false);
-        assert_eq!(wait(&mut recognizer), Ok(String::new()));
+        assert_eq!(wait(&mut recognizer), Err("Face not visible".into()));
     }
 
     #[test]

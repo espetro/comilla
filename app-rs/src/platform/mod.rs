@@ -18,6 +18,10 @@ mod stub {
     pub fn is_app_active() -> bool {
         true
     }
+    pub fn secure_input_enabled() -> bool {
+        false
+    }
+    pub fn prompt_accessibility_trust() {}
     pub fn activate_app() {}
     pub fn deactivate_app() {}
     /// No sleep notice on these platforms; the dictation watchdog ends a dictation whose camera

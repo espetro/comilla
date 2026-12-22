@@ -47,7 +47,44 @@ pub struct PreviewFrame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transcript {
     Pending,
-    Ready(Result<String, String>),
+    Ready(Result<String, ReadFailure>),
+}
+
+/// Why a dictation ended without words, mirroring `Recognizer.Failure` in
+/// `Sources/Comilla/Recognizer.swift`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// No utterance was ever read: still lips, or no face in view.
+    NoMotion,
+    /// Reads ran but produced no words.
+    NoWords,
+    /// Phrase mode matched no saved phrase.
+    NoMatch,
+    /// An utterance exceeded the model's frame limit.
+    TooLong,
+    /// The engine failed; carries the message to show.
+    Engine(String),
+}
+
+impl ReadFailure {
+    /// The problem text, matching the `catch` mapping in
+    /// `Sources/Comilla/Dictation.swift`. `saw_frame` stands in for Swift's
+    /// `lastPreview.isFinite`: a face was seen but the lips never moved.
+    pub fn message(&self, saw_frame: bool) -> String {
+        match self {
+            Self::NoMotion => {
+                if saw_frame {
+                    "No lip movement".into()
+                } else {
+                    "Face not visible".into()
+                }
+            }
+            Self::NoWords => "No words recognized".into(),
+            Self::NoMatch => "No clear phrase match".into(),
+            Self::TooLong => "Try a shorter phrase".into(),
+            Self::Engine(message) => message.clone(),
+        }
+    }
 }
 
 /// One read of an utterance, from its start. A final reading ends it.
@@ -106,11 +143,26 @@ pub trait Recognizer {
     fn set_decode_bonus(&mut self, _bonus: Vec<i32>) {}
 }
 
+/// The frontmost app outside Comilla. The name labels the HUD; the bundle
+/// identifier is what history records as `destination_app`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrontmostApp {
+    /// Process id, so the inserter can skip Comilla itself.
+    pub pid: i32,
+    /// Localized name, for the HUD only.
+    pub name: Option<String>,
+    /// Bundle identifier, for history. `None` where the platform has none.
+    pub bundle_id: Option<String>,
+}
+
 pub trait TextInserter {
     fn has_access(&self) -> bool;
-    fn frontmost_app_name(&self) -> Option<String>;
+    fn frontmost_app(&self) -> Option<FrontmostApp>;
     /// Remembers the focused field, so later text goes there and nowhere else.
-    fn begin(&mut self) {}
+    /// False when there is no field to type into.
+    fn begin(&mut self) -> bool {
+        true
+    }
     /// Forgets that field; the next insert uses whatever has focus then.
     fn release(&mut self) {}
     fn insert_text(&mut self, text: &str) -> InsertOutcome;
@@ -123,6 +175,8 @@ pub struct StubCaptureSource {
     running: bool,
     seq: u64,
     pub fail_start: Option<String>,
+    /// A picture for the preview, when a test needs the HUD feed.
+    pub preview: Option<PreviewFrame>,
 }
 
 impl Default for StubCaptureSource {
@@ -132,6 +186,7 @@ impl Default for StubCaptureSource {
             running: false,
             seq: 0,
             fail_start: None,
+            preview: None,
         }
     }
 }
@@ -171,6 +226,10 @@ impl CaptureSource for StubCaptureSource {
             face_visible: true,
             ..MouthFrameMeta::default()
         })
+    }
+
+    fn preview_frame(&mut self) -> Option<PreviewFrame> {
+        self.preview.clone()
     }
 }
 
@@ -263,6 +322,10 @@ impl Recognizer for StubRecognizer {
 pub struct StubTextInserter {
     pub has_access: bool,
     pub destination: Option<String>,
+    /// Stands in for the frontmost app's bundle identifier in history.
+    pub bundle_id: Option<String>,
+    /// Whether `begin` finds a field, like the real capture does.
+    pub has_field: bool,
     pub next_outcome: InsertOutcome,
     pub inserted_history: Vec<String>,
 }
@@ -272,6 +335,8 @@ impl Default for StubTextInserter {
         Self {
             has_access: true,
             destination: Some("Notes".into()),
+            bundle_id: Some("com.example.notes".into()),
+            has_field: true,
             next_outcome: InsertOutcome::Inserted,
             inserted_history: Vec::new(),
         }
@@ -283,8 +348,16 @@ impl TextInserter for StubTextInserter {
         self.has_access
     }
 
-    fn frontmost_app_name(&self) -> Option<String> {
-        self.destination.clone()
+    fn frontmost_app(&self) -> Option<FrontmostApp> {
+        self.destination.clone().map(|name| FrontmostApp {
+            pid: 1,
+            name: Some(name),
+            bundle_id: self.bundle_id.clone(),
+        })
+    }
+
+    fn begin(&mut self) -> bool {
+        self.has_access && self.has_field
     }
 
     fn insert_text(&mut self, text: &str) -> InsertOutcome {

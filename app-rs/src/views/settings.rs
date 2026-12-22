@@ -7,7 +7,7 @@ use gpui_kit::{
     Styled, Window, div, px, rgb,
 };
 
-use crate::platform::{self, PrivacyPane};
+use crate::platform::PrivacyPane;
 use crate::services::hotkeys::{capture_shortcut, format_shortcut_label};
 use crate::state::DictationState;
 use crate::store::ShortcutPref;
@@ -363,16 +363,22 @@ pub fn render_settings_sheet(
                                     p,
                                     "set-perm-cam",
                                     "Camera…",
-                                    cx.listener(|_, _, _, _| {
-                                        platform::open_privacy_settings(PrivacyPane::Camera);
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |st, cx| {
+                                            st.open_privacy_settings(PrivacyPane::Camera);
+                                            cx.notify();
+                                        });
                                     }),
                                 ))
                                 .child(secondary_button(
                                     p,
                                     "set-perm-ax",
                                     "Accessibility…",
-                                    cx.listener(|_, _, _, _| {
-                                        platform::open_privacy_settings(PrivacyPane::Accessibility);
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |st, cx| {
+                                            st.open_privacy_settings(PrivacyPane::Accessibility);
+                                            cx.notify();
+                                        });
                                     }),
                                 )),
                         ),

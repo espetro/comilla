@@ -128,7 +128,7 @@ mod tests {
     use super::recognizer::{Engine, ThreadedRecognizer};
     use super::segment::tests::frames;
     use super::*;
-    use crate::backends::CameraAccess;
+    use crate::backends::{CameraAccess, FrontmostApp};
 
     struct Camera {
         speech: Option<Vec<MouthFrame>>,
@@ -282,7 +282,13 @@ mod tests {
                 Box::new(|| Ok(())),
                 Arc::new(|| Ok(Box::new(Model) as Box<dyn Engine>)),
             )),
-            Box::new(CapturedInserter::new(field, || Some((1, None)))),
+            Box::new(CapturedInserter::new(field, || {
+                Some(FrontmostApp {
+                    pid: 1,
+                    name: None,
+                    bundle_id: None,
+                })
+            })),
         )
     }
 
@@ -352,7 +358,13 @@ mod tests {
                 Box::new(|| Ok(())),
                 Arc::new(move || Ok(Box::new(Growing(reads.clone())) as Box<dyn Engine>)),
             )),
-            Box::new(CapturedInserter::new(field.clone(), || Some((1, None)))),
+            Box::new(CapturedInserter::new(field.clone(), || {
+                Some(FrontmostApp {
+                    pid: 1,
+                    name: None,
+                    bundle_id: None,
+                })
+            })),
         );
 
         state.toggle();

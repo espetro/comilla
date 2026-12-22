@@ -139,7 +139,9 @@ fn main() {
                     true => DictationState::new(store),
                     false => real::state(store, OnnxModels::load_default()),
                 };
-                state.with_models(models, Box::new(StubModelDownloader::from_env()))
+                state
+                    .with_models(models, Box::new(StubModelDownloader::from_env()))
+                    .with_secure_input(platform::secure_input_enabled)
             });
 
             let services = Rc::new(RefCell::new(Services {
@@ -364,6 +366,13 @@ fn main() {
                             loop_services.borrow_mut().needs_models = needs_models;
                             sync_hotkeys_into_state(&loop_services, &loop_state, cx);
                         }
+
+                        // System Settings may have granted a permission.
+                        loop_state.update(cx, |st, cx| {
+                            if st.tick_access_poll() {
+                                cx.notify();
+                            }
+                        });
 
                         // 1. Poll global hotkeys.
                         let triggered = loop_services.borrow().hotkeys.poll_triggered();

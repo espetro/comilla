@@ -3,10 +3,10 @@
 
 use comilla_insert::{InsertFailure, InsertTarget, TextInserter as PlatformInserter};
 
-use crate::backends::{InsertOutcome, TextInserter};
+use crate::backends::{FrontmostApp, InsertOutcome, TextInserter};
 
-/// The frontmost app: process id and name.
-type Frontmost = fn() -> Option<(i32, Option<String>)>;
+/// The frontmost app: process id, display name and bundle identifier.
+type Frontmost = fn() -> Option<FrontmostApp>;
 
 pub struct CapturedInserter<I: PlatformInserter> {
     inner: I,
@@ -42,8 +42,8 @@ impl<I: PlatformInserter> CapturedInserter<I> {
         };
         match frontmost() {
             // Never type into Comilla itself.
-            Some((pid, _)) if u32::try_from(pid) != Ok(std::process::id()) => {
-                self.inner.capture_in_pid(pid)
+            Some(app) if u32::try_from(app.pid) != Ok(std::process::id()) => {
+                self.inner.capture_in_pid(app.pid)
             }
             _ => Err(InsertFailure::NoField),
         }
@@ -55,14 +55,16 @@ impl<I: PlatformInserter> TextInserter for CapturedInserter<I> {
         self.inner.access().granted()
     }
 
-    fn frontmost_app_name(&self) -> Option<String> {
+    fn frontmost_app(&self) -> Option<FrontmostApp> {
         (self.frontmost?)()
-            .filter(|(pid, _)| u32::try_from(*pid) != Ok(std::process::id()))
-            .and_then(|(_, name)| name)
+            .filter(|app| u32::try_from(app.pid) != Ok(std::process::id()))
     }
 
-    fn begin(&mut self) {
-        self.target = Some(self.capture());
+    fn begin(&mut self) -> bool {
+        let captured = self.capture();
+        let found = captured.is_ok();
+        self.target = Some(captured);
+        found
     }
 
     fn release(&mut self) {
@@ -98,10 +100,11 @@ impl<I: PlatformInserter> TextInserter for CapturedInserter<I> {
 pub fn mac() -> CapturedInserter<comilla_insert::MacInserter> {
     CapturedInserter::new(comilla_insert::MacInserter::new(), || {
         let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
-        Some((
-            app.processIdentifier(),
-            app.localizedName().map(|name| name.to_string()),
-        ))
+        Some(FrontmostApp {
+            pid: app.processIdentifier(),
+            name: app.localizedName().map(|name| name.to_string()),
+            bundle_id: app.bundleIdentifier().map(|id| id.to_string()),
+        })
     })
 }
 
@@ -121,7 +124,11 @@ fn windows_frontmost() -> Option<(i32, Option<String>)> {
     i32::try_from(pid)
         .ok()
         .filter(|&pid| pid != 0)
-        .map(|pid| (pid, None))
+        .map(|pid| FrontmostApp {
+            pid,
+            name: None,
+            bundle_id: None,
+        })
 }
 
 /// X11 and Wayland share no frontmost-app query, and AT-SPI already knows which field has
@@ -177,8 +184,12 @@ mod tests {
         }
     }
 
-    fn other_app() -> Option<(i32, Option<String>)> {
-        Some((1, Some("Notes".into())))
+    fn other_app() -> Option<FrontmostApp> {
+        Some(FrontmostApp {
+            pid: 1,
+            name: Some("Notes".into()),
+            bundle_id: Some("com.example.notes".into()),
+        })
     }
 
     #[test]
@@ -211,7 +222,11 @@ mod tests {
     #[test]
     fn comilla_never_types_into_itself() {
         let mut inserter = CapturedInserter::new(Fake::default(), || {
-            Some((i32::try_from(std::process::id()).unwrap(), None))
+            Some(FrontmostApp {
+                pid: i32::try_from(std::process::id()).unwrap(),
+                name: None,
+                bundle_id: None,
+            })
         });
         assert_eq!(inserter.insert_text("a"), InsertOutcome::NoField);
     }
@@ -227,7 +242,7 @@ mod tests {
         let fake = Fake::default();
         let writes = fake.writes.clone();
         let mut inserter = CapturedInserter::unhinted(fake);
-        assert_eq!(inserter.frontmost_app_name(), None);
+        assert_eq!(inserter.frontmost_app(), None);
         inserter.begin();
         assert_eq!(inserter.insert_text("a"), InsertOutcome::Inserted);
         assert_eq!(inserter.insert_text("b"), InsertOutcome::Inserted);
