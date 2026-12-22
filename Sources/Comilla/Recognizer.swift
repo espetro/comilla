@@ -46,7 +46,9 @@ final class Recognizer {
 
     /// Return false from onText to keep a partial result open to corrections.
     /// A final result ends the utterance, even when it stays in the app.
+    /// onReading receives each reading of an utterance, for the opt-in history.
     func run(onDraft: (String) -> Void = { _ in },
+             onReading: (_ text: String, _ final: Bool) -> Void = { _, _ in },
              onText: (_ text: String, _ final: Bool) async -> Bool) async throws {
         var session: Session?
         defer { session?.close() }
@@ -69,8 +71,10 @@ final class Recognizer {
                 if let phrases {
                     guard let i = Int(line), phrases.lines.indices.contains(i) else { continue }
                     chunk = phrases.lines[i]
+                    onReading(chunk, window.final)
                 } else {
                     let text = language.format(line, capitalize: capitalize)
+                    onReading(text, window.final)
                     chunk = candidate.update(text, final: window.final)
                 }
                 if !chunk.isEmpty {

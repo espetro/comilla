@@ -12,6 +12,9 @@ clang++ -std=c++20 -IEngine Tests/BeamTests.cpp -o .build/beam-tests && .build/b
 uv run --no-project --python 3.12 python -m unittest discover -s Tests -p 'test_*.py'
 uv run --no-project --python 3.12 python eval/run.py list     # eval suites
 uv run --no-project --python 3.12 python eval/run.py run --suite fixture-smoke --dry-run
+python -m training.pilot --dry-run
+python -m training.pilot --allow-cpu --synthetic-data --steps 8 --kill-resume-drill
+python ops/hf_jobs/submit.py
 Scripts/build.sh            # .build/Comilla.app (macOS only)
 Scripts/dmg.sh              # local disk image
 ```

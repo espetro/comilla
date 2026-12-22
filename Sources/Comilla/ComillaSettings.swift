@@ -10,6 +10,8 @@ struct ComillaSettings: View {
     @State private var customName = ModelFiles().customName
     @State private var importing: Task<Void, Never>?
     @State private var error: String?
+    @State private var confirmingReset = false
+    @State private var resetError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -35,6 +37,8 @@ struct ComillaSettings: View {
                     Button("Accessibility…") { state.openSettings(.accessibility) }
                 }
             }
+            Divider()
+            historySettings
             if state.languages.contains(.english) {
                 Divider()
                 DisclosureGroup(isExpanded: $advanced) {
@@ -56,6 +60,36 @@ struct ComillaSettings: View {
         }
         .interactiveDismissDisabled(importing != nil)
         .onDisappear { importing?.cancel() }
+    }
+
+    private var historySettings: some View {
+        @Bindable var history = state.history
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("History").font(.headline)
+            Toggle("Record history", isOn: $history.enabled)
+                .toggleStyle(.switch).controlSize(.small)
+            Toggle("Learn from history", isOn: $history.learns)
+                .toggleStyle(.switch).controlSize(.small).disabled(!history.enabled)
+            Text("Keeps dictated text, app identifiers and counts on this Mac. Never video.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let resetError {
+                Text(resetError).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            Button("Reset…") { confirmingReset = true }
+                .confirmationDialog("Delete all history and counts?", isPresented: $confirmingReset) {
+                    Button("Delete", role: .destructive) {
+                        do {
+                            try history.reset()
+                            resetError = nil
+                        } catch {
+                            resetError = error.localizedDescription
+                        }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("You cannot undo this.")
+                }
+        }
     }
 
     private var modelSettings: some View {

@@ -36,19 +36,43 @@ Policy (2026-12-23, from tiny-tts and restated in AGENTS.md rule 5): shipped cod
 | Identity sources: self-captured/commissioned talent | user-owned with written grant | accepted | the only clean source without per-file review; aligns with M4 flywheel |
 | Identity sources: Wikimedia Commons per-file CC0/CC-BY | per file | candidate | each file needs its own row; likeness rights ≠ CC grant |
 
-## Corpora (audit in progress — M3.1 fills this table)
+## Corpora (M3.1 audit DONE 2026-12-22 — docs/research/2026-12-22-dataset-license-audit.md)
+
+**Headline: no large permissive open-vocabulary VSR corpus exists for en/es.** Accepted real video is bootstrap-scale only (GRID-family ~32h tiny grammar, AMI ~100h low-res meetings, DeepLips tiny). Track B data = accepted bootstrap corpora + consented user capture (M4 flywheel) + synthetic path (M3.2, reshaped). Attribution + why-no-permissive-alternative notes required on all CC BY rows (short version: no CC0 face video with transcripts exists).
 
 | Dataset | Lang | License | Hours | Transcript provenance | Status | Notes |
 |---|---|---|---|---|---|---|
-| LRS3 / LRS2 / VoxCeleb2 / AVSpeech | en | research-only (BBC/TED/YouTube terms) | large | aligned subtitles/manual | research-only | current training chain; never enters Track B |
-| CMU-MOSEAS | es/pt/fr (+en?) | verify — likely research | ~hours-scale | manual | candidate | multilingual AV corpus; license text must be quoted before any use |
-| GRID | en | CC BY 4.0 | small (1,000 sentences x34 speakers) | manual prompts | candidate | tiny vocabulary — complement, not backbone; flagged by M3.3 audit as a clean lead |
-| Wikimedia Commons talking-head clips (maxnowack/outloud-lipreading SOURCES.md list) | per-video licenses | mixed — audit each | small | manual | candidate | per-video license review required; German-focused |
-| Common Voice (validated) | multilingual incl. en/es | CC0 | varies | crowd-validated read sentences | candidate | audio only — needs visual pair via M3.2 synthetic pipeline or avatar render |
-| How2Sign | en (ASL) | verify | ~80h signing | crowdsourced | candidate | sign language, different articulator — probably rejected for lipreading, confirm |
-| TED-LIUM | en | verify (likely research) | ~hundreds h audio | TED subtitles | candidate | audio+subtitles, no video in main release — check AV variants |
-| User-captured pairs (B5/M4 flywheel) | user langs | user-owned, consent-first | grows | user-corrected | candidate | opt-in only; the long-term data moat |
-| Synthetic lip-sync renders (M3.2) | target langs | depends on generator license — audit FIRST | scalable | TTS/permissive speech + forced alignment | candidate | permissive audio → permissive avatar/lip-sync → crops; generator license is the gate |
+| AMI Meeting Corpus | en | CC BY 4.0 | ~100 meetings (per-face hours lower, faces low-res) | manual orthographic | **accepted** | multi-party closeups; needs frontal/speaking-face filtering; measure effective hours |
+| GRID | en | CC BY 4.0 | ~28 (34 speakers x1000 fixed sentences) | fixed prompts + word alignments | **accepted (bootstrap only)** | toy grammar — validates pipeline/crops, cannot teach open-vocab; t21 video missing |
+| Lombard GRID | en | CC BY 4.0 | ~4-5 (54 speakers) | fixed prompts | **accepted (bootstrap only)** | same limits as GRID |
+| DeepLips | pt | CC BY 4.0 | 270 videos, 27 speakers | prompted + manual word alignments | **accepted (tiny)** | 720p30 single-face |
+| Pashto AV Speech Corpus | ps | CC0 1.0 | 11.2 video | prompted sentences | candidate | mouth-region 120x120 already cropped; wrong language — pipeline tests + synthetic-transfer checks; confirm MDC download terms |
+| TalkingHead-1KH | mixed | CC BY 3.0 per video (uploader-asserted) | ~80k clips >512px | none | candidate | pretraining/self-supervised only; per-video rights + YouTube fetch ToS unresolved |
+| HDTF | ? | CC BY 4.0 dataset claim; YouTube-sourced | ? | none | candidate | dataset license can't exceed uploader rights; needs source-rights check |
+| YouTube-Commons / YODAS | en,es,+ | CC BY 4.0 / CC BY 3.0 | 2M video IDs / 369k h audio | ASR/captions | candidate — **needs-user decision** | video NOT included; fetching YouTube video raises ToS question (unverified) — user decides before anyone fetches |
+| ID-LR / IDLRW / LRRo | id, ro | CC BY 4.0 record-level | word-level clips | word labels | candidate | source rights per clip need checking; tiny vocab |
+| LRS3 / LRS2 / VoxCeleb2 / AVSpeech | en | research-only (BBC/TED/YouTube terms) | large | aligned subtitles | research-only | current training chain; never enters Track B |
+| CMU-MOSEAS | es/pt/de/fr | EULA + fair-use sourcing, not retrieved | ~240 total (~60/lang) | manual corrected | **research-only** | most valuable Spanish AV data found; no English; commercial terms would need author outreach (user call) |
+| Common Voice (validated) | multilingual | CC0 | varies | crowd-validated | accepted as audio source | audio only — needs visual pair; since Oct 2025 HF-only distribution, confirm download terms |
+| LibriSpeech / MLS / MediaSpeech | en + es/fr/de/it/pt/pl/ar/tr/nl | CC BY 4.0 | 1k / ~5k / varies h | read speech | accepted as audio source | audio only — TTS training or driving audio for synthetic path |
+| VoxPopuli | 16 langs incl. es | CC0 | ~17k h audio | subtitles | candidate | audio only; read EU Parliament legal notice first |
+| People's Speech | en | CC BY / CC BY-SA subsets | large | ? | candidate | use CC BY subsets only |
+| Kokoro-82M driving audio (see generator table) | en | Apache-2.0 | synthetic | TTS | candidate→likely accepted | see synthetic-data section |
+| How2Sign | en (ASL) | CC BY-NC 4.0 | ~80 | sign translations | **rejected** | NC + wrong articulator |
+| TED-LIUM / mTEDx | en, multi | CC BY-NC-ND | hundreds h audio | TED subtitles | **rejected** | NC-ND + no video |
+| MuAViC / Seamless Interaction / GLips / CelebV-HQ / VSRo-200 / MDC lip sets / VidTIMIT / RAVDESS / MAVA / LipDigits / Chinese-LiPS / CREMA-D(ODbL) | various | NC/SA/ND variants | small-large | various | **rejected** | share-alike or non-commercial; full notes in research doc |
+| User-captured pairs (B5/M4 flywheel + future consented video capture) | user langs | user-owned, consent-first | grows | user-corrected | candidate | opt-in only; THE primary Track B data hope — note: history store holds no video; video capture needs a separate consented feature (gap flagged by tools worker spec) |
+
+## Evaluation assets
+
+Every asset that enters an evaluation suite is registered here. The harness refuses a `shipping-gate` suite whose provenance is not `accepted` (eval manifest loader, `eval/comilla_eval/suites.py`).
+
+| Asset | License chain | Status | Notes |
+|---|---|---|---|
+| Comilla eval fixtures (`eval/fixtures/`, 3 clips + reference/hypothesis rows) | generated locally from FFmpeg built-in test patterns; transcripts hand-written in this repo | **accepted** | synthetic, no third-party rights, no speech and no lip motion; a passing fixture run proves the harness computes a number, never that recognition works. `app-smoke` suite only, never a quality claim |
+| M1.4 ONNX-vs-MLX parity eval set (`eval/datasets/onnx-parity/`) | research-only clips (same lineage as the current checkpoints) | research-only | not built yet; waits on the M1.0 ONNX artifact and M1.2 decoder. Gates a runtime switch, never a shipping artifact |
+| M3.5 permissive held-out set (`eval/datasets/shipping-permissive-v1/`) | accepted-provenance data only (M3.1/M3.2 outputs + user-captured pairs) | accepted | not built yet; every clip needs its own row above before it lands here. The one suite that may gate a shipping artifact |
+| M3 research reference suite (`eval/datasets/research-reference-en/`) | research-only corpora (LRS3/GRID class) | research-only | informational only; isolated from the shipping gate |
 
 ## Conventions
 
