@@ -119,6 +119,7 @@ fn model_setup_follows_the_keyboard(cx: &mut TestAppContext) {
 struct PictureCamera {
     access: CameraAccess,
     on: Rc<Cell<bool>>,
+    lost: Rc<Cell<bool>>,
 }
 
 impl CaptureSource for PictureCamera {
@@ -140,11 +141,14 @@ impl CaptureSource for PictureCamera {
     }
 
     fn next_frame(&mut self) -> Option<MouthFrameMeta> {
-        None
+        self.lost.get().then(|| MouthFrameMeta {
+            tracking_lost: true,
+            ..Default::default()
+        })
     }
 
     fn preview_frame(&mut self) -> Option<PreviewFrame> {
-        self.on.get().then(|| PreviewFrame {
+        (self.on.get() && !self.lost.get()).then(|| PreviewFrame {
             width: 2,
             height: 1,
             bgra: vec![255; 8],
@@ -153,12 +157,20 @@ impl CaptureSource for PictureCamera {
 }
 
 fn with_camera(access: CameraAccess) -> (DictationState, Rc<Cell<bool>>) {
+    let (state, on, _) = with_face(access);
+    (state, on)
+}
+
+/// Also gives the switch that takes the face away.
+fn with_face(access: CameraAccess) -> (DictationState, Rc<Cell<bool>>, Rc<Cell<bool>>) {
     let mut store = LocalStore::in_memory();
     store.data.completed_setup = true;
     let on = Rc::new(Cell::new(false));
+    let lost = Rc::new(Cell::new(false));
     let camera = PictureCamera {
         access,
         on: on.clone(),
+        lost: lost.clone(),
     };
     let state = DictationState::with_backends(
         store,
@@ -166,7 +178,7 @@ fn with_camera(access: CameraAccess) -> (DictationState, Rc<Cell<bool>>) {
         Box::new(StubRecognizer::default()),
         Box::new(StubTextInserter::default()),
     );
-    (state, on)
+    (state, on, lost)
 }
 
 /// What the shell does on each turn of its loop, then a paint.
@@ -250,6 +262,28 @@ fn recording_previews_and_stopping_hides_it(cx: &mut TestAppContext) {
     state.update(cx, |st, _| st.cancel());
     pump(&state, false, cx);
     assert!(!shows_preview(cx));
+}
+
+#[gpui::test]
+fn a_lost_face_hides_the_preview(cx: &mut TestAppContext) {
+    let (state, _, lost) = with_face(CameraAccess::Authorized);
+    let (state, _, cx) = open(cx, state);
+    state.update(cx, |st, _| st.toggle());
+    pump(&state, true, cx);
+    assert!(shows_preview(cx));
+    state.update(cx, |st, _| {
+        assert!(st.pump_preview(), "picked up between ticks")
+    });
+
+    lost.set(true);
+    pump(&state, true, cx);
+    assert!(!shows_preview(cx));
+    state.read_with(cx, |st, _| assert_eq!(st.status(), "Face the camera"));
+
+    lost.set(false);
+    state.update(cx, |st, _| assert!(st.pump_preview()));
+    state.update(cx, |st, _| st.cancel());
+    state.update(cx, |st, _| assert!(!st.pump_preview(), "not once stopped"));
 }
 
 #[gpui::test]

@@ -1,103 +1,127 @@
-//! Copies the camera frames on their way to the crop pipeline into small preview pictures.
+//! The preview is the mouth crop the model reads, as in the Swift app, not the camera picture.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use comilla_capture::FrameSource;
-use comilla_capture::image::Image;
+use comilla_capture::{FaceState, SIDE, Update};
 
 use crate::backends::PreviewFrame;
 
-const WIDTH: usize = 320;
+/// Seconds the last picture stays up after the face is gone.
+const HOLD: f64 = 0.32;
 
 /// The newest picture nobody has read yet.
 pub type PreviewSlot = Arc<Mutex<Option<PreviewFrame>>>;
 
-/// Passes frames and timestamps through untouched, on the capture thread.
-pub struct Tap<S> {
-    source: S,
+/// Follows one stream on the capture thread.
+#[derive(Default)]
+pub struct Preview {
     slot: PreviewSlot,
+    /// Timestamp of the last update with a face.
+    last_face: Option<f64>,
 }
 
-impl<S> Tap<S> {
-    pub fn new(source: S, slot: PreviewSlot) -> Self {
-        Self { source, slot }
-    }
-}
-
-impl<S: FrameSource> FrameSource for Tap<S> {
-    fn next_frame(&mut self) -> anyhow::Result<Option<(f64, Image)>> {
-        let frame = self.source.next_frame()?;
-        if let Some((_, image)) = &frame {
-            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            // Only the UI's pace is worth scaling for.
-            if slot.is_none() {
-                *slot = Some(downscale(image));
-            }
-        }
-        Ok(frame)
-    }
-}
-
-/// Mirrored, as people expect to see themselves. The crop pipeline keeps the unmirrored frame.
-fn downscale(image: &Image) -> PreviewFrame {
-    let width = image.width().min(WIDTH);
-    let height = (image.height() * width / image.width().max(1)).max(1);
-    let step_x = image.width() as f64 / width as f64;
-    let step_y = image.height() as f64 / height as f64;
-    let mut bgra = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        let source_y = (y as f64 + 0.5) * step_y - 0.5;
-        for x in (0..width).rev() {
-            let source_x = (x as f64 + 0.5) * step_x - 0.5;
-            let [r, g, b] = image
-                .sample_rgb(source_x, source_y)
-                .map(|v| v.round() as u8);
-            bgra.extend([b, g, r, 255]);
+impl Preview {
+    pub fn new(slot: PreviewSlot) -> Self {
+        Self {
+            slot,
+            last_face: None,
         }
     }
+
+    /// Publishes the update's newest crop. Returns false, and takes the picture back, once no
+    /// face has been seen for longer than [`HOLD`].
+    pub fn observe(&mut self, update: &Update) -> bool {
+        if update.state == FaceState::Detected {
+            self.last_face = Some(update.timestamp);
+        }
+        let held = self
+            .last_face
+            .is_some_and(|seen| update.timestamp - seen <= HOLD);
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if !held {
+            *slot = None;
+        } else if let Some(crop) = update.frames.last() {
+            *slot = Some(mirrored(&crop.gray));
+        }
+        held
+    }
+}
+
+/// Mirrored, as people expect to see themselves. The model keeps the unmirrored crop.
+fn mirrored(gray: &[u8; SIDE * SIDE]) -> PreviewFrame {
+    let bgra = gray
+        .chunks(SIDE)
+        .flat_map(|row| row.iter().rev())
+        .flat_map(|&v| [v, v, v, 255])
+        .collect();
     PreviewFrame {
-        width: width as u32,
-        height: height as u32,
+        width: SIDE as u32,
+        height: SIDE as u32,
         bgra,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use comilla_capture::MouthFrame;
+
     use super::*;
 
-    struct Frames(Vec<(f64, Image)>);
-
-    impl FrameSource for Frames {
-        fn next_frame(&mut self) -> anyhow::Result<Option<(f64, Image)>> {
-            Ok(self.0.pop())
+    /// Black, with one white pixel at the left of the first row.
+    fn crop(shade: u8) -> MouthFrame {
+        let mut gray = [shade; SIDE * SIDE];
+        gray[0] = 255;
+        MouthFrame {
+            gray,
+            openness: 0.0,
+            timestamp: 0.0,
         }
     }
 
-    fn red_then_blue() -> Image {
-        Image::from_rgb(2, 1, vec![255, 0, 0, 0, 0, 255])
+    fn update(timestamp: f64, state: FaceState, frames: Vec<MouthFrame>) -> Update {
+        Update {
+            timestamp,
+            state,
+            frames,
+            anchors: None,
+        }
+    }
+
+    fn taken(slot: &PreviewSlot) -> Option<PreviewFrame> {
+        slot.lock().unwrap().take()
     }
 
     #[test]
-    fn frames_pass_through_and_the_preview_is_mirrored_bgra() {
+    fn the_picture_is_the_newest_crop_mirrored_in_gray() {
         let slot = PreviewSlot::default();
-        let mut tap = Tap::new(Frames(vec![(1.5, red_then_blue())]), slot.clone());
+        let mut preview = Preview::new(slot.clone());
+        assert!(preview.observe(&update(1.0, FaceState::Detected, vec![crop(1), crop(7)])));
 
-        let (timestamp, image) = tap.next_frame().unwrap().unwrap();
-        assert_eq!(timestamp, 1.5);
-        assert_eq!(image.sample_rgb(0.0, 0.0), [255.0, 0.0, 0.0]);
-
-        let preview = slot.lock().unwrap().take().unwrap();
-        assert_eq!((preview.width, preview.height), (2, 1));
-        assert_eq!(preview.bgra, [255, 0, 0, 255, 0, 0, 255, 255]);
-        assert!(tap.next_frame().unwrap().is_none());
-        assert!(slot.lock().unwrap().is_none());
+        let picture = taken(&slot).unwrap();
+        assert_eq!((picture.width, picture.height), (88, 88));
+        assert_eq!(picture.bgra.len(), 88 * 88 * 4);
+        assert_eq!(picture.bgra[..4], [7, 7, 7, 255]);
+        assert_eq!(picture.bgra[87 * 4..88 * 4], [255, 255, 255, 255]);
     }
 
     #[test]
-    fn large_frames_are_scaled_down() {
-        let preview = downscale(&Image::from_rgb(1280, 720, vec![9; 1280 * 720 * 3]));
-        assert_eq!((preview.width, preview.height), (320, 180));
-        assert_eq!(preview.bgra.len(), 320 * 180 * 4);
+    fn there_is_no_picture_without_a_face() {
+        let slot = PreviewSlot::default();
+        let mut preview = Preview::new(slot.clone());
+        assert!(!preview.observe(&update(1.0, FaceState::None, vec![])));
+        assert!(taken(&slot).is_none());
+    }
+
+    #[test]
+    fn a_lost_face_takes_the_picture_away_after_a_moment() {
+        let slot = PreviewSlot::default();
+        let mut preview = Preview::new(slot.clone());
+        preview.observe(&update(1.0, FaceState::Detected, vec![crop(1)]));
+        // Still within the hold: an unread picture stays.
+        assert!(preview.observe(&update(1.3, FaceState::TrackingLost, vec![])));
+        assert!(slot.lock().unwrap().is_some());
+
+        assert!(!preview.observe(&update(1.4, FaceState::TrackingLost, vec![])));
+        assert!(taken(&slot).is_none());
     }
 }

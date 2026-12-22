@@ -608,16 +608,18 @@ impl DictationState {
     pub fn tick(&mut self) {
         if self.setup_preview {
             // Setup only looks at the picture; the crops are thrown away.
-            let failed = self
-                .capture
-                .next_frame()
-                .is_some_and(|frame| frame.error.is_some() || frame.ended);
-            if failed {
+            let frame = self.capture.next_frame();
+            if let Some(frame) = &frame
+                && (frame.error.is_some() || frame.ended)
+            {
                 self.stop_camera();
                 self.setup_preview_failed = true;
-            } else {
-                self.take_preview();
+                return;
             }
+            if frame.is_some_and(|frame| frame.tracking_lost) {
+                self.drop_preview();
+            }
+            self.take_preview();
             return;
         }
         match self.phase {
@@ -674,18 +676,29 @@ impl DictationState {
         std::mem::take(&mut self.retired_previews)
     }
 
-    fn take_preview(&mut self) {
-        if let Some(image) = self.capture.preview_frame().and_then(render_image) {
-            self.retired_previews.extend(self.preview.replace(image));
-        }
+    /// Picks up a new picture, more often than `tick` runs. Returns true when there was one.
+    pub fn pump_preview(&mut self) -> bool {
+        (self.setup_preview || self.phase == Phase::Recording) && self.take_preview()
+    }
+
+    fn take_preview(&mut self) -> bool {
+        let Some(image) = self.capture.preview_frame().and_then(render_image) else {
+            return false;
+        };
+        self.retired_previews.extend(self.preview.replace(image));
+        true
+    }
+
+    fn drop_preview(&mut self) {
+        self.has_preview_frame = false;
+        self.retired_previews.extend(self.preview.take());
     }
 
     /// Every way of turning the camera off goes through here, so no picture outlives it.
     fn stop_camera(&mut self) {
         self.capture.stop();
         self.setup_preview = false;
-        self.has_preview_frame = false;
-        self.retired_previews.extend(self.preview.take());
+        self.drop_preview();
     }
 
     /// Returns the capture error, if it failed.
@@ -694,7 +707,10 @@ impl DictationState {
         if frame.error.is_some() {
             return frame.error;
         }
-        self.has_preview_frame = frame.face_visible;
+        self.has_preview_frame = !frame.tracking_lost;
+        if frame.tracking_lost {
+            self.drop_preview();
+        }
         if let Some(step) = self.recognizer.feed_frame(&frame) {
             self.draft = step.draft.clone();
             if !self.draft.is_empty() {

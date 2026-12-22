@@ -22,6 +22,8 @@ pub enum CameraAccess {
 pub struct MouthFrameMeta {
     pub seq: u64,
     pub face_visible: bool,
+    /// No face for more than a moment, or none yet: there is no picture to show.
+    pub tracking_lost: bool,
     /// 25 fps mouth crops. Empty from the stubs.
     pub frames: Vec<MouthFrame>,
     /// The capture failed; no more frames will arrive.
@@ -30,8 +32,8 @@ pub struct MouthFrameMeta {
     pub ended: bool,
 }
 
-/// A small picture of the camera feed for the user to frame their face. It stays in memory:
-/// never written to disk, sent anywhere or given to a model.
+/// The mouth crop the model reads, for the user to frame their face by. It stays in memory:
+/// never written to disk or sent anywhere.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreviewFrame {
     pub width: u32,

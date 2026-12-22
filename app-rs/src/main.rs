@@ -297,6 +297,27 @@ fn main() {
                 }
             }
 
+            // The preview is polled faster than the shell, so it moves as the crops arrive.
+            let preview_state = state.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(40))
+                        .await;
+                    cx.update(|cx| {
+                        preview_state.update(cx, |st, cx| {
+                            if st.pump_preview() {
+                                cx.notify();
+                            }
+                            for image in st.take_retired_previews() {
+                                cx.drop_image(image, None);
+                            }
+                        });
+                    });
+                }
+            })
+            .detach();
+
             // 100ms shell pump: polls tray menu + global hotkeys, advances recording, syncs HUD.
             let loop_services = services.clone();
             let loop_state = state.clone();
