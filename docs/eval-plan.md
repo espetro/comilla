@@ -16,7 +16,7 @@ Three consequences that matter in practice:
 
 ## Suite types
 
-Three kinds of suite, distinguished by what a passing run is allowed to mean.
+Four kinds of suite, distinguished by what a passing run is allowed to mean.
 
 | Kind | Purpose | May gate a shipping artifact? | Provenance allowed |
 | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ Three kinds of suite, distinguished by what a passing run is allowed to mean.
 
 The loader enforces the last column. A `shipping-gate` suite whose provenance is not `accepted` is refused before anything runs. That is AGENTS.md rule 2 applied mechanically rather than by memory: research-only data never reaches a gate that decides whether something ships.
 
-`app-smoke` scores are never quality claims. The fixture suite ships a `dry_run` flag and a fixture backend precisely so nobody can quote a fixture score as a recognition result.
+`app-smoke` scores are never quality claims. The fixture suite uses a fixture backend and a `dry_run` flag precisely so nobody can quote a fixture score as a recognition result.
 
 ## Metrics
 
@@ -125,8 +125,11 @@ Every corpus, checkpoint or evaluation asset that enters an evaluation suite is 
 
 The rule the harness enforces mechanically:
 
-- a `shipping-gate` suite requires provenance `accepted`;
-- `research-only` material may only appear in `research-reference` and `runtime-parity` suites;
+- a `shipping-gate` suite requires provenance `accepted`.
+
+Two more rules hold by policy, not by code:
+
+- `research-only` material belongs in `research-reference` and `runtime-parity` suites, never in a `shipping-gate` one;
 - `candidate` material may be used in experiments, but a suite built on it is not a gate.
 
 The fixtures under `eval/fixtures/` are generated locally from FFmpeg's built-in patterns, so they are `accepted` and need no external license. They carry no speech and no lip motion, and their reference transcripts are stand-in labels. A passing fixture run proves the harness computes a number, not that recognition works.
