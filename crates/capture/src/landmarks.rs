@@ -1,8 +1,7 @@
 //! BlazeFace short range plus Face Mesh V2 in ONNX Runtime, wired like MediaPipe's graph.
 
-use std::sync::Mutex;
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Result};
 use ort::{environment::Environment, session::Session, value::Tensor};
 use sha2::{Digest, Sha256};
 
@@ -74,19 +73,6 @@ pub struct Landmarker {
     tracked: Option<Roi>,
 }
 
-/// ONNX Runtime allows one environment per process, so every [`Landmarker`] shares this one.
-/// Telemetry is off: nothing about the user's video may leave the device.
-fn environment() -> Result<Environment> {
-    static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
-    let mut shared = ENVIRONMENT
-        .lock()
-        .map_err(|_| anyhow!("environment lock poisoned"))?;
-    if shared.is_none() {
-        *shared = Some(ort::init().with_telemetry(false).build()?);
-    }
-    shared.clone().context("no ONNX Runtime environment")
-}
-
 fn session(env: &Environment, model: &[u8], expected: &str) -> Result<Session> {
     let actual: String = Sha256::digest(model).iter().map(|b| format!("{b:02x}")).collect();
     ensure!(
@@ -106,7 +92,7 @@ fn sigmoid(x: f64) -> f64 {
 
 impl Landmarker {
     pub fn new() -> Result<Self> {
-        let env = environment()?;
+        let env = comilla_ort_env::environment()?;
         Ok(Self {
             detector: session(&env, DETECTOR, DETECTOR_SHA256)?,
             mesh: session(&env, MESH, MESH_SHA256)?,

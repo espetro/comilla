@@ -1,6 +1,7 @@
 mod backends;
 mod models;
 mod platform;
+mod real;
 mod services;
 mod state;
 mod store;
@@ -19,7 +20,7 @@ use gpui_kit::{
 use gpui_kit::component::{Theme, ThemeMode};
 
 use crate::backends::StubModelDownloader;
-use crate::models::ModelFiles;
+use crate::models::{ModelFiles, OnnxModels};
 use crate::services::hotkeys::HotkeyService;
 use crate::services::tray::{TrayAction, TrayService};
 use crate::state::{DictationState, Phase, SetupStep};
@@ -37,6 +38,7 @@ struct Services {
     last_word_step: Instant,
     hud_dismiss_at: Option<Instant>,
     app_active: bool,
+    needs_models: bool,
 }
 
 actions!(comilla, [Quit, OpenSettings]);
@@ -79,6 +81,13 @@ fn sync_appearance(window: Option<&mut Window>, cx: &mut App) {
 }
 
 fn main() {
+    // `--transcribe <video>` runs a recording through the real backends and exits.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [flag, video] = args.as_slice() {
+        if flag.as_os_str() == "--transcribe" {
+            std::process::exit(real::transcribe(video.into()));
+        }
+    }
     let main_handle_slot: Rc<RefCell<Option<gpui_kit::AnyWindowHandle>>> =
         Rc::new(RefCell::new(None));
 
@@ -98,9 +107,14 @@ fn main() {
 
             let demo = std::env::var("COMILLA_DEMO").ok();
             let store = LocalStore::load_default();
+            // Stubs are for demos and debugging; a plain launch uses the real backends.
+            let stub = demo.is_some()
+                || std::env::var("COMILLA_BACKEND").is_ok_and(|v| v == "stub")
+                || !cfg!(target_os = "macos");
             // Demos other than `model` pretend every model is installed and never touch disk.
             let models = match demo.as_deref() {
-                None => ModelFiles::load_default(),
+                None if stub => ModelFiles::load_default(),
+                None => ModelFiles::onnx(OnnxModels::load_default()),
                 Some("model") => ModelFiles::new(&std::env::temp_dir().join(format!(
                     "comilla-demo-{}",
                     std::process::id()
@@ -108,8 +122,11 @@ fn main() {
                 Some(_) => ModelFiles::preinstalled(),
             };
             let state = cx.new(|_| {
-                DictationState::new(store)
-                    .with_models(models, Box::new(StubModelDownloader::from_env()))
+                let state = match stub {
+                    true => DictationState::new(store),
+                    false => real::state(store, OnnxModels::load_default()),
+                };
+                state.with_models(models, Box::new(StubModelDownloader::from_env()))
             });
 
             let services = Rc::new(RefCell::new(Services {
@@ -121,6 +138,7 @@ fn main() {
                 last_word_step: Instant::now(),
                 hud_dismiss_at: None,
                 app_active: false,
+                needs_models: state.read(cx).model_setup.is_some(),
             }));
 
             sync_hotkeys_into_state(&services, &state, cx);
@@ -266,7 +284,7 @@ fn main() {
                 }
             }
 
-            // 100ms shell pump: polls tray menu + global hotkeys, ticks stub recorder, syncs HUD.
+            // 100ms shell pump: polls tray menu + global hotkeys, advances recording, syncs HUD.
             let loop_services = services.clone();
             let loop_state = state.clone();
             let loop_main_handle = main_handle_slot.clone();
@@ -293,6 +311,13 @@ fn main() {
                             if ready {
                                 sync_hotkeys_into_state(&loop_services, &loop_state, cx);
                             }
+                        }
+
+                        // Files copied in by hand appear without a download finishing.
+                        let needs_models = loop_state.read(cx).model_setup.is_some();
+                        if needs_models != loop_services.borrow().needs_models {
+                            loop_services.borrow_mut().needs_models = needs_models;
+                            sync_hotkeys_into_state(&loop_services, &loop_state, cx);
                         }
 
                         // 1. Poll global hotkeys.
@@ -373,22 +398,23 @@ fn main() {
                             }
                         }
 
-                        // 3. Advance stub recorder + elapsed timer while recording.
+                        // 3. Advance recording and reading, and the elapsed timer.
                         let now = Instant::now();
-                        let should_tick = {
-                            let svc = loop_services.borrow();
-                            now.duration_since(svc.last_tick) >= Duration::from_millis(900)
-                        };
-                        if should_tick {
-                            let is_rec = loop_state.read(cx).phase == Phase::Recording;
-                            if is_rec {
-                                loop_services.borrow_mut().last_tick = now;
-                                loop_state.update(cx, |st, cx| {
-                                    st.seconds += 1;
-                                    st.tick_stub();
-                                    cx.notify();
-                                });
-                            }
+                        let phase = loop_state.read(cx).phase.clone();
+                        let due = now.duration_since(loop_services.borrow().last_tick)
+                            >= Duration::from_millis(900);
+                        let second = phase == Phase::Recording && due;
+                        if second {
+                            loop_services.borrow_mut().last_tick = now;
+                        }
+                        // Real backends are polled every turn; the stubs pace their drafts.
+                        if second || phase == Phase::Reading || (!stub && phase == Phase::Recording)
+                        {
+                            loop_state.update(cx, |st, cx| {
+                                st.seconds += u32::from(second);
+                                st.tick();
+                                cx.notify();
+                            });
                         }
 
                         // 4. Reveal the setup example one word at a time.

@@ -59,8 +59,16 @@ name = "comilla-decode"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "comilla-ort-env",
  "ort",
  "serde_json",
+]
+
+[[package]]
+name = "comilla-ort-env"
+version = "0.1.0"
+dependencies = [
+ "ort",
 ]
 
 [[package]]
