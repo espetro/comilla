@@ -3,11 +3,11 @@ name = "comilla-insert"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Platform text insertion for Comilla. macOS Accessibility is implemented; Windows UIA and Linux AT-SPI come later."
+description = "Platform text insertion for Comilla. macOS Accessibility and Windows UI Automation; Linux AT-SPI comes later."
 repository = "https://github.com/espetro/comilla"
 readme = "README.md"
 publish = false
-rust-version = "1.80"
+rust-version = "1.85"
 
 # Standalone until the GPUI app crate exists and this joins a workspace.
 [workspace]
@@ -19,3 +19,12 @@ accessibility-sys = "0.2"
 core-foundation = "0.10"
 libc = "0.2"
 objc2 = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Safe wrappers for the UIA calls. `input` is unused, but 0.25.3 does not compile without it.
+uiautomation = { version = "=0.25.3", default-features = false, features = ["pattern", "input"] }
+# Already a dependency of uiautomation. Used for SendInput and the foreground window.
+windows = { version = "=0.62.2", features = [
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

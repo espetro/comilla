@@ -6,6 +6,8 @@
 //! with CGEvents. Failures keep the words pending. The inserter never presses
 //! Return.
 //!
+//! Windows runs the same logic over UI Automation and types with `SendInput`.
+//!
 //! Permission prompts cannot be automated. [`macos::is_process_trusted`] is
 //! checkable without prompting. Live TCC tests are documented in README.md.
 
@@ -15,6 +17,8 @@ mod inserter;
 mod logic;
 mod outcome;
 mod target;
+#[cfg(any(target_os = "windows", test))]
+mod uia;
 
 #[cfg(test)]
 mod test_support;
@@ -24,6 +28,12 @@ pub mod macos;
 
 #[cfg(target_os = "macos")]
 pub use macos::MacInserter;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+#[cfg(target_os = "windows")]
+pub use windows::{WindowsInserter, WindowsTarget};
 
 pub use clock::{default_settle_delays, Clock, NullClock, StdClock, CAPTURE_RETRY};
 pub use element::{
@@ -41,12 +51,12 @@ pub use logic::{
 pub use outcome::{history_failure, InsertFailure, InsertOutcome};
 pub use target::TextTarget;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod stub {
     use crate::inserter::{AccessState, InsertTarget, TextInserter};
     use crate::outcome::{InsertFailure, InsertOutcome};
 
-    /// Placeholder until Windows UIA / Linux AT-SPI land.
+    /// Placeholder until Linux AT-SPI lands.
     pub struct UnsupportedInserter;
 
     pub struct UnsupportedTarget;
@@ -95,5 +105,5 @@ mod stub {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub use stub::{UnsupportedInserter, UnsupportedTarget};
