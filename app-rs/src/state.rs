@@ -8,6 +8,7 @@ use crate::backends::{
     StubCaptureSource, StubModelDownloader, StubRecognizer, StubTextInserter, TextInserter, Transcript,
 };
 use crate::models::{DownloadStage, ModelFailure, ModelFiles, ModelSetup};
+use crate::history::{DictationLog, Entry as HistoryEntry, InsertFailure};
 use crate::services::hotkeys::format_shortcut_label;
 use crate::store::{Language, LocalStore, PhraseList, ShortcutPref};
 
@@ -127,6 +128,13 @@ pub struct DictationState {
     /// Set while no language model is installed; it replaces every other screen.
     pub model_setup: Option<ModelSetup>,
     pub downloader: Box<dyn ModelDownloader>,
+    /// In-memory dictation log; written to history.jsonl only if recording is on.
+    log: Option<DictationLog>,
+    /// Last held history entry, so a later insert can mark it done.
+    held: Option<HistoryEntry>,
+    /// The held words as they were read. `pending` is what the user has made of
+    /// them, and may be empty while they are still being edited.
+    held_words: String,
 }
 
 impl DictationState {
@@ -190,6 +198,9 @@ impl DictationState {
             languages: Language::ALL.to_vec(),
             model_setup: None,
             downloader: Box::new(StubModelDownloader::default()),
+            log: None,
+            held: None,
+            held_words: String::new(),
         };
         if !state.store.data.completed_setup {
             state.setup = SetupStep::first(state.camera_access, state.has_access);
@@ -431,8 +442,8 @@ impl DictationState {
                 preview: self.preview_only,
             },
             Phase::Reading => PrimaryAction::Finishing,
-            _ if !self.pending.is_empty() && self.has_access => PrimaryAction::Insert,
-            _ if self.camera_access != CameraAccess::Authorized && self.pending.is_empty() => {
+            _ if self.holding_for_insert() && self.has_access => PrimaryAction::Insert,
+            _ if self.camera_access != CameraAccess::Authorized && !self.holding_for_insert() => {
                 PrimaryAction::SetUpCamera
             }
             _ if !self.has_access => PrimaryAction::EnableTyping,
@@ -448,12 +459,13 @@ impl DictationState {
             PrimaryAction::Cancel => self.cancel(),
             PrimaryAction::Stop { .. } => self.stop(),
             PrimaryAction::Finishing => {}
+            PrimaryAction::Insert if !self.pending_insertable() => {}
             PrimaryAction::Insert if external_app => self.insert_pending(),
             PrimaryAction::Insert => return true,
             PrimaryAction::SetUpCamera => self.show_setup(SetupStep::Camera),
             PrimaryAction::EnableTyping => self.show_setup(SetupStep::Typing),
             PrimaryAction::Start => {
-                if !self.can_configure() || !self.pending.is_empty() {
+                if !self.can_configure() || self.holding_for_insert() {
                     return false;
                 }
                 if external_app {
@@ -512,7 +524,7 @@ impl DictationState {
     }
 
     pub fn preview_camera(&mut self) {
-        if self.phase.is_active() || self.sheet.is_some() || !self.pending.is_empty() {
+        if self.phase.is_active() || self.sheet.is_some() || self.holding_for_insert() {
             return;
         }
         self.start_dictation(true);
@@ -574,6 +586,14 @@ impl DictationState {
         }
         let lang = self.language();
         let phrases = self.phrases();
+        self.recognizer.set_decode_bonus(self.decode_bonus());
+        if !preview_only && self.store.data.history.record_enabled {
+            let mut log = DictationLog::new(lang.key(), self.model_version());
+            log.destination_app = self.destination.clone();
+            self.log = Some(log);
+        } else {
+            self.log = None;
+        }
         if let Err(err) = self.recognizer.start_stream(lang, &phrases) {
             self.stop_camera();
             self.phase = Phase::Problem(err);
@@ -676,7 +696,12 @@ impl DictationState {
         }
         self.has_preview_frame = frame.face_visible;
         if let Some(step) = self.recognizer.feed_frame(&frame) {
-            self.draft = step.draft;
+            self.draft = step.draft.clone();
+            if !self.draft.is_empty() {
+                if let Some(log) = &mut self.log {
+                    log.reading(&self.draft, false);
+                }
+            }
         }
         None
     }
@@ -688,6 +713,9 @@ impl DictationState {
         // Frames that arrived since the last tick are still part of the sentence.
         let _ = self.pump_capture();
         self.stop_camera();
+        if let Some(log) = &mut self.log {
+            log.stop();
+        }
         self.phase = Phase::Reading;
         let transcript = self.recognizer.finish();
         self.complete(transcript);
@@ -713,6 +741,11 @@ impl DictationState {
     /// insert nothing more is typed, so words never land out of order or in a field the user moved
     /// to. Finished words are held for review instead.
     fn write(&mut self, text: &str, is_final: bool) -> bool {
+        if is_final {
+            if let Some(log) = &mut self.log {
+                log.reading(text, true);
+            }
+        }
         let typed = !self.preview_only
             && !self.typing_stopped
             && self.inserter.insert_text(text) == InsertOutcome::Inserted;
@@ -723,6 +756,7 @@ impl DictationState {
                 return false;
             }
             append_words(&mut self.pending, text);
+            append_words(&mut self.held_words, text);
         }
         append_words(&mut self.transcript, text);
         true
@@ -749,14 +783,41 @@ impl DictationState {
         };
         self.inserter.release();
         self.phase = match failure {
-            Some(message) => Phase::Problem(message),
-            None if self.pending.is_empty() => Phase::Inserted,
-            None => Phase::Review,
+            Some(message) => {
+                self.log = None;
+                Phase::Problem(message)
+            }
+            None if self.pending.is_empty() => {
+                self.finish_log(false, None);
+                Phase::Inserted
+            }
+            None => {
+                self.finish_log(true, Some(InsertFailure::Rejected));
+                Phase::Review
+            }
         };
     }
 
+    /// True while untyped words wait to be inserted or cleared.
+    pub fn holding_for_insert(&self) -> bool {
+        !self.held_words.is_empty()
+    }
+
+    pub fn pending_insertable(&self) -> bool {
+        !self.pending.trim().is_empty()
+    }
+
+    /// Replaces the held words during review. Ignored unless words are waiting.
+    pub fn revise_pending(&mut self, text: impl Into<String>) {
+        if self.holding_for_insert() && !self.phase.is_active() {
+            self.pending = text.into();
+        }
+    }
+
+    /// Types the held words as edited. A change made first is recorded as a
+    /// correction, like `finishHeldInsert` in `Sources/Comilla/Dictation.swift`.
     pub fn insert_pending(&mut self) {
-        if self.phase.is_active() || self.pending.is_empty() {
+        if self.phase.is_active() || !self.pending_insertable() {
             return;
         }
         self.refresh_access();
@@ -769,11 +830,52 @@ impl DictationState {
         match self.inserter.insert_text(&text) {
             InsertOutcome::Inserted => {
                 self.destination = self.inserter.frontmost_app_name();
+                let held_words = std::mem::take(&mut self.held_words);
+                if text != held_words {
+                    if let Some(start) = self.transcript.rfind(&held_words) {
+                        self.transcript
+                            .replace_range(start..start + held_words.len(), &text);
+                    }
+                }
+                if let (Some(entry), Some(history)) =
+                    (self.held.take(), self.store.history_store())
+                {
+                    history.inserted(
+                        self.store.data.history.record_enabled,
+                        entry,
+                        &held_words,
+                        &text,
+                        self.destination.clone(),
+                    );
+                }
                 self.pending.clear();
                 self.phase = Phase::Inserted;
             }
-            InsertOutcome::NoAccess => self.show_setup(SetupStep::Typing),
-            InsertOutcome::NoField | InsertOutcome::Rejected => {
+            InsertOutcome::NoAccess => {
+                if let Some(history) = self.store.history_store() {
+                    history.insert_failed(
+                        self.store.data.history.record_enabled,
+                        InsertFailure::NoAccess,
+                    );
+                }
+                self.show_setup(SetupStep::Typing);
+            }
+            InsertOutcome::NoField => {
+                if let Some(history) = self.store.history_store() {
+                    history.insert_failed(
+                        self.store.data.history.record_enabled,
+                        InsertFailure::NoField,
+                    );
+                }
+                self.phase = Phase::Problem("Choose an editable field".into());
+            }
+            InsertOutcome::Rejected => {
+                if let Some(history) = self.store.history_store() {
+                    history.insert_failed(
+                        self.store.data.history.record_enabled,
+                        InsertFailure::Rejected,
+                    );
+                }
                 self.phase = Phase::Problem("Choose an editable field".into());
             }
         }
@@ -800,6 +902,7 @@ impl DictationState {
         self.draft.clear();
         self.transcript.clear();
         self.pending.clear();
+        self.held_words.clear();
         self.phase = Phase::Problem(msg.into());
     }
 
@@ -812,6 +915,7 @@ impl DictationState {
             Language::Spanish => "y envía el contrato revisado el viernes".to_string(),
         };
         self.transcript = text.clone();
+        self.held_words = text.clone();
         self.pending = text;
         self.destination = None;
         self.phase = Phase::Review;
@@ -839,6 +943,80 @@ impl DictationState {
         self.preview_only = false;
         self.has_preview_frame = false;
         self.seconds = 0;
+        self.log = None;
+        self.held = None;
+        self.held_words.clear();
+    }
+
+    pub fn set_record_history(&mut self, on: bool) {
+        self.store.data.history.record_enabled = on;
+        if !on {
+            self.store.data.history.learn_enabled = false;
+            self.store.forget_profile();
+        }
+        let _ = self.store.save();
+    }
+
+    pub fn set_learn_history(&mut self, on: bool) {
+        if !self.store.data.history.record_enabled {
+            return;
+        }
+        self.store.data.history.learn_enabled = on;
+        if !on {
+            self.store.forget_profile();
+        }
+        let _ = self.store.save();
+    }
+
+    fn model_version(&self) -> String {
+        let lang = self.language().key();
+        let kind = if self.store.data.model.use_custom {
+            "custom"
+        } else {
+            "default"
+        };
+        format!("{lang}-{kind}@gpui")
+    }
+
+    /// Empty when learning is off or the profile has nothing to say.
+    fn decode_bonus(&self) -> Vec<i32> {
+        let Some(history) = self.store.history_store() else {
+            return Vec::new();
+        };
+        if !self.store.may_learn() {
+            history.forget_profile();
+            return Vec::new();
+        }
+        let tokens = self.models.token_table();
+        crate::personalization::bonus_vector(&history, &self.store, self.language(), &tokens)
+    }
+
+    fn finish_log(&mut self, held: bool, failure: Option<InsertFailure>) {
+        let Some(mut log) = self.log.take() else {
+            return;
+        };
+        if let Some(failure) = failure {
+            log.failed(failure);
+        }
+        let Some(history) = self.store.history_store() else {
+            return;
+        };
+        let text = self.transcript.clone();
+        if text.trim().is_empty() {
+            return;
+        }
+        let entry = log.save(
+            &history,
+            self.store.data.history.record_enabled,
+            &text,
+            held,
+        );
+        if held {
+            self.held = Some(entry);
+        }
+        if self.store.may_learn() {
+            let _ = crate::personalization::profile(&history, &self.store);
+        }
     }
 }
 
@@ -1135,12 +1313,16 @@ mod tests {
     }
 
     fn recording(accepts: usize) -> (DictationState, Scripted) {
+        let mut store = LocalStore::in_memory();
+        store.data.completed_setup = true;
+        recording_into(store, accepts)
+    }
+
+    fn recording_into(store: LocalStore, accepts: usize) -> (DictationState, Scripted) {
         let script = Scripted(Rc::new(RefCell::new(Script {
             accepts,
             ..Script::default()
         })));
-        let mut store = LocalStore::in_memory();
-        store.data.completed_setup = true;
         let mut state = DictationState::with_backends(
             store,
             Box::new(StubCaptureSource::default()),
@@ -1329,5 +1511,210 @@ mod tests {
         script.say("I have time");
         state.tick();
         assert_eq!(script.typed(), ["I have", "I have time"]);
+    }
+
+    fn temp_store(tag: &str) -> (std::path::PathBuf, LocalStore) {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "comilla-state-hist-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = LocalStore::load_from(dir.join("prefs.json"));
+        store.data.completed_setup = true;
+        (dir, store)
+    }
+
+    fn dictate(state: &mut DictationState) {
+        state.toggle();
+        state.stop();
+    }
+
+    #[test]
+    fn off_by_default_writes_no_history() {
+        let (dir, store) = temp_store("off");
+        let mut state = DictationState::new(store);
+        dictate(&mut state);
+        assert_eq!(state.phase, Phase::Inserted);
+        assert!(!dir.join("history.jsonl").exists());
+        assert!(!dir.join("profile.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_on_writes_model_output_only() {
+        let (dir, mut store) = temp_store("on");
+        store.data.history.record_enabled = true;
+        let mut state = DictationState::new(store);
+        dictate(&mut state);
+        let history = crate::history::History::new(dir.clone());
+        let entries = history.entries();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].corrections.is_empty());
+        assert!(!entries[0].final_text.is_empty());
+        assert!(entries[0].insert_ok);
+        assert!(!dir.join("profile.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "the plan" typed, then a second "the plan" the field refused.
+    fn held_with_history(tag: &str, record: bool) -> (std::path::PathBuf, DictationState, Scripted) {
+        let (dir, mut store) = temp_store(tag);
+        store.data.history.record_enabled = record;
+        let (mut state, script) = recording_into(store, 1);
+        script.say("the plan");
+        script.say("the plan");
+        finish(&mut state);
+        assert_eq!(state.phase, Phase::Review);
+        assert_eq!(state.pending, "the plan");
+        script.0.borrow_mut().accepts = 9;
+        (dir, state, script)
+    }
+
+    fn only_entry(dir: &std::path::Path) -> HistoryEntry {
+        let mut entries = crate::history::History::new(dir.into()).entries();
+        assert_eq!(entries.len(), 1);
+        entries.remove(0)
+    }
+
+    #[test]
+    fn editing_then_inserting_records_a_correction() {
+        let (dir, mut state, script) = held_with_history("edit", true);
+        state.revise_pending("a plan");
+        state.insert_pending();
+
+        assert_eq!(state.phase, Phase::Inserted);
+        assert_eq!(script.typed(), ["the plan", "a plan"]);
+        // Only the held words change, not the same words typed earlier.
+        assert_eq!(state.transcript, "the plan a plan");
+        assert!(!state.holding_for_insert() && state.pending.is_empty());
+        let entry = only_entry(&dir);
+        assert!(entry.insert_ok);
+        assert_eq!(
+            entry.corrections,
+            [crate::history::Correction {
+                from: "the plan".into(),
+                to: "a plan".into(),
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inserting_unedited_words_records_no_correction() {
+        let (dir, mut state, _) = held_with_history("same", true);
+        state.revise_pending("a plan");
+        state.revise_pending("the plan");
+        state.insert_pending();
+
+        assert_eq!(state.transcript, "the plan the plan");
+        let entry = only_entry(&dir);
+        assert!(entry.insert_ok && entry.corrections.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_edited_words_records_no_correction() {
+        let (dir, mut state, script) = held_with_history("clear", true);
+        state.revise_pending("a plan");
+        state.clear();
+        state.insert_pending();
+
+        assert_eq!(state.phase, Phase::Idle);
+        assert!(!state.holding_for_insert());
+        assert_eq!(script.typed(), ["the plan"]);
+        let entry = only_entry(&dir);
+        assert!(!entry.insert_ok && entry.corrections.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_off_keeps_no_correction() {
+        let (dir, mut state, script) = held_with_history("edit-off", false);
+        state.revise_pending("a plan");
+        state.insert_pending();
+
+        assert_eq!(script.typed(), ["the plan", "a plan"]);
+        assert!(!dir.join("history.jsonl").exists());
+        assert!(!dir.join("metrics.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_emptied_edit_stays_held_until_cleared() {
+        let (mut state, script) = recording(0);
+        script.say("hello");
+        finish(&mut state);
+        state.revise_pending("  ");
+
+        assert!(state.holding_for_insert());
+        assert_eq!(state.primary_action(), PrimaryAction::Insert);
+        assert!(!state.perform_primary(false), "the window stays up");
+        state.insert_pending();
+        state.preview_camera();
+        assert_eq!(state.phase, Phase::Review);
+        assert_eq!(script.0.borrow().attempts, 1);
+    }
+
+    #[test]
+    fn a_refused_retry_keeps_the_edit_and_the_original() {
+        let (dir, mut state, script) = held_with_history("retry", true);
+        script.0.borrow_mut().accepts = 1;
+        state.revise_pending("a plan");
+        state.insert_pending();
+        assert_eq!(state.phase, Phase::Problem("Choose an editable field".into()));
+        assert_eq!(state.pending, "a plan");
+        assert_eq!(state.transcript, "the plan the plan");
+
+        state.revise_pending("one plan");
+        script.0.borrow_mut().accepts = 9;
+        state.insert_pending();
+        assert_eq!(
+            only_entry(&dir).corrections,
+            [crate::history::Correction {
+                from: "the plan".into(),
+                to: "one plan".into(),
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn words_cannot_be_revised_unless_held() {
+        let (mut state, _) = recording(9);
+        state.revise_pending("anything");
+        assert!(state.pending.is_empty() && !state.holding_for_insert());
+    }
+
+    #[test]
+    fn learn_off_is_an_empty_bonus() {
+        let (dir, mut store) = temp_store("learn-off");
+        store.data.history.record_enabled = true;
+        store.data.history.learn_enabled = false;
+        let mut state = DictationState::new(store);
+        assert!(state.decode_bonus().is_empty());
+        dictate(&mut state);
+        assert!(!dir.join("profile.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_clears_history_and_profile() {
+        let (dir, mut store) = temp_store("reset");
+        store.data.history.record_enabled = true;
+        store.data.history.learn_enabled = true;
+        let mut state = DictationState::new(store);
+        dictate(&mut state);
+        let history = crate::history::History::new(dir.clone());
+        let _ = crate::personalization::profile(&history, &state.store);
+        assert!(history.profile_path().exists());
+        assert!(!history.entries().is_empty());
+        state.store.reset_history().unwrap();
+        assert!(!history.profile_path().exists());
+        assert!(history.entries().is_empty());
+        assert!(state.store.data.history.record_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

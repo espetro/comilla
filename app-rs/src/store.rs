@@ -27,6 +27,14 @@ impl Language {
         }
     }
 
+    /// Unknown keys follow the Swift `Language(rawValue:) ?? .english` rule.
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "es" => Language::Spanish,
+            _ => Language::English,
+        }
+    }
+
     pub fn example(self) -> &'static str {
         match self {
             Language::English => "See you tomorrow.",
@@ -289,9 +297,52 @@ impl LocalStore {
         fs::write(&self.path, json)
     }
 
+    /// Application Support/Comilla, shared with the Swift app's history and profile.
+    pub fn support_dir(&self) -> Option<PathBuf> {
+        let parent = self.path.parent()?;
+        if parent.as_os_str().is_empty() || parent == std::path::Path::new("/dev/null") {
+            None
+        } else {
+            Some(parent.to_path_buf())
+        }
+    }
+
+    pub fn history_store(&self) -> Option<crate::history::History> {
+        crate::history::History::at(self.support_dir())
+    }
+
+    /// Writes a dataset bundle inside `parent` and returns the line to show the user.
+    pub fn export_dataset(&self, parent: &std::path::Path) -> String {
+        let Some(history) = self.history_store() else {
+            return "There is no history folder to export from.".into();
+        };
+        let prefs = &self.data.history;
+        crate::export::export_dataset(
+            &history,
+            prefs.record_enabled,
+            prefs.learn_enabled,
+            parent,
+        )
+        .map_or_else(|err| err.user_message(), |done| done.message())
+    }
+
+    pub fn may_learn(&self) -> bool {
+        self.data.history.record_enabled && self.data.history.learn_enabled
+    }
+
+    /// Deletes history, metrics and the derived profile. Toggles stay as they are,
+    /// matching `History.reset` in Swift.
     pub fn reset_history(&mut self) -> std::io::Result<()> {
-        self.data.history = HistoryPrefs::default();
-        self.save()
+        if let Some(history) = self.history_store() {
+            history.reset()?;
+        }
+        Ok(())
+    }
+
+    pub fn forget_profile(&self) {
+        if let Some(history) = self.history_store() {
+            history.forget_profile();
+        }
     }
 }
 

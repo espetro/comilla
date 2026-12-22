@@ -61,6 +61,8 @@ pub struct Decoder {
     attention: Option<OnnxAttention>,
     /// Token strings, `<blank>` first and `<eos>` last.
     pub tokens: Vec<String>,
+    /// Per-token personalization bonus in permille. Empty means stock decode.
+    bonus: Vec<i32>,
 }
 
 impl Decoder {
@@ -95,7 +97,21 @@ impl Decoder {
             memory_output,
             attention: None,
             tokens,
+            bonus: Vec::new(),
         })
+    }
+
+    /// Empty `bonus` is a stock decode. Phrase match ignores this, as in `Beam.h`.
+    pub fn set_bonus(&mut self, bonus: Vec<i32>) {
+        self.bonus = bonus;
+    }
+
+    fn search<'a>(&self, log_probs: &'a [f32], frames: usize) -> Search<'a> {
+        let mut search = Search::new(log_probs, frames, self.tokens.len());
+        if !self.bonus.is_empty() {
+            search.bonus = self.bonus.clone();
+        }
+        search
     }
 
     /// Attach `decoder_step.onnx` so [`Self::hybrid`] can run.
@@ -190,7 +206,7 @@ impl Decoder {
     /// Beam decode of a log-probability matrix. `width` of 0 selects the
     /// `Engine/main.cpp` rule (12 under 100 tokens, else 6). CTC-only.
     pub fn beam(&self, log_probs: &[f32], frames: usize, width: usize) -> BeamDecode {
-        let search = Search::new(log_probs, frames, self.tokens.len());
+        let search = self.search(log_probs, frames);
         let width = if width == 0 {
             ctc::default_width(self.tokens.len())
         } else {
@@ -215,12 +231,15 @@ impl Decoder {
         memory: &[f32],
     ) -> Result<BeamDecode> {
         let vocab = self.tokens.len();
+        let mut search = Search::new(log_probs, frames, vocab);
+        if !self.bonus.is_empty() {
+            search.bonus = self.bonus.clone();
+        }
         let att = self
             .attention
             .as_mut()
             .context("hybrid mode needs --decoder (decoder_step.onnx)")?;
         att.begin(memory, frames)?;
-        let search = Search::new(log_probs, frames, vocab);
         let width = if width == 0 {
             ctc::default_width(vocab)
         } else {

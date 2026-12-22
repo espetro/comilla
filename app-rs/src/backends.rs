@@ -100,6 +100,8 @@ pub trait Recognizer {
     }
     /// Discards the current stream.
     fn cancel(&mut self) {}
+    /// Per-token permille bonus for the next stream. Empty is a stock decode.
+    fn set_decode_bonus(&mut self, _bonus: Vec<i32>) {}
 }
 
 pub trait TextInserter {

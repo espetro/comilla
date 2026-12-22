@@ -1,6 +1,9 @@
 mod backends;
+mod export;
+mod history;
 mod live_words;
 mod models;
+mod personalization;
 mod platform;
 mod real;
 mod services;
@@ -79,6 +82,8 @@ fn sync_appearance(window: Option<&mut Window>, cx: &mut App) {
         Ok("light") => Theme::change(ThemeMode::Light, window, cx),
         _ => Theme::sync_system_appearance(window, cx),
     }
+    // The review editor sits on the dark result card in both appearances.
+    Theme::global_mut(cx).caret = gpui_kit::rgb(theme::CORAL).into();
 }
 
 fn main() {
@@ -485,7 +490,7 @@ fn main() {
                                 s.primary_action(),
                                 &s.status(),
                                 s.can_configure(),
-                                s.can_configure() && !s.camera_blocked() && s.pending.is_empty(),
+                                s.can_configure() && !s.camera_blocked() && !s.holding_for_insert(),
                             );
                             if phase != svc.last_phase || activity_changed {
                                 svc.last_phase = phase.clone();
