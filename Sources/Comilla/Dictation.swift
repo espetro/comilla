@@ -42,6 +42,9 @@ final class Dictation {
     }
 
     let history: History
+    /// The local profile built from the history. It stays empty, and the
+    /// decoder stays stock, unless the user allows learning.
+    let personalization: Personalization
 
     init(
         languages: [Language] = ModelFiles().languages,
@@ -50,6 +53,7 @@ final class Dictation {
     ) {
         self.languages = languages
         self.history = history
+        personalization = Personalization(history: history)
         self.defaults = defaults
         let preferred = defaults.string(forKey: "language")
         let selected = languages.first { $0.rawValue == preferred } ?? languages.first ?? .english
@@ -280,7 +284,7 @@ final class Dictation {
                 cancel(with: .problem("Allow camera access"))
                 return
             }
-            let stream = Recognizer(language: language, phrases: phrases)
+            let stream = Recognizer(language: language, phrases: phrases, bonus: bonusHeader())
             recognizer = stream
             do {
                 try await camera.start { [weak self] frame in self?.receive(frame) }
@@ -316,6 +320,15 @@ final class Dictation {
         let custom = ModelFiles().model(for: language).path.contains("/custom-")
         let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         return "\(language.rawValue)-\(custom ? "custom" : "default")@\(app ?? "dev")"
+    }
+
+    /// The personalization hint for the decoder. It stays empty unless the
+    /// user allows learning from the history, so a stock decode is both the
+    /// default and the fallback.
+    private func bonusHeader() -> Data {
+        let model = ModelFiles().model(for: language)
+        return personalization.bonusHeader(language: language,
+                                           vocabulary: model.appendingPathExtension("txt"))
     }
 
     private func saveLog() {

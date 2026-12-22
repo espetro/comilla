@@ -7,13 +7,17 @@ final class Recognizer {
     private static let appContents = Bundle.main.bundleURL.appending(path: "Contents")
     private let language: Language
     private let phrases: Phrases?
+    /// Token bonuses from the local profile. Empty means the stock decoder.
+    private let bonus: Data
     private let contents: URL
     private var recording: Recording
     private let updates = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
 
-    init(language: Language, phrases: Phrases? = nil, contents: URL = Recognizer.appContents) {
+    init(language: Language, phrases: Phrases? = nil, bonus: Data = Data(),
+         contents: URL = Recognizer.appContents) {
         self.language = language
         self.phrases = phrases?.enabled == true ? phrases : nil
+        self.bonus = bonus
         self.contents = contents
         recording = Recording(matchingPhrases: self.phrases != nil)
     }
@@ -60,7 +64,8 @@ final class Recognizer {
                 try Task.checkCancellation()
                 guard window.frames.count <= 250 else { throw Failure.tooLong }
                 if session == nil {
-                    session = try await Session.open(contents: contents, language: language, phrases: phrases)
+                    session = try await Session.open(contents: contents, language: language,
+                                                    phrases: phrases, bonus: bonus)
                 }
                 guard let session else { throw Failure.engine }
                 let line = try await session.read(window)
@@ -160,17 +165,24 @@ private nonisolated struct Session: Sendable {
     let reader: FileHandle
 
     @concurrent
-    static func open(contents: URL, language: Language, phrases: Phrases?) async throws -> Session {
+    static func open(contents: URL, language: Language, phrases: Phrases?,
+                     bonus: Data = Data()) async throws -> Session {
         let model = ModelFiles(contents: contents).model(for: language)
         let process = Process()
         let input = Pipe(), output = Pipe()
         process.executableURL = contents.appending(path: "MacOS/lipread")
         var header = Data()
+        var mode = ""
         if let phrases {
             guard phrases.language == language else { throw Recognizer.Failure.noMatch }
             header = try phrases.header(vocabulary: model.appendingPathExtension("txt"))
+            mode = "--phrases"
+        } else if !bonus.isEmpty {
+            // Personalization weights travel through the pipe, never argv.
+            header = bonus
+            mode = "--bonus"
         }
-        process.arguments = header.isEmpty ? [model.path] : [model.path, "--phrases"]
+        process.arguments = mode.isEmpty ? [model.path] : [model.path, mode]
         process.standardInput = input
         process.standardOutput = output
         let writer = input.fileHandleForWriting
