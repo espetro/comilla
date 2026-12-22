@@ -1,0 +1,58 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:402px;height:493px;overflow:hidden}
+body{background:#faf9f7;color:#171616;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;display:flex;flex-direction:column;padding:0 16px 7px;text-align:center}
+.hdr{height:38px;display:flex;align-items:center;justify-content:center;position:relative;margin-bottom:6px}
+.hdr .t{font-size:14px;font-weight:600}
+.hdr .back{position:absolute;left:0;padding-left:50px;font-size:17px;color:#171616}
+.hdr .skip{position:absolute;right:0;font-size:13px;font-weight:500;color:#171616;padding:6px}
+.illus{position:relative;height:154px;border-radius:22px;overflow:hidden;background:#ffe885;margin-bottom:12px}
+.dots{position:absolute;inset:0}
+.illc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+.card{width:260px;background:rgba(255,255,255,.72);border-radius:16px;box-shadow:0 4px 8px rgba(0,0,0,.12);padding:15px;text-align:left}
+.card .alab{font-size:14px;font-weight:600;display:flex;align-items:center;gap:6px;margin-bottom:10px}
+.card .alab svg{width:15px;height:15px;stroke:#ff694f;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.card .div{height:1px;background:rgba(0,0,0,.09);margin-bottom:10px}
+.card .row{display:flex;align-items:center;gap:9px}
+.card .tile{width:36px;height:36px;border-radius:9px;background:#ffe885;display:flex;align-items:center;justify-content:center;flex:none}
+.card .tile svg{width:22px;height:22px}
+.card .nm{font-weight:500;font-size:13px}
+.card .st{margin-left:auto;font-size:12px;font-weight:500;color:#6b6b70;display:flex;align-items:center;gap:4px}
+.title{font-size:24px;font-weight:600;letter-spacing:-.55px;margin-bottom:8px}
+.detail{font-size:14px;line-height:1.55;color:rgba(23,22,22,.82);max-width:338px;margin:0 auto}
+.supp{margin-top:14px;display:flex;justify-content:center}
+.supp a{font-size:13px;color:#171616;text-decoration:underline;background:none;border:0;font-family:inherit;cursor:default}
+.sp{flex:1}
+.cta{margin-top:auto;width:100%;height:46px;border-radius:23px;background:#171616;color:#fff;font-size:14px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:8px}
+.cta svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.ftr{height:36px;display:flex;align-items:center;justify-content:center;gap:6px;font-size:12px;font-weight:500;color:#6b6b70}
+.ic-svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+</style></head><body>
+<div class="hdr"><span class="back">‹</span><span class="t">Comilla</span><span class="skip">Skip</span></div>
+<div class="illus">
+  <div class="dots" id="dots"></div>
+  <div class="illc">
+    <div class="card">
+      <div class="alab"><svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><path d="M12 7v4M5 17c0-3 3-6 7-6s7 3 7 6"/></svg>Accessibility</div>
+      <div class="div"></div>
+      <div class="row">
+        <span class="tile"><svg class="mark" viewBox="0 0 80 80" fill="#eb240a"><path d="M20 4C10 4 2.5 11 2.5 21.3S11.1 38 20 38C18 44.2 14.5 49.2 10.2 52.3C27.1 50.8 37.7 37.9 37.7 23C37.7 11 29.8 4 20 4Z"/><path d="M60 4C50 4 42.5 11 42.5 21.3S51.1 38 60 38C58 44.2 54.5 49.2 50.2 52.3C67.1 50.8 77.7 37.9 77.7 23C77.7 11 69.8 4 60 4Z"/><path d="M11 61L17 55C29.5 68.5 50.7 68.5 63 55L69 61C53 81.1 27.1 81.1 11 61Z"/></svg></span>
+        <span class="nm">Comilla</span>
+        <span class="st"><svg viewBox="0 0 24 24" style="width:14px;height:14px;stroke:#6b6b70;fill:none;stroke-width:2"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/></svg>No access</span>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="title">Type in other apps</div>
+<div class="detail">Accessibility lets Comilla read the field you select and type at your cursor. In System Settings, turn on Comilla under Accessibility.</div>
+<div class="supp"><button class="supp-link">Already on or can’t find Comilla?</button></div>
+<div class="sp"></div>
+<div class="cta">Open Accessibility Settings<svg viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8"/></svg></div>
+<div class="ftr"><svg class="ic-svg" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>Camera off</div>
+<script>
+const d=document.getElementById('dots'),f=document.createDocumentFragment();
+for(let c=-24;c<=24;c++)for(let r=-6;r<=6;r++){const rad=Math.hypot(c/23,r/6);if(rad>=1)continue;
+const a=(1-rad)*(Math.abs(c)<6?.08:.36);
+const e=document.createElement('div');e.style.cssText='position:absolute;left:'+(201+c*8-.75)+'px;top:'+(77+r*8-.75)+'px;width:1.5px;height:1.5px;border-radius:50%;background:#eb240a;opacity:'+a;
+f.appendChild(e)}d.appendChild(f);
+</script></body></html>
