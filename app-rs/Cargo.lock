@@ -637,6 +637,7 @@ checksum = "c77886257be21c9cd89a4ae7e64860c6f0eefca799bb79127913052bd0eefb3d"
 dependencies = [
  "atspi-common",
  "atspi-proxies",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -1242,11 +1243,13 @@ name = "comilla-insert"
 version = "0.1.0"
 dependencies = [
  "accessibility-sys",
+ "atspi",
  "core-foundation",
  "libc",
  "objc2 0.6.5",
  "uiautomation",
  "windows 0.62.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
