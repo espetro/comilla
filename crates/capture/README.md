@@ -1,6 +1,6 @@
 # comilla-capture
 
-Camera or video frames to 88x88 grayscale mouth crops at 25 fps, with MediaPipe landmarks in ONNX Runtime in place of Apple Vision (roadmap M2.3, issue #10). This is a spike: parity with the Swift Vision path has not been measured yet.
+Camera or video frames to 88x88 grayscale mouth crops at 25 fps, with MediaPipe landmarks in ONNX Runtime in place of Apple Vision (roadmap M2.3, issue #10). The Vision-vs-MediaPipe landmark offset was measured on the NASA clip below (`tools/offset-study/`, verdict in `docs/decisions.md` 2026-12-22): the mouth anchor is unbiased and end-to-end crops differ by 2.2 gray levels mean.
 
 ## Pipeline
 
@@ -98,7 +98,7 @@ Known differences:
 Still to do:
 
 - [ ] Run `capture-camera` on a real webcam. The camera code compiles but has not been run.
-- [ ] Record one clip, run it through the Swift path and `capture-fixture`, compare crops and anchors.
+- [x] Compare crops and anchors against the Swift path on one public clip — done in `tools/offset-study/` on the NASA video above; landmark offset is small (decisions.md 2026-12-22). Repeat on 1-2 more clips before the first real training run.
 - [ ] Recalibrate the openness thresholds in `Recording` (0.043 to start motion, 0.030 to sustain it). They were tuned on Vision's lip points.
 - [ ] Check recognition output on both sets of crops through the eval harness.
 - [ ] Windows and Linux camera sources.
