@@ -28,7 +28,7 @@ GitHub issues carry the executable detail; this section is the map. Issue number
 Goal: `lipread` (or successor binary) runs encoder+CTC+decode on ONNX Runtime on macOS arm64, matching MLX-path quality, behind a runtime flag. Unblocks every other platform.
 
 - **M1.0 Port the proven ONNX pipeline into the repo.** Reimplement (do not copy — stormhacks is unlicensed) `export_onnx`/`convert_ckpt`/`quantize_onnx`/`regress_quantized` under `ops/onnx/`, adapted to this repo's checkpoint layout (`en.safetensors` + vocab). Inputs: the spike notes in decisions.md and `/tmp/avsr-spike/` artifacts while they last. Exit: `ops/onnx/README.md` + scripts that reproduce the 203 MB int8 artifact from `English.json` manifest weights.
-- **M1.1 Decoder spike: RNN-LM export.** Determine whether auto_avsr's RNN-LM (used in beam+LM tier) can be exported to ONNX and run in the same ORT session, or whether beam decode must run CTC-only client-side with LM server-side. Bounded: one session, written verdict in decisions.md.
+- **M1.1 Decoder spike: RNN-LM export — DONE 2026-12-22** (verdict in `docs/decisions.md`, PR for issue #3). The attention decoder exports to ONNX (`ops/onnx/export_decoder.py`), composes with CTC beam scores in upstream beam search, and benchmarks client-side viable at beam≈8 fp32 (~21 ms/step; upstream beam=40 needs int8 first). The RNN-LM does not exist in the checkpoint or upstream, so beam+LM is moot until M3.6/M4 trains one; until then the LM tier stays server-side-only.
 - **M1.2 CTC beam decoder in Rust (`ort` crate) — DONE 2026-12-22** (`crates/decode`, issue #4). `Beam.h` scoring ported verbatim; greedy + frame-paced beam + phrase `match()` over ONNX CTC log-probs, with a `decode` CLI bin for the eval harness. CTC-only by design: the attention decoder/RNN-LM stay server-side (M1.1), so this is the draft/final CTC tier, not the hybrid app decoder. Parity vs `Engine/Beam.h` via `beamref.cpp` on synthetic matrices; real-clip parity remains the M1.4 gate.
 - **M1.3 Protocol + packaging — DONE 2026-12-22.** `lipread` pipe protocol v2 (`CMLP` + version, clean gate, spec in `docs/protocol.md`); Swift `Session` drains helper stderr into a 64 KiB ring; model manifest gains `runtime` + `quantization` (missing = mlx/fp32); ORT dylib bundling documented in `docs/ort-packaging.md` with `Scripts/bundle-ort.sh`. Mac shipping path stays MLX until M1.4.
 - **M1.4 Parity gate.** Fixed eval set: ONNX-int8 vs MLX outputs — argmax agreement, WER on fixture clips, latency per window at T=37/73/151. Gate must pass before ONNX becomes default on macOS. Harness and manifest in place (`eval/suites/onnx-mlx-parity.json`, contract in `docs/eval-plan.md`); the eval set itself waits on M1.0/M1.2.
@@ -79,7 +79,7 @@ Goal: opt-in local history + corrections + metrics feed both personalization (de
 ## Open decisions (need user input, non-blocking defaults taken)
 
 1. gpuix vs native gpui+gpui-kit → M2.0 spike decides with criteria above; default native.
-1. RNN-LM client-side vs server-only → M1.1 spike decides.
+1. RNN-LM client-side vs server-only → DECIDED 2026-12-22 by M1.1: no RNN-LM weights exist in the auto_avsr checkpoint or upstream tree, so the LM tier stays server-side-only until M3.6/M4 trains one; the attention decoder itself is client-side-capable (verdict in `docs/decisions.md`).
 1. Kaggle weekly GPU budget for comilla → default 10 h/wk, revisable.
 1. Whether Track B (permissive) targets scratch training or permissive-init fine-tune → blocked on M3.3 audit.
 1. Server mode timing → deferred until M1+M2 stable.
