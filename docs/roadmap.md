@@ -61,7 +61,7 @@ Goal: opt-in local history + corrections + metrics feed both personalization (de
 
 - **M4.1 History store.** Opt-in SQLite/JSONL: `{id, ts, language, model_version, draft, final, corrections, destination_app, latency_ms}` — no video by default. Off by default, user-visible toggle, delete-all.
 - **M4.2 Corrections capture.** Review-phase edits + CLI reference transcripts (AX cannot see post-insert edits). Metrics counters: windows, drafts, finals, insert failures by reason, per-app success.
-- **M4.3 Personalization profile.** Versioned local profile (names, jargon, saved phrases stats) feeding `Beam.h` shallow fusion / CTC beam bonuses. Reset button restores stock behavior.
+- **M4.3 Personalization profile — DONE 2026-12-22.** Versioned local profile (names, jargon, saved phrases stats) feeding `Beam.h` shallow fusion / CTC beam bonuses. Reset button restores stock behavior.
 - **M4.4 Dataset export.** Corrected dictations → auto_avsr `crop_mouth.py` format pairs → M3.4 training chain. This is the long-term data moat; quality over quantity, consent-first.
 
 ### M5 — Server mode + agent-first CLI (deferred)
