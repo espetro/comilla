@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -61,51 +62,62 @@ AUTO_AVSR_DEPS = [
     "huggingface_hub",
 ]
 
-# Applied to the writable clone after checkout. train.py has no flags for
-# these: WandbLogger is unconditional, Trainer is fp32, SLURM_JOB_ID is
-# required, ensemble() wants 10 epoch checkpoints, DataModule uses 10 workers.
-VENUE_PATCHES = (
-    (
-        "train.py",
-        "from pytorch_lightning.loggers import WandbLogger\n",
-        "",
-        "drop WandbLogger import",
-    ),
-    (
-        "train.py",
-        '        logger=WandbLogger(name=args.exp_name, project="auto_avsr_lipreader", group=args.group_name),\n',
-        '        logger=False,\n        precision="16-mixed",\n',
-        "CSV-less logger and fp16-mixed for T4",
-    ),
-    (
-        "train.py",
-        '    args.slurm_job_id = os.environ["SLURM_JOB_ID"]\n',
-        '    args.slurm_job_id = os.environ.get("SLURM_JOB_ID", "0")\n',
-        "SLURM_JOB_ID optional",
-    ),
-    (
-        "train.py",
-        "    trainer.fit(model=modelmodule, datamodule=datamodule, ckpt_path=args.ckpt_path)\n    ensemble(args)\n",
-        "    trainer.fit(model=modelmodule, datamodule=datamodule, ckpt_path=args.ckpt_path)\n"
-        "    try:\n"
-        "        ensemble(args)\n"
-        "    except Exception as exc:\n"
-        '        print("ensemble skipped:", exc)\n',
-        "ensemble optional under 10 epochs",
-    ),
-    (
-        "cosine.py",
-        "super().__init__(optimizer, last_epoch=last_epoch, verbose=verbose)",
-        "super().__init__(optimizer, last_epoch=last_epoch)",
-        "drop removed verbose kwarg for torch>=2.6",
-    ),
-    (
-        "datamodule/data_module.py",
-        "        num_workers=10,\n",
-        "        num_workers=2,\n",
-        "2 dataloader workers on T4",
-    ),
-)
+# The venue patch table and argv builder live in ops/vsr_train/driver.py, the
+# same driver ops/mps/train_local.py uses. This kernel only renders the T4
+# TrainConfig; Kaggle uploads this file flat, so the driver is loaded by path
+# (see _driver) once the comilla clone exists under WORKING.
+
+
+def _driver():
+    """Load ``ops/vsr_train/driver.py`` by path.
+
+    Kaggle uploads this script flat as ``/kaggle/src/script.py``; the driver
+    only exists inside the comilla clone that ``bootstrap_env`` creates, so
+    it cannot be a normal import here.
+    """
+    candidates = (
+        repo_root() / "ops" / "vsr_train" / "driver.py",
+        WORKING / "comilla" / "ops" / "vsr_train" / "driver.py",
+    )
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("vsr_train_driver", path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+            return module
+    raise SystemExit("ops/vsr_train/driver.py not found; the comilla clone is missing")
+
+
+def venue_config(data_root: Path, exp_dir: Path, labels: dict, max_frames: int, smoke: bool = False):
+    """The T4 Kaggle TrainConfig; ``ops/mps/train_local.py`` renders the MPS one."""
+    drv = _driver()
+    config = drv.TrainConfig(
+        accelerator="gpu",
+        precision="16-mixed",
+        strategy="ddp",
+        num_workers=2,
+        devices=1,
+        num_nodes=1,
+        max_epochs=PILOT_MAX_EPOCHS,
+        # warmup == max_epochs makes decay_steps 0 in WarmupCosineScheduler
+        # (cosine.py) — a div-by-zero the M3.4c MPS run caught. 0 disables it.
+        warmup_epochs=0,
+        max_frames=max_frames,
+        save_top_k=10,
+        lr=PILOT_LR,
+        train_num_buckets=8,
+        exp_name=EXP_NAME,
+        exp_dir=exp_dir,
+        root_dir=data_root,
+        train_file=labels.get("train") or "comilla_train_transcript_lengths_seg16s.csv",
+        val_file=labels.get("val"),
+        test_file=labels.get("test"),
+        logger="none",
+        sync_batchnorm=True,
+        env={"SLURM_JOB_ID": "0", "WANDB_MODE": "disabled", "WANDB_SILENT": "true"},
+    )
+    return drv.smoke_config(config) if smoke else config
 
 
 def repo_root() -> Path:
@@ -254,43 +266,8 @@ def train_argv(
     labels: dict[str, str | None],
     max_frames: int,
 ) -> list[str]:
-    train_file = labels.get("train") or "comilla_train_transcript_lengths_seg16s.csv"
-    val_file = labels.get("val") or train_file
-    test_file = labels.get("test") or val_file
-    return [
-        python,
-        "train.py",
-        "--exp-dir",
-        str(exp_dir),
-        "--exp-name",
-        EXP_NAME,
-        "--modality",
-        "video",
-        "--root-dir",
-        str(data_root),
-        "--train-file",
-        train_file,
-        "--val-file",
-        val_file,
-        "--test-file",
-        test_file,
-        "--num-nodes",
-        "1",
-        "--gpus",
-        "1",
-        "--max-epochs",
-        str(PILOT_MAX_EPOCHS),
-        "--warmup-epochs",
-        # warmup == max_epochs makes decay_steps 0 in WarmupCosineScheduler
-        # (cosine.py) — a div-by-zero the M3.4c MPS run caught. 0 disables it.
-        "0",
-        "--max-frames",
-        str(max_frames),
-        "--train-num-buckets",
-        "8",
-        "--lr",
-        str(PILOT_LR),
-    ]
+    config = venue_config(data_root, exp_dir, labels, max_frames)
+    return _driver().build_argv(config, python)
 
 
 def kaggle_submission() -> dict:
@@ -332,15 +309,9 @@ def hf_push_plan(local_dir: Path, push: bool) -> dict:
 
 
 def apply_venue_patches(fork: Path) -> list[str]:
-    applied: list[str] = []
-    for rel, old, new, name in VENUE_PATCHES:
-        path = fork / rel
-        text = path.read_text(encoding="utf-8")
-        if old not in text:
-            raise SystemExit(f"venue patch {name!r} did not match {rel} at pin {AUTO_AVSR_PIN}")
-        path.write_text(text.replace(old, new, 1), encoding="utf-8")
-        applied.append(name)
-    return applied
+    """Apply the T4 venue config's patches (kept for callers/tests)."""
+    config = venue_config(Path("data_root"), Path("exp"), {}, PILOT_MAX_FRAMES)
+    return _driver().apply_patches(fork, config)
 
 
 def bind_data_root(src: Path, dest: Path) -> Path:
@@ -489,19 +460,8 @@ def bootstrap_env(comilla: Path) -> tuple[Path, Path]:
     uv = shutil.which("uv")
     python = sys.executable
     mark("bootstrap", uv=bool(uv), python=python)
-    if uv:
-        subprocess.run(
-            [uv, "pip", "install", "--python", sys.executable, *AUTO_AVSR_DEPS],
-            check=False,
-        )
-    else:
-        subprocess.run([python, "-m", "pip", "install", "--quiet", *AUTO_AVSR_DEPS], check=False)
-    fork = WORKING / "auto_avsr"
-    if not fork.exists():
-        subprocess.run(["git", "clone", "--depth", "1", AUTO_AVSR_REPO, str(fork)], check=True)
-        subprocess.run(["git", "-C", str(fork), "fetch", "--depth", "1", "origin", AUTO_AVSR_PIN], check=True)
-        subprocess.run(["git", "-C", str(fork), "checkout", AUTO_AVSR_PIN], check=True)
-    mark("auto_avsr_pin", pin=AUTO_AVSR_PIN, path=str(fork))
+    # Clone comilla first: on Kaggle the driver module only exists inside this
+    # clone, and _driver() needs it for the env probe and every patch/argv call.
     if not (comilla / "training" / "pilot.py").is_file():
         cloned = WORKING / "comilla"
         if not cloned.exists():
@@ -511,6 +471,20 @@ def bootstrap_env(comilla: Path) -> tuple[Path, Path]:
             )
         comilla = cloned
     mark("comilla_root", path=str(comilla))
+    if uv:
+        subprocess.run(
+            [uv, "pip", "install", "--python", sys.executable, *AUTO_AVSR_DEPS],
+            check=False,
+        )
+    else:
+        subprocess.run([python, "-m", "pip", "install", "--quiet", *AUTO_AVSR_DEPS], check=False)
+    mark("env", **_driver().probe_env(python))
+    fork = WORKING / "auto_avsr"
+    if not fork.exists():
+        subprocess.run(["git", "clone", "--depth", "1", AUTO_AVSR_REPO, str(fork)], check=True)
+        subprocess.run(["git", "-C", str(fork), "fetch", "--depth", "1", "origin", AUTO_AVSR_PIN], check=True)
+        subprocess.run(["git", "-C", str(fork), "checkout", AUTO_AVSR_PIN], check=True)
+    mark("auto_avsr_pin", pin=AUTO_AVSR_PIN, path=str(fork))
     return fork, comilla
 
 
@@ -564,12 +538,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def build_plan(args: argparse.Namespace, data_root: Path, comilla: Path) -> dict:
+    drv = _driver()
     labels = discover_label_files(data_root)
     max_frames = longest_clip_frames(data_root, labels.get("train"))
     exp_dir = WORKING / "exp"
     bound_root = WORKING / "data_root"
     train_root = bound_root if ON_KAGGLE else data_root
-    argv = train_argv(sys.executable, train_root, exp_dir, labels, max_frames)
+    config = venue_config(train_root, exp_dir, labels, max_frames)
+    argv = drv.build_argv(config, sys.executable)
+    smoke = drv.smoke_config(config)
     push_plan = hf_push_plan(WORKING, push=args.push)
     return {
         "on_kaggle": ON_KAGGLE,
@@ -582,8 +559,31 @@ def build_plan(args: argparse.Namespace, data_root: Path, comilla: Path) -> dict
         "labels": labels,
         "max_frames": max_frames,
         "tokenizer": tokenizer_plan(data_root),
-        "venue_patches": [name for *_rest, name in VENUE_PATCHES],
+        "venue_patches": drv.patch_names(config),
+        "train_config": {
+            "accelerator": config.accelerator,
+            "precision": config.precision,
+            "strategy": config.strategy,
+            "num_workers": config.num_workers,
+            "devices": config.devices,
+            "max_epochs": config.max_epochs,
+            "warmup_epochs": config.warmup_epochs,
+            "save_top_k": config.save_top_k,
+            "lr": config.lr,
+            "train_num_buckets": config.train_num_buckets,
+        },
         "train_argv": argv,
+        "train_smoke": {
+            "argv": drv.build_argv(smoke, sys.executable),
+            "limit_train_batches": smoke.limit_train_batches,
+            "limit_val_batches": smoke.limit_val_batches,
+            "max_epochs": smoke.max_epochs,
+            "exp_name": smoke.exp_name,
+            "note": (
+                "Runs the same driver with batch limits before the full train; "
+                "a non-zero exit marks train_smoke_failed and skips train.py."
+            ),
+        },
         "train_env": {"SLURM_JOB_ID": "0", "WANDB_MODE": "disabled"},
         "pilot": [
             sys.executable,
@@ -606,41 +606,34 @@ def build_plan(args: argparse.Namespace, data_root: Path, comilla: Path) -> dict
     }
 
 
-def run_train(fork: Path, argv: list[str]) -> int:
-    env = os.environ.copy()
-    env["SLURM_JOB_ID"] = env.get("SLURM_JOB_ID") or "0"
-    env["WANDB_MODE"] = "disabled"
-    env["WANDB_SILENT"] = "true"
-    cmd = [argv[0], str(fork / "train.py"), *argv[2:]]
-    mark("train_cmd", cmd=cmd, cwd=str(fork))
-    log_path = WORKING / "train.log"
-    with open(log_path, "w") as log:
-        result = subprocess.run(cmd, cwd=fork, env=env, stdout=log, stderr=subprocess.STDOUT)
-    mark("train_log", path=str(log_path), tail=(log_path.read_text(errors="replace")[-2000:] if log_path.is_file() else ""))
-    last = WORKING / "exp" / EXP_NAME / "last.ckpt"
-    if result.returncode != 0 and last.is_file():
-        mark("train_non_zero_with_ckpt", returncode=result.returncode, last=str(last))
-        return 0
-    return result.returncode
+def run_train(fork: Path, config, log_name: str = "train.log") -> int:
+    """Run the patched train.py through the shared driver; tee to WORKING/log_name."""
+    drv = _driver()
+    argv = drv.build_argv(config, sys.executable)
+    mark("train_cmd", argv=argv, cwd=str(fork))
+    log_path = WORKING / log_name
+    rc = drv.run(config, fork, python=sys.executable, log_path=log_path)
+    tail = log_path.read_text(errors="replace")[-2000:] if log_path.is_file() else ""
+    mark("train_log", path=str(log_path), tail=tail)
+    return rc
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     comilla = repo_root()
     data_root = KAGGLE_INPUT if ON_KAGGLE else comilla / "pilot_out" / "smoke_data"
-    plan = build_plan(args, data_root, comilla)
 
     if args.dry_run:
+        plan = build_plan(args, data_root, comilla)
         print(json.dumps(plan, indent=2))
         return 0
 
     WORKING.mkdir(parents=True, exist_ok=True)
     mark("start", on_kaggle=ON_KAGGLE, local_smoke=args.local_smoke)
-    mark("train_argv", argv=plan["train_argv"])
-    mark("tokenizer", **{k: v for k, v in plan["tokenizer"].items() if k != "note"})
 
     fork: Path | None = None
     train_root = data_root
+    full_config = None
     if ON_KAGGLE:
         check_gpu()
         fork, comilla = bootstrap_env(comilla)
@@ -664,16 +657,21 @@ def main(argv: list[str] | None = None) -> int:
         if not data_root.is_dir() or not (data_root / "labels").is_dir():
             mark("data_missing", path=str(data_root))
             raise SystemExit(f"data contract: {data_root} is missing; attach dataset comilla-vsr")
-        applied = apply_venue_patches(fork)
+        # Patches only depend on venue config, not on the bound data root, so
+        # apply them before bind_data_root/tokenizer as before.
+        applied = _driver().apply_patches(
+            fork, venue_config(data_root, WORKING / "exp", {}, PILOT_MAX_FRAMES)
+        )
         mark("venue_patches", applied=applied)
         train_root = bind_data_root(data_root, WORKING / "data_root")
         tok = prepare_tokenizer(train_root, fork, WORKING)
         mark("tokenizer_done", action=tok["action"], rewritten_rows=tok.get("rewritten_rows"))
         plan = build_plan(args, train_root, comilla)
         plan["train_root"] = str(train_root)
+        mark("train_argv", argv=plan["train_argv"])
+        mark("tokenizer", **{k: v for k, v in plan["tokenizer"].items() if k != "note"})
         train_labels = discover_label_files(train_root)
-        plan["train_argv"] = train_argv(
-            sys.executable,
+        full_config = venue_config(
             train_root,
             WORKING / "exp",
             train_labels,
@@ -683,6 +681,9 @@ def main(argv: list[str] | None = None) -> int:
         if train_labels.get("train"):
             pilot_cmd += ["--label-name", train_labels["train"]]
     else:
+        plan = build_plan(args, data_root, comilla)
+        mark("train_argv", argv=plan["train_argv"])
+        mark("tokenizer", **{k: v for k, v in plan["tokenizer"].items() if k != "note"})
         pilot_cmd = plan["pilot"] + ["--allow-cpu", "--synthetic-data", "--steps", "8"]
 
     mark("pilot_cmd", cmd=pilot_cmd)
@@ -694,8 +695,25 @@ def main(argv: list[str] | None = None) -> int:
         mark("pilot_failed", returncode=result.returncode)
         return result.returncode
 
-    if ON_KAGGLE and fork is not None:
-        train_rc = run_train(fork, plan["train_argv"])
+    if ON_KAGGLE and fork is not None and full_config is not None:
+        # Venue smoke first: the same driver with limit_train/val_batches so a
+        # venue-env break (the v5 crash class) is caught in minutes, logged,
+        # and never reaches the full train. Runs after the pilot because the
+        # pilot is the cheap CPU-side contract check; smoke gates the GPU run.
+        drv = _driver()
+        smoke = drv.smoke_config(full_config)
+        drv.apply_patches(fork, smoke)
+        smoke_rc = run_train(fork, smoke, log_name="train_smoke.log")
+        if smoke_rc != 0:
+            mark("train_smoke_failed", returncode=smoke_rc)
+            return smoke_rc
+        mark("train_smoke_done")
+        drv.apply_patches(fork, full_config)
+        train_rc = run_train(fork, full_config)
+        last = WORKING / "exp" / EXP_NAME / "last.ckpt"
+        if train_rc != 0 and last.is_file():
+            mark("train_non_zero_with_ckpt", returncode=train_rc, last=str(last))
+            train_rc = 0
         if train_rc != 0:
             mark("train_failed", returncode=train_rc)
             return train_rc

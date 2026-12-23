@@ -17,11 +17,12 @@ Credentials live in the repo-root `.env`. Never print them, never commit them, n
 ## Layout
 
 - `kaggle/gpu-probe/`: inventory kernel (platform, nvidia-smi, torch, fp16 vs bf16 GEMM on VSR-ish shapes).
-- `kaggle/vsr-train/`: training kernel skeleton (uv/py3.11 bootstrap, `/kaggle/input/comilla-vsr/` contract, `train.py` invocation stub, measured pilot, export to `/kaggle/working/`, HF push helper that dry-runs unless creds and `--push`).
+- `vsr_train/driver.py`: unified configurable train driver for the pinned auto_avsr recipe (M3.4e). One `TrainConfig` renders the clone patches and the `train.py` argv; `run()` tees output to a log file. Both venues delegate to it.
+- `kaggle/vsr-train/`: training kernel skeleton (uv/py3.11 bootstrap, `/kaggle/input/comilla-vsr/` contract, `train.py` invocation via `vsr_train.driver` with a T4 config, venue smoke stage with batch limits, measured pilot, export to `/kaggle/working/`, HF push helper that dry-runs unless creds and `--push`).
 - `hf_jobs/submit.py`: prints `hf jobs run` with flavor, timeout, cost ceiling and artifact dir.
 - `hf_push.py`: shared push planner. Dry-run by default; upload refused in this milestone even if a token is present.
 - `training-pilot.md`: the measured-pilot contract (exit codes, dtype policy, GPU assertion, artifact layout).
-- `mps/train_local.py`: local Apple-Silicon training path for the pinned auto_avsr recipe (M3.4c). Applies `MPS_PATCHES` to the clone, installs our SPM via the kernel's `install_shipped` path, runs one bounded `train.py` epoch with per-step loss and MPS-memory metrics. Proof-scale only; Kaggle remains the venue.
+- `mps/train_local.py`: local Apple-Silicon training path for the pinned auto_avsr recipe (M3.4c). Thin wrapper over `vsr_train.driver` with an MPS `TrainConfig` (bf16-mixed or fp32, CSVLogger, torchcodec decode, per-step MPS-memory metrics), installs our SPM via the kernel's `install_shipped` path, runs one bounded `train.py` epoch. Proof-scale only; Kaggle remains the venue.
 
 The Python entry the venues actually run is `python -m training.pilot` in the repo root.
 

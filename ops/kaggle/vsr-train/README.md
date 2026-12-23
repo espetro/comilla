@@ -13,7 +13,8 @@ Pin: `mpc001/auto_avsr@182b62837773ab01052d4ac21ef1d2203ea7d267` (Apache-2.0). R
 1. Bind a writable `data_root` (copied labels, symlinked media) because `/kaggle/input` is read-only.
 1. Tokenizer step (see below). Refuse the LRS3 `unigram5000` that ships in the clone.
 1. `python -m training.pilot --steps 100 --kill-resume-drill` against that tree.
-1. `python train.py` at 1 epoch, 1 GPU, `max-frames` at least 400, `lr=0.0002`, no pretrained weights.
+1. Venue smoke: the same `ops/vsr_train/driver.py` config with `limit_train_batches=4` / `limit_val_batches=2`, 1 epoch, logged to `train_smoke.log`. A non-zero exit marks `train_smoke_failed` and the full train never runs.
+1. `python train.py` at 1 epoch, 1 GPU, `max-frames` at least 400, `lr=0.0002`, no pretrained weights, logged to `train.log`.
 1. Copy pilot artifacts plus `last.ckpt` / `train-exp/` to `/kaggle/working`.
 1. Print the HF upload command. Do not run it.
 
@@ -40,9 +41,9 @@ A 500-piece vocab is the pilot default because accepted text is still small. M3.
 
 No YAML. Everything is argparse. Required: `--exp-dir`, `--exp-name`, `--modality`, `--root-dir`, `--train-file`, `--num-nodes`. Label files are filenames under `{root-dir}/labels/`. Video rows are `dataset,rel_path,input_length,token_id_str`. `rel_path` is relative to `{root-dir}/{dataset}/`. Stored crops are 96x96; the loader takes 88x88.
 
-Pilot flags this kernel passes: `--modality video --num-nodes 1 --gpus 1 --max-epochs 1 --warmup-epochs 1 --max-frames 400 --train-num-buckets 8 --lr 0.0002`. From-scratch subset training in the upstream README uses `lr=0.0002`. There is no `--precision` and no architecture-size flag; the model is the 12-block 768-wide Conformer (~250M).
+Pilot flags this kernel passes: `--modality video --num-nodes 1 --gpus 1 --max-epochs 1 --warmup-epochs 0 --max-frames 400 --train-num-buckets 8 --lr 0.0002` (`warmup=0` because `WarmupCosineScheduler` divides by `max_epochs - warmup_epochs`). From-scratch subset training in the upstream README uses `lr=0.0002`. There is no `--precision` and no architecture-size flag; the model is the 12-block 768-wide Conformer (~250M).
 
-Gaps the CLI cannot express, patched in the clone after checkout:
+Gaps the CLI cannot express are patched in the clone after checkout by `ops/vsr_train/driver.py` from a `TrainConfig` (the same driver `ops/mps/train_local.py` uses; only the config values differ per venue):
 
 - `os.environ["SLURM_JOB_ID"]` (set default `"0"`).
 - `WandbLogger` imported and passed to `Trainer` (drop it, `logger=False`).
