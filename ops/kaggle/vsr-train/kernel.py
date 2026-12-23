@@ -613,7 +613,10 @@ def run_train(fork: Path, argv: list[str]) -> int:
     env["WANDB_SILENT"] = "true"
     cmd = [argv[0], str(fork / "train.py"), *argv[2:]]
     mark("train_cmd", cmd=cmd, cwd=str(fork))
-    result = subprocess.run(cmd, cwd=fork, env=env)
+    log_path = WORKING / "train.log"
+    with open(log_path, "w") as log:
+        result = subprocess.run(cmd, cwd=fork, env=env, stdout=log, stderr=subprocess.STDOUT)
+    mark("train_log", path=str(log_path), tail=(log_path.read_text(errors="replace")[-2000:] if log_path.is_file() else ""))
     last = WORKING / "exp" / EXP_NAME / "last.ckpt"
     if result.returncode != 0 and last.is_file():
         mark("train_non_zero_with_ckpt", returncode=result.returncode, last=str(last))
