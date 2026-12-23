@@ -483,7 +483,7 @@ def bootstrap_env(comilla: Path) -> tuple[Path, Path]:
     mark("bootstrap", uv=bool(uv), python=python)
     if uv:
         subprocess.run(
-            [uv, "pip", "install", "--python", "3.11", *AUTO_AVSR_DEPS],
+            [uv, "pip", "install", "--python", sys.executable, *AUTO_AVSR_DEPS],
             check=False,
         )
     else:
@@ -634,6 +634,23 @@ def main(argv: list[str] | None = None) -> int:
         check_gpu()
         fork, comilla = bootstrap_env(comilla)
         if not data_root.is_dir():
+            mark("data_missing_try_download", path=str(data_root))
+            dl = WORKING / "dataset_dl"
+            dl.mkdir(parents=True, exist_ok=True)
+            r = subprocess.run(
+                ["kaggle", "datasets", "download", "-d", "joqsocjoq/comilla-vsr",
+                 "-p", str(dl), "--unzip"],
+                capture_output=True, text=True)
+            mark("dataset_download", rc=r.returncode,
+                 stderr=(r.stderr or "")[-500:], stdout=(r.stdout or "")[-500:])
+            if r.returncode == 0:
+                if (dl / "labels").is_dir():
+                    data_root = dl
+                else:
+                    nested = [p for p in dl.iterdir() if (p / "labels").is_dir()]
+                    if nested:
+                        data_root = nested[0]
+        if not data_root.is_dir() or not (data_root / "labels").is_dir():
             mark("data_missing", path=str(data_root))
             raise SystemExit(f"data contract: {data_root} is missing; attach dataset comilla-vsr")
         applied = apply_venue_patches(fork)
