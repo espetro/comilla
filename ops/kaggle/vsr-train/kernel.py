@@ -662,14 +662,17 @@ def main(argv: list[str] | None = None) -> int:
         mark("tokenizer_done", action=tok["action"], rewritten_rows=tok.get("rewritten_rows"))
         plan = build_plan(args, train_root, comilla)
         plan["train_root"] = str(train_root)
+        train_labels = discover_label_files(train_root)
         plan["train_argv"] = train_argv(
             sys.executable,
             train_root,
             WORKING / "exp",
-            discover_label_files(train_root),
-            longest_clip_frames(train_root, discover_label_files(train_root).get("train")),
+            train_labels,
+            longest_clip_frames(train_root, train_labels.get("train")),
         )
         pilot_cmd = plan["pilot"] + ["--data-root", str(train_root)]
+        if train_labels.get("train"):
+            pilot_cmd += ["--label-name", train_labels["train"]]
     else:
         pilot_cmd = plan["pilot"] + ["--allow-cpu", "--synthetic-data", "--steps", "8"]
 
