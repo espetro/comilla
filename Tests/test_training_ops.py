@@ -352,10 +352,17 @@ class VsrTrainRecipeTests(unittest.TestCase):
                 "    ):\n"
                 "        pass\n"
             )
+            (fork / "datamodule" / "av_dataset.py").write_text(
+                "import torchvision\n"
+                "def load_video(path):\n"
+                '    vid = torchvision.io.read_video(path, pts_unit="sec", output_format="THWC")[0]\n'
+                "    vid = vid.permute((0, 3, 1, 2))\n"
+                "    return vid\n"
+            )
             applied = self.kernel.apply_venue_patches(fork)
             # save_top_k=10 and sync_batchnorm=True already match the T4 config,
             # so the driver skips them as no-ops.
-            self.assertEqual(len(applied), 8)
+            self.assertEqual(len(applied), 9)
             text = (fork / "train.py").read_text()
             self.assertNotIn("WandbLogger", text)
             self.assertIn('accelerator="gpu"', text)

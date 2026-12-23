@@ -60,6 +60,9 @@ AUTO_AVSR_DEPS = [
     "sentencepiece",
     "av",
     "huggingface_hub",
+    # torchvision >= 0.29 removed io.read_video; the driver's torchcodec
+    # decoder patch is the only video path that works on current deps.
+    "torchcodec",
 ]
 
 # The venue patch table and argv builder live in ops/vsr_train/driver.py, the
@@ -115,6 +118,7 @@ def venue_config(data_root: Path, exp_dir: Path, labels: dict, max_frames: int, 
         test_file=labels.get("test"),
         logger="none",
         sync_batchnorm=True,
+        video_decoder="torchcodec",
         env={"SLURM_JOB_ID": "0", "WANDB_MODE": "disabled", "WANDB_SILENT": "true"},
     )
     return drv.smoke_config(config) if smoke else config
