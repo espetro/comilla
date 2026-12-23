@@ -94,6 +94,12 @@ VENUE_PATCHES = (
         "ensemble optional under 10 epochs",
     ),
     (
+        "cosine.py",
+        "super().__init__(optimizer, last_epoch=last_epoch, verbose=verbose)",
+        "super().__init__(optimizer, last_epoch=last_epoch)",
+        "drop removed verbose kwarg for torch>=2.6",
+    ),
+    (
         "datamodule/data_module.py",
         "        num_workers=10,\n",
         "        num_workers=2,\n",
