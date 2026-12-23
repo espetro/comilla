@@ -248,8 +248,10 @@ class KernelTests(unittest.TestCase):
         self.assertIn("T4 16 GB", plan["kaggle_submission"]["only_a_real_kaggle_run_can_verify"][0])
         source = (ROOT / "ops/kaggle/vsr-train/kernel.py").read_text()
         self.assertNotIn("kernels.push", source)
-        self.assertNotIn('["kaggle"', source)
-        self.assertNotIn("'kaggle'", source)
+        self.assertNotIn('"kernels", "push"', source)
+        # the only kaggle CLI call allowed is the dataset download fallback
+        self.assertEqual(source.count('["kaggle"'), 1)
+        self.assertIn('"datasets", "download"', source)
 
 
 class VsrTrainRecipeTests(unittest.TestCase):
@@ -318,13 +320,30 @@ class VsrTrainRecipeTests(unittest.TestCase):
             fork = Path(tmp)
             (fork / "datamodule").mkdir()
             (fork / "train.py").write_text(
+                "import os\n"
                 "from pytorch_lightning.loggers import WandbLogger\n"
                 "def get_trainer(args):\n"
-                '        logger=WandbLogger(name=args.exp_name, project="auto_avsr_lipreader", group=args.group_name),\n'
+                "    return Trainer(\n"
+                "        sync_batchnorm=True,\n"
+                "        num_nodes=args.num_nodes,\n"
+                "        devices=args.gpus,\n"
+                '        accelerator="gpu",\n'
+                "        strategy=DDPStrategy(find_unused_parameters=False),\n"
+                "        logger=WandbLogger(name=args.exp_name, project=\"auto_avsr_lipreader\", group=args.group_name),\n"
                 "        gradient_clip_val=10.0,\n"
+                "    )\n"
+                "def cli_main():\n"
+                "    checkpoint = ModelCheckpoint(\n"
+                "        save_top_k=10,\n"
+                "    )\n"
                 '    args.slurm_job_id = os.environ["SLURM_JOB_ID"]\n'
                 "    trainer.fit(model=modelmodule, datamodule=datamodule, ckpt_path=args.ckpt_path)\n"
                 "    ensemble(args)\n"
+            )
+            (fork / "cosine.py").write_text(
+                "class WarmupCosineScheduler:\n"
+                "    def __init__(self, optimizer, verbose=False):\n"
+                "        super().__init__(optimizer, last_epoch=last_epoch, verbose=verbose)\n"
             )
             (fork / "datamodule" / "data_module.py").write_text(
                 "class DataModule:\n"
@@ -334,11 +353,16 @@ class VsrTrainRecipeTests(unittest.TestCase):
                 "        pass\n"
             )
             applied = self.kernel.apply_venue_patches(fork)
-            self.assertEqual(len(applied), 5)
+            # save_top_k=10 and sync_batchnorm=True already match the T4 config,
+            # so the driver skips them as no-ops.
+            self.assertEqual(len(applied), 8)
             text = (fork / "train.py").read_text()
             self.assertNotIn("WandbLogger", text)
+            self.assertIn('accelerator="gpu"', text)
             self.assertIn('precision="16-mixed"', text)
             self.assertIn("ensemble skipped", text)
+            data_module = (fork / "datamodule" / "data_module.py").read_text()
+            self.assertIn("num_workers=2,", data_module)
 
     def test_bind_data_root_copies_labels_and_links_datasets(self):
         with tempfile.TemporaryDirectory() as tmp:
