@@ -141,6 +141,12 @@ MPS_PATCHES = (
         "        num_workers={workers},\n",
         "dataloader workers for local decode",
     ),
+    (
+        "train.py",
+        "        save_top_k=10,\n",
+        "        save_top_k={top_k},\n",
+        "checkpoint top-k for local disk budget",
+    ),
 )
 
 
@@ -156,7 +162,7 @@ def verify_pin(fork: Path) -> str:
     return head
 
 
-def apply_mps_patches(fork: Path, precision: str, workers: int) -> list[str]:
+def apply_mps_patches(fork: Path, precision: str, workers: int, top_k: int) -> list[str]:
     precision_line = '        precision="bf16-mixed",\n' if precision == "bf16-mixed" else ""
     applied: list[str] = []
     for rel, old, new, name in MPS_PATCHES:
@@ -169,6 +175,18 @@ def apply_mps_patches(fork: Path, precision: str, workers: int) -> list[str]:
 
             pattern = re.compile(r"num_workers=\d+,")
             rendered = f"num_workers={workers},"
+            if pattern.search(text):
+                text = pattern.sub(rendered, text, count=1)
+                path.write_text(text, encoding="utf-8")
+                applied.append(name)
+            continue
+        if name == "checkpoint top-k for local disk budget":
+            # save_top_k is a literal default; rewrite it like num_workers so
+            # repeated runs with different --save-top-k stay idempotent.
+            import re
+
+            pattern = re.compile(r"save_top_k=\d+,")
+            rendered = f"save_top_k={top_k},"
             if pattern.search(text):
                 text = pattern.sub(rendered, text, count=1)
                 path.write_text(text, encoding="utf-8")
@@ -253,6 +271,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="dataloader workers; 0 required on macOS (spawn cannot pickle the lambda transforms)",
     )
+    parser.add_argument(
+        "--save-top-k",
+        type=int,
+        default=10,
+        help="ModelCheckpoint save_top_k; lower it on small external volumes (~2.9 GB per .ckpt)",
+    )
     parser.add_argument("--python", default=None, help="interpreter with the deps installed")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
@@ -304,6 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         "exp_dir": str(args.exp_dir),
         "precision": args.precision,
         "workers": args.workers,
+        "save_top_k": args.save_top_k,
         "max_epochs": args.max_epochs,
         "max_frames": args.max_frames,
         "train_num_buckets": args.train_num_buckets,
@@ -326,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     pin = verify_pin(fork)
     plan["pin"] = pin
 
-    applied = apply_mps_patches(fork, args.precision, args.workers)
+    applied = apply_mps_patches(fork, args.precision, args.workers, args.save_top_k)
     plan["mps_patches"] = applied
     print("MPS-PATCHES " + json.dumps(applied), flush=True)
 
