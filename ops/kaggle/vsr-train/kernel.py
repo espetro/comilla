@@ -275,7 +275,9 @@ def train_argv(
         "--max-epochs",
         str(PILOT_MAX_EPOCHS),
         "--warmup-epochs",
-        str(PILOT_MAX_EPOCHS),
+        # warmup == max_epochs makes decay_steps 0 in WarmupCosineScheduler
+        # (cosine.py) — a div-by-zero the M3.4c MPS run caught. 0 disables it.
+        "0",
         "--max-frames",
         str(max_frames),
         "--train-num-buckets",
