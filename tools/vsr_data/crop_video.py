@@ -55,6 +55,10 @@ class Skip(Exception):
     """This clip cannot be used. The message says why."""
 
 
+class NoAudio(OSError):
+    """The source has no audio stream, or the wanted span has no samples."""
+
+
 def atomic_jsonl(path: Path, rows: list[dict]) -> None:
     """Replace a generated JSONL without leaving a half-written batch behind."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -263,7 +267,8 @@ def frames(path: Path):
         capture.release()
 
 
-def crop_clip(path: Path, landmarks, min_coverage: float, max_frames: int) -> tuple[np.ndarray, float]:
+def crop_clip(path: Path, landmarks, min_coverage: float, max_frames: int) -> tuple[np.ndarray, float, float]:
+    """Returns (96x96 crops at 25 fps, face coverage, seconds of the first crop's frame)."""
     import cv2
 
     if not path.is_file():
@@ -282,7 +287,17 @@ def crop_clip(path: Path, landmarks, min_coverage: float, max_frames: int) -> tu
     out = resample(crops)
     if len(out) > max_frames:
         raise Skip(f"{len(out)} frames at 25 fps, more than {max_frames}; split the clip")
-    return np.stack(out), coverage
+    return np.stack(out), coverage, crops[0][0]
+
+
+def first_face_time(path: Path, landmarks) -> float:
+    """Timestamp of the first frame crop_clip keeps, where its output starts."""
+    import cv2
+
+    for time, bgr in frames(path):
+        if landmarks(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)) is not None:
+            return time
+    raise Skip("no usable face")
 
 
 def write_video(path: Path, crops: np.ndarray) -> None:
@@ -292,6 +307,39 @@ def write_video(path: Path, crops: np.ndarray) -> None:
                     "-s", f"{crops.shape[2]}x{crops.shape[1]}", "-r", "25", "-i", "-",
                     "-c:v", "libx264", "-qp", "0", "-pix_fmt", "gray", str(path)],
                    input=crops.tobytes(), check=True)
+
+
+def write_audio(source: Path, out: Path, start: float, seconds: float | None) -> None:
+    """16 kHz mono PCM wav aligned to the crop's first frame, beside its mp4.
+
+    `seconds=None` runs to the end of the source. Raises NoAudio when the
+    section has no audio stream or the span decodes to nothing, and
+    CalledProcessError on other ffmpeg failures.
+    """
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                            "-show_entries", "stream=codec_type", "-of", "csv=p=0",
+                            str(source)], capture_output=True, text=True)
+    if "audio" not in probe.stdout:
+        raise NoAudio(f"{source}: no audio stream")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.stem}.{os.getpid()}.tmp.wav")  # ffmpeg picks the muxer by suffix
+    command = ["ffmpeg", "-loglevel", "error", "-y", "-i", str(source),
+               "-ss", f"{start:.3f}", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]
+    if seconds is not None:
+        command += ["-t", f"{seconds:.3f}"]
+    try:
+        subprocess.run(command + [str(tmp)], check=True)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", str(tmp)], capture_output=True, text=True)
+        try:
+            duration = float(probe.stdout.strip())
+        except ValueError:
+            duration = 0.0
+        if probe.returncode or duration <= 0:
+            raise NoAudio(f"{source}: no audio samples at {start:.3f}s")
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class Tokenizer:
@@ -339,20 +387,27 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
             if not text:
                 raise Skip("transcript has no words")
             source = manifest.parent / row["video_path"]  # absolute paths stay absolute
-            crops, coverage = crop_clip(source, landmarks, min_coverage, max_frames)
+            crops, coverage, start = crop_clip(source, landmarks, min_coverage, max_frames)
         except Skip as reason:
             skipped.append({"clip_id": row["clip_id"], "video_path": row["video_path"], "reason": str(reason)})
             print(f"skip {row['clip_id']}: {reason}", file=sys.stderr)
             atomic_jsonl(out / "skipped.jsonl", skipped)
             continue
-        write_video(out / dataset / relative, crops)
+        video = out / dataset / relative
+        write_video(video, crops)
+        audio = "wav"
+        try:
+            write_audio(source, video.with_suffix(".wav"), start, len(crops) / 25)
+        except (subprocess.CalledProcessError, OSError) as reason:
+            audio = "none"
+            print(f"warning {row['clip_id']}: no audio track ({reason})", file=sys.stderr)
         text_path = out / dataset / f"{dataset}_text" / f"{row['clip_id']}.txt"
         text_path.parent.mkdir(parents=True, exist_ok=True)
         text_path.write_text(text, encoding="utf-8")
         if tokenizer:
             labels.setdefault(row["split"], []).append(f"{dataset},{relative},{len(crops)},{tokenizer(text)}")
         accepted = {**row, "crop_path": f"{dataset}/{relative}", "text": text,
-                    "frames": len(crops), "face_coverage": round(coverage, 4)}
+                    "frames": len(crops), "face_coverage": round(coverage, 4), "audio": audio}
         done.append(accepted)
         seen[key] = accepted
         # A timeout loses at most the current clip, not the preceding batch.

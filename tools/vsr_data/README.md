@@ -40,11 +40,14 @@ The gate trusts the `provenance_id` you write. It cannot tell whether a file rea
 ```
 OUT_DIR/
   <dataset>/<dataset>_video/<clip_id>.mp4   96x96 grayscale, 25 fps, lossless H.264
+  <dataset>/<dataset>_video/<clip_id>.wav   16 kHz mono PCM, aligned to the first crop frame
   <dataset>/<dataset>_text/<clip_id>.txt    normalised transcript
   labels/<split>.csv                        dataset,<dataset>_video/<clip_id>.mp4,frames,token ids
-  manifest.jsonl                            input fields plus crop_path, text, frames, face_coverage
+  manifest.jsonl                            input fields plus crop_path, text, frames, face_coverage, audio
   skipped.jsonl                             clip_id, video_path, reason
 ```
+
+Every accepted clip also gets a same-stem `.wav` next to its `.mp4`, extracted before the source section can be deleted: 16 kHz mono `pcm_s16le` starting at the first cropped frame and spanning `frames`/25 s, the layout `ops/vsr_train/ssl_prepare.py` and auto_avsr's `load_audio` read. A section with no audio stream keeps its crop and is marked `"audio": "none"` in `manifest.jsonl` instead of failing the clip. `backfill_audio.py` writes the same wavs for sections that still exist under a fetch work dir after the fact.
 
 `<dataset>` is a slug of `provenance_id`, so each source stays separable. `OUT_DIR` must be empty. Keep it out of git.
 

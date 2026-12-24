@@ -27,6 +27,7 @@ import sentencepiece
 sys.path.insert(0, str(Path(__file__).parent))
 import asr_validate as av
 import archive_fetch as af
+import backfill_audio as ba
 import bulk_wave as bw
 import candidate_filter as cf
 import crop_video as cv
@@ -148,6 +149,9 @@ class Converter(unittest.TestCase):
         cls.register = cls.folder / "register.md"
         cls.register.write_text(REGISTER)
         encode(cls.folder / "face.mp4", [drawn_face(i % 5, 4 + i % 7) for i in range(30)], 30)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(cls.folder / "face.mp4"),
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-shortest",
+                        "-c:v", "copy", "-c:a", "aac", str(cls.folder / "face_audio.mp4")], check=True)
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25",
                         "-t", "1", "-pix_fmt", "yuv420p", str(cls.folder / "noface.mp4")], check=True)
         cls.landmarks = cv.Landmarks(cv.model_path(Path.home() / ".cache" / "comilla"))
@@ -186,6 +190,28 @@ class Converter(unittest.TestCase):
         self.assertEqual((dataset, path, length), ("fixture", "fixture_video/good.mp4", "25"))
         self.assertTrue(all(i.isdigit() for i in ids.split()))
         self.assertIn("one face", json.loads((out / "skipped.jsonl").read_text())["reason"])
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual(rows[0]["audio"], "none")  # face.mp4 has no audio stream
+        self.assertFalse((out / "fixture/fixture_video/good.wav").exists())
+
+    def test_audio_track_is_kept_as_same_stem_wav(self):
+        manifest = self.manifest("audio.jsonl", {"clip_id": "talk", "video_path": "face_audio.mp4"})
+        out = self.folder / "out-audio"
+        self.assertEqual(cv.convert(manifest, out, landmarks=self.landmarks, register=self.register),
+                         (1, 0))
+        wav = out / "fixture/fixture_video/talk.wav"
+        self.assertTrue(wav.is_file())
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                                "-show_entries", "stream=sample_rate,channels",
+                                "-of", "csv=p=0", str(wav)], capture_output=True, text=True,
+                               check=True).stdout.strip()
+        self.assertEqual(probe.split(","), ["16000", "1"])
+        duration = float(subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(wav)], capture_output=True, text=True, check=True).stdout)
+        self.assertAlmostEqual(duration, 25 / 25, delta=0.1)  # 25 frames at 25 fps
+        row = json.loads((out / "manifest.jsonl").read_text())
+        self.assertEqual(row["audio"], "wav")
 
     def test_lossless_round_trip(self):
         crops = np.random.default_rng(3).integers(0, 256, (5, 96, 96)).astype(np.uint8)
@@ -224,6 +250,86 @@ class Converter(unittest.TestCase):
         for name in ("GRID", "AMI Meeting Corpus", "Lombard GRID", "DeepLips"):
             self.assertTrue(statuses[name].startswith("accepted"), name)
         self.assertEqual(statuses[export_history.PROVENANCE_ID], "candidate")
+
+
+class BackfillAudio(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = Path(tempfile.mkdtemp())
+        cls.landmarks = cv.Landmarks(cv.model_path(Path.home() / ".cache" / "comilla"))
+        encode(cls.folder / "face_audio.mp4",
+               [drawn_face(i % 5, 4 + i % 7) for i in range(30)], 30)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(cls.folder / "face_audio.mp4"),
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-shortest",
+                        "-c:v", "copy", "-c:a", "aac", str(cls.folder / "section.mp4")], check=True)
+        encode(cls.folder / "face_only.mp4",
+               [drawn_face(i % 5, 4 + i % 7) for i in range(30)], 30)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.folder)
+
+    def pair(self, name: str, work_rows: list[dict], accepted: list[dict]):
+        work, batch = self.folder / f"{name}-work", self.folder / f"{name}-batch"
+        (work / "videos").mkdir(parents=True)
+        (work / "videos" / "section.mp4").write_bytes((self.folder / "section.mp4").read_bytes())
+        (work / "videos" / "face_only.mp4").write_bytes((self.folder / "face_only.mp4").read_bytes())
+        (work / "manifest.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in work_rows))
+        if accepted is not None:
+            batch.mkdir(parents=True, exist_ok=True)
+            (batch / "manifest.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in accepted))
+        return work, batch
+
+    @staticmethod
+    def work_row(clip_id: str, video: str = "videos/section.mp4") -> dict:
+        return {"clip_id": clip_id, "video_path": video, "transcript": "hello there",
+                "language": "en", "speaker_id": "s1", "license": "self-generated",
+                "provenance_id": "Fixture", "split": "train"}
+
+    def test_pending_section_gets_speculative_wav(self):
+        work, batch = self.pair("pend", [self.work_row("pend-1")], [])
+        report: list[dict] = []
+        counts = ba.backfill_pair(work, batch, self.landmarks, report)
+        self.assertEqual(counts["pending"], 1)
+        wav = batch / "fixture/fixture_video/pend-1.wav"
+        self.assertTrue(wav.is_file())
+        self.assertEqual(report[0]["status"], "written")
+        # Rerun is a no-op.
+        counts = ba.backfill_pair(work, batch, self.landmarks, [])
+        self.assertEqual(counts["present"], 1)
+
+    def test_accepted_crop_gets_exact_length_wav(self):
+        work, batch = self.pair(
+            "acc",
+            [self.work_row("acc-1"), self.work_row("mute-1", "videos/face_only.mp4")],
+            [{"clip_id": "acc-1", "crop_path": "fixture/fixture_video/acc-1.mp4", "frames": 25},
+             {"clip_id": "mute-1", "crop_path": "fixture/fixture_video/mute-1.mp4", "frames": 25}])
+        crops = batch / "fixture/fixture_video"
+        crops.mkdir(parents=True)
+        for clip in ("acc-1", "mute-1"):
+            cv.write_video(crops / f"{clip}.mp4",
+                           np.zeros((25, 96, 96), np.uint8))
+        report: list[dict] = []
+        counts = ba.backfill_pair(work, batch, self.landmarks, report)
+        self.assertEqual(counts["accepted"], 1)
+        self.assertEqual(counts["no_audio"], 1)
+        duration = float(subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(crops / "acc-1.wav")],
+            capture_output=True, text=True, check=True).stdout)
+        self.assertAlmostEqual(duration, 1.0, delta=0.1)
+        self.assertFalse((crops / "mute-1.wav").exists())
+
+    def test_no_face_section_is_marked_not_fatal(self):
+        work, batch = self.pair("noface", [self.work_row("nf-1", "videos/missing.mp4")], [])
+        (work / "videos" / "missing.mp4").write_bytes(b"")  # unreadable: Skip, not crash
+        report: list[dict] = []
+        counts = ba.backfill_pair(work, batch, self.landmarks, report)
+        # An empty file fails inside frames(); either way it is counted, not raised.
+        self.assertIn(counts["no_face"] + counts["error"], (1,))
+        self.assertEqual(len(report), 1)
 
 
 class YoutubeFetch(unittest.TestCase):
