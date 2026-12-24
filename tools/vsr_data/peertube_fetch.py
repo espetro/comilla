@@ -265,10 +265,23 @@ def fetch_video(video: dict, detail: dict, instance: str, work: Path, args) -> d
     video_dir.mkdir(parents=True, exist_ok=True)
     name = f"{speaker}-{uuid}.mp4"
     dest = video_dir / name
-    try:
-        written = download(str(chosen["fileUrl"]), dest)
-    except Exception as exc:  # noqa: BLE001
-        report.update(status="failed", reason=f"download: {exc}"[:200])
+    # fileUrl is the direct media URL; on federated items it can 404, so fall back
+    # to the instance's own download endpoint before giving up.
+    urls = [str(chosen["fileUrl"])]
+    if chosen.get("fileDownloadUrl"):
+        urls.append(str(chosen["fileDownloadUrl"]))
+    written = 0
+    last_error: Exception | None = None
+    for url in urls:
+        try:
+            written = download(url, dest)
+            break
+        except Exception as exc:  # noqa: BLE001 - try the next mirror
+            last_error = exc
+            dest.unlink(missing_ok=True)
+    if not written:
+        report.update(status="failed",
+                      reason=f"download: {last_error}"[:200])
         return report
     res = chosen.get("resolution") or {}
     report.update(status="done", bytes=written, file_mb=round(written / 2**20, 1),
