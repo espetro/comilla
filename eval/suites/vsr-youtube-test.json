@@ -1,0 +1,24 @@
+{
+  "id": "vsr-youtube-test",
+  "title": "YouTube-Commons held-out test split vs the scratch comilla checkpoint",
+  "kind": "research-reference",
+  "provenance": {
+    "status": "accepted",
+    "register": "docs/provenance-register.md (YouTube-Commons crops are accepted Track B data)"
+  },
+  "lang": "en",
+  "metric": "wer",
+  "clips_dir": "../datasets/vsr-youtube-test/clips",
+  "references": "../datasets/vsr-youtube-test/references.jsonl",
+  "backend": {
+    "kind": "command",
+    "command": ["python3", "eval/backends/onnx.py"],
+    "args": ["{clip}"],
+    "env": {
+      "COMILLA_EVAL_MODEL_PATH": "../datasets/vsr-youtube-test/models/encoder_ctc.int8.onnx",
+      "COMILLA_EVAL_DECODE_MODE": "beam"
+    }
+  },
+  "thresholds": {},
+  "notes": "Five held-out 16 s YouTube-Commons test clips (the clips the scratch training run never saw), centre-cropped to the 88x88 on-device contract. The model is the comilla-trained auto_avsr checkpoint converted through ops/onnx, not the published research-only weights, so this number measures the Track B pipeline end to end. It is informational: the corpus is far smaller than what scratch VSR needs, so a high WER is expected and recorded, not gated."
+}

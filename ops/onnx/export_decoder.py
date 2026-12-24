@@ -8,7 +8,7 @@ autoregressive step, caches in and out.
     input   tokens       int64    [B, U]         prefix token ids, last row is the new token
     input   memory       float32  [B, T, 768]    encoder output, passed once per utterance
     input   cache_0..5   float32  [B, U - 1, 768] per-layer decoder state, empty on the first step
-    output  logp         float32  [B, 5049]      log-probabilities of the next token
+    output  logp         float32  [B, vocab]    log-probabilities of the next token
     output  new_cache_0..5  float32  [B, U, 768] per-layer decoder state to feed the next step
 
 B, U and T are dynamic. cache_i must always carry exactly one frame fewer than tokens: the
@@ -34,6 +34,11 @@ from common import OUT, load_decoder, load_model, sha256
 
 LAYERS = 6
 DIM = 768
+
+
+def vocab_size() -> int:
+    """The token count of the converted model; a trained checkpoint is not 5049."""
+    return len(json.loads((OUT / "tokens.json").read_text(encoding="utf-8")))
 # (batch, prefix length, memory frames) triples the check runs at: the first decode step,
 # a mid-utterance step and a long one.
 SHAPES = ((1, 1, 73), (4, 17, 73), (40, 50, 151))
@@ -88,7 +93,7 @@ class DecoderStep:
         with torch.no_grad():
             memory = model.encode(video).repeat(batch, 1, 1)
         tokens = torch.from_numpy(
-            np.random.default_rng(seed + 1).integers(1, 5048, (batch, prefix))
+            np.random.default_rng(seed + 1).integers(1, vocab_size() - 1, (batch, prefix))
         ).to(torch.int64)
         caches = [torch.zeros(batch, 0, DIM) for _ in range(LAYERS)]
         with torch.no_grad():
@@ -108,7 +113,7 @@ class DecoderStep:
             np.random.default_rng(seed).standard_normal((batch, frames, DIM), dtype=np.float32)
         )
         tokens = torch.from_numpy(
-            np.random.default_rng(seed + 1).integers(1, 5048, (batch, prefix))
+            np.random.default_rng(seed + 1).integers(1, vocab_size() - 1, (batch, prefix))
         ).to(torch.int64)
         caches = [
             torch.from_numpy(

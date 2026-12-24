@@ -103,5 +103,29 @@ class TestLightningCheckpoint(unittest.TestCase):
             self.assertIn("ctc.ctc_lo.weight", state)
 
 
+@unittest.skipUnless(HAVE_TORCH, "torch is not installed")
+class TestVocabulary(unittest.TestCase):
+    def test_vocab_size_comes_from_the_ctc_head(self):
+        state = {"ctc.ctc_lo.weight": torch.zeros(244, 768)}
+        self.assertEqual(convert.vocab_size(state), 244)
+
+    def test_vocab_size_refuses_a_checkpoint_without_a_ctc_head(self):
+        with self.assertRaises(SystemExit):
+            convert.vocab_size({"encoder.weight": torch.zeros(1)})
+
+    def test_token_table_matches_the_checkpoint_vocabulary(self):
+        units = "\n".join(f"piece{i} {i + 2}" for i in range(242)) + "\n"
+        tokens = convert.token_table(units, 244)
+        self.assertEqual(len(tokens), 244)
+        self.assertEqual(tokens[0], "<blank>")
+        self.assertEqual(tokens[-1], "<eos>")
+        self.assertEqual(tokens[1], "piece0")
+
+    def test_token_table_refuses_a_mismatched_units_file(self):
+        units = "\n".join(f"piece{i} {i + 2}" for i in range(500)) + "\n"
+        with self.assertRaises(SystemExit):
+            convert.token_table(units, 244)
+
+
 if __name__ == "__main__":
     unittest.main()

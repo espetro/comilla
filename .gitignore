@@ -25,3 +25,8 @@ eval/datasets/ablate-mp-shifty/clips/
 eval/datasets/ablate-mp-shifty/models/
 eval/datasets/ablate-mp-shifty-up/clips/
 eval/datasets/ablate-mp-shifty-up/models/
+
+# machine-local cargo config (external SSD target dir)
+.cargo/
+eval/datasets/vsr-youtube-test/clips/
+eval/datasets/vsr-youtube-test/models/
