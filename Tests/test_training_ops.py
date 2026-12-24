@@ -322,6 +322,7 @@ class VsrTrainRecipeTests(unittest.TestCase):
             (fork / "train.py").write_text(
                 "import os\n"
                 "from pytorch_lightning.loggers import WandbLogger\n"
+                "from datamodule.data_module import DataModule\n"
                 "def get_trainer(args):\n"
                 "    return Trainer(\n"
                 "        sync_batchnorm=True,\n"
@@ -332,6 +333,8 @@ class VsrTrainRecipeTests(unittest.TestCase):
                 "        logger=WandbLogger(name=args.exp_name, project=\"auto_avsr_lipreader\", group=args.group_name),\n"
                 "        gradient_clip_val=10.0,\n"
                 "    )\n"
+                "def get_lightning_module(args):\n"
+                "    from lightning import ModelModule\n"
                 "def cli_main():\n"
                 "    checkpoint = ModelCheckpoint(\n"
                 "        save_last=True,\n"

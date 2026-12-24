@@ -63,6 +63,8 @@ def verify_pin(fork: Path) -> str:
 def mps_config(args: argparse.Namespace, data_root: Path, labels: dict, max_frames: int) -> driver.TrainConfig:
     """The Apple-Silicon TrainConfig; the Kaggle kernel renders the T4 one."""
     return driver.TrainConfig(
+        objective=args.objective,
+        ssl_encoder_blocks=args.ssl_encoder_blocks,
         accelerator="mps",
         precision="bf16-mixed" if args.precision == "bf16-mixed" else None,
         strategy="auto",
@@ -110,6 +112,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--exp-dir", type=Path, default=DEFAULT_EXP_DIR)
     parser.add_argument("--work-dir", type=Path, default=DEFAULT_WORK)
     parser.add_argument("--exp-name", default="vsr-mps-pilot")
+    parser.add_argument(
+        "--objective",
+        choices=driver.OBJECTIVES,
+        default="supervised",
+        help="ssl-raven pretrains on ops/vsr_train/ssl_prepare.py output; no transcripts needed",
+    )
+    parser.add_argument("--ssl-encoder-blocks", type=int, default=12, help="fewer only for mechanics checks")
     parser.add_argument("--max-epochs", type=int, default=1)
     parser.add_argument("--warmup-epochs", type=int, default=1)
     parser.add_argument("--max-frames", type=int, default=400)
@@ -220,7 +229,8 @@ def main(argv: list[str] | None = None) -> int:
     data_root = args.data_root
     python = args.python or sys.executable
 
-    labels = kernel.discover_label_files(data_root)
+    ssl = args.objective != "supervised"
+    labels = {"train": "ssl_train.csv"} if ssl else kernel.discover_label_files(data_root)
     max_frames = kernel.longest_clip_frames(data_root, labels.get("train"))
     max_frames = max(max_frames, args.max_frames)
     config = mps_config(args, data_root, labels, max_frames)
@@ -251,7 +261,9 @@ def main(argv: list[str] | None = None) -> int:
             "qat_include_decoder": config.qat_include_decoder,
         },
         "labels": labels,
-        "tokenizer": kernel.tokenizer_plan(data_root) if data_root.is_dir() else {"action": "missing_data_root"},
+        "objective": config.objective,
+        "tokenizer": {"action": "not_needed"} if ssl
+        else kernel.tokenizer_plan(data_root) if data_root.is_dir() else {"action": "missing_data_root"},
         "train_argv": driver.build_argv(config, python),
         "env": config.env,
     }
@@ -268,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     plan["train_patches"] = applied
     print("MPS-PATCHES " + json.dumps(applied), flush=True)
 
-    tok = kernel.prepare_tokenizer(data_root, fork, args.work_dir / "spm")
+    tok = {"action": "not_needed"} if ssl else kernel.prepare_tokenizer(data_root, fork, args.work_dir / "spm")
     plan["tokenizer"] = {k: v for k, v in tok.items() if k != "note"}
     print("TOKENIZER " + json.dumps(plan["tokenizer"]), flush=True)
 

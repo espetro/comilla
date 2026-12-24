@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,7 @@ def _write_fork(root: Path) -> Path:
     (fork / "datamodule").mkdir(parents=True)
     (fork / "train.py").write_text(
         "import os\n"
+        "from datamodule.data_module import DataModule\n"
         "from pytorch_lightning.loggers import WandbLogger\n"
         "def get_trainer(args):\n"
         "    return Trainer(\n"
@@ -40,6 +42,9 @@ def _write_fork(root: Path) -> Path:
         '        logger=WandbLogger(name=args.exp_name, project="auto_avsr_lipreader", group=args.group_name),\n'
         "        gradient_clip_val=10.0,\n"
         "    )\n"
+        "def get_lightning_module(args):\n"
+        "    from lightning import ModelModule\n"
+        "    return ModelModule(args)\n"
         "def cli_main():\n"
         "    checkpoint = ModelCheckpoint(\n"
         "        save_last=True,\n"
@@ -282,6 +287,32 @@ class DriverArgvTests(unittest.TestCase):
 
 
 class DriverEnvTests(unittest.TestCase):
+    def test_ssl_objective_swaps_modules_and_reverts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fork = _write_fork(Path(tmp))
+            ssl = driver.TrainConfig(objective="ssl-raven", ssl_mask_prob=0.3)
+            driver.apply_patches(fork, ssl)
+            text = (fork / "train.py").read_text(encoding="utf-8")
+            ast.parse(text)
+            self.assertIn("from ssl_runtime import SSLDataModule as DataModule\n", text)
+            self.assertIn("    from ssl_runtime import SSLModule as ModelModule\n", text)
+            ast.parse((fork / driver.SSL_RUNTIME_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(driver.ssl_env(ssl)[driver.SSL_CONFIG_ENV])["mask_prob"], 0.3)
+
+            driver.apply_patches(fork, driver.TrainConfig())
+            text = (fork / "train.py").read_text(encoding="utf-8")
+            self.assertIn("from datamodule.data_module import DataModule\n", text)
+            self.assertIn("    from lightning import ModelModule\n", text)
+            self.assertNotIn("ssl_runtime", text)
+            self.assertEqual(driver.ssl_env(driver.TrainConfig()), {})
+
+    def test_ssl_config_is_validated(self):
+        for bad in ({"objective": "mae"},
+                    {"objective": "ssl-raven", "ssl_mask_prob": 0.0},
+                    {"objective": "ssl-raven", "qat_schedule": "final-fraction"}):
+            with self.assertRaises(ValueError, msg=bad):
+                driver.TrainConfig(**bad)
+
     def test_probe_env_returns_versions_or_errors(self):
         report = driver.probe_env(sys.executable)
         self.assertIn("python", report)
