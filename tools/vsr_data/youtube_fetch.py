@@ -40,6 +40,9 @@ PROVENANCE_ID = "YouTube-Commons"
 DEFAULT_MIN_S = 5.0
 DEFAULT_MAX_S = 14.0
 DEFAULT_LEAD_S = 0.3  # padding around the caption span so words are not clipped
+# A line's last word can run slightly past the next line's start time. Measured on 99 sections:
+# 0 s loses the last word in ASR far more often, 0.05 s recovers most without extra words.
+TAIL_OVERLAP_S = 0.05
 DEFAULT_SLEEP = (4.0, 8.0)  # jittered seconds between yt-dlp invocations
 
 CC_LICENSE = re.compile(r"creative commons", re.IGNORECASE)
@@ -123,7 +126,7 @@ def windows_from_cues(cues: list[Cue], *, min_s: float = DEFAULT_MIN_S,
     """Group cues into continuous-speech spans, then cut each span into sections of at
     most max_s seconds. Returns spans of at least min_s seconds, longest first.
 
-    A window never reaches into speech outside its transcript. Auto captions roll: a cue
+    A window stops at the neighbouring lines (bar TAIL_OVERLAP_S). Auto captions roll: a cue
     stays on screen while the next line is already being spoken, so each cue ends where
     the next one starts. The lead and trailing pad only use the silence between cues,
     which also covers manual captions, whose cues do not overlap."""
@@ -142,7 +145,7 @@ def windows_from_cues(cues: list[Cue], *, min_s: float = DEFAULT_MIN_S,
         if span[0] > 0:
             start = max(start, min(first.start, ordered[span[0] - 1].end))
         if span[-1] + 1 < len(ordered):
-            end = min(end, max(last.end, ordered[span[-1] + 1].start))
+            end = min(end, max(last.end, ordered[span[-1] + 1].start + TAIL_OVERLAP_S))
         start = max(0.0, start)
         if end - start < min_s:
             continue

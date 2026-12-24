@@ -272,8 +272,8 @@ second cue
             event(14000, 21000, "three four"), event(18000, 25000, "five six"),
             event(22000, 26000, "seven eight")]}))
         windows = yf.windows_from_cues(cues, min_s=5.0, max_s=9.0)
-        self.assertEqual([(w.start, w.end, w.text) for w in windows if w.text == "one two three four"],
-                         [(9.7, 18.0, "one two three four")])
+        self.assertEqual([(w.start, round(w.end, 2), w.text) for w in windows if w.text == "one two three four"],
+                         [(9.7, 18.05, "one two three four")])
         # The following window must not reach back into the previous line.
         self.assertIn((18.0, 26.3, "five six seven eight"),
                       [(w.start, round(w.end, 2), w.text) for w in windows])
@@ -282,8 +282,8 @@ second cue
         cues = [yf.Cue(0.0, 3.9, "before"), yf.Cue(4.0, 8.0, "first"),
                 yf.Cue(8.1, 11.0, "second"), yf.Cue(11.1, 12.0, "after")]
         windows = yf.windows_from_cues(cues, min_s=6.0, max_s=7.0)
-        self.assertEqual([(w.start, w.end, w.text) for w in windows],
-                         [(3.9, 11.1, "first second")])
+        self.assertEqual([(w.start, round(w.end, 2), w.text) for w in windows],
+                         [(3.9, 11.15, "first second")])
 
     def test_cues_starting_together_do_not_clamp_each_other(self):
         cues = [yf.Cue(2.0, 8.0, "speaker one"), yf.Cue(2.0, 8.0, "speaker two")]
