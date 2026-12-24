@@ -101,13 +101,24 @@ other projects' MPS work instead of starving them. Job 493.
   `QAT: wrapped 134 modules` at the start of epoch 1. That count is the
   expected one for the 12-block Conformer: 12 x (5 attention Linears + 2 FFN
   Linears x 2 + 2 pointwise convs) = 12 x 11 = 132, plus `proj_encoder` and
-  `ctc.ctc_lo` = 134. The decoder is untouched, as intended.
-- **Training stays stable under fake quantization.** Epoch 0 step loss falls
-  from ~557 (step 0) to ~400 (step 19); epoch 1 (quantized) continues
-  descending, ~315-375 by step 34, with no NaN and no divergence. The MPS
-  driver memory stays at ~10.6 GB (allocated ~3.8 GB), essentially unchanged
-  from the fp32 phase, which is the expected result: the fake quantizer is
-  elementwise rounding on weights, not a memory-hungry extra copy.
+  `ctc_lo` = 134. The decoder is untouched, as intended.
+- **Training stays stable under fake quantization.** 40 steps total, 21 of
+  them quantized. Step loss ~557 (step 0) to ~371 (step 39), epoch loss
+  508.7, val loss 448.1 (epoch 0) and 450.4 (epoch 1), `decoder_acc` rising
+  to 0.058. No NaN, no divergence, and the loss keeps descending *through* the
+  quantization boundary. Per-step loss is noisy (batch = 1 clip), so the
+  windowed trend is the signal: 557 -> 728 (noise) -> 371 over 40 steps.
+- **Memory is essentially unchanged.** MPS driver memory ~10.57 GB in the
+  quantized phase against ~10.57 GB in the fp32 phase; allocated ~3.76 GB
+  against ~3.78 GB. The fake quantizer is elementwise rounding on weights,
+  not a memory-hungry extra copy, so the QAT phase does not raise the memory
+  envelope the T4 run has to fit.
+- **Step time is not visibly penalized**: epoch 0 ran at 0.22 it/s and epoch 1
+  at 0.19 it/s, a ~14% difference that is within the run-to-run variation
+  documented for this machine (the M3.4c/M3.4d runs showed the same spread
+  and attributed it to contention, not to the recipe). The fake-quant overhead
+  is therefore **not** separately measured; the honest reading is "no large
+  penalty visible at this scale".
 - **The quantized weights are bit-exact against the deployed runtime.** The
   parity test (`Tests/test_vsr_train_qat_ort_parity.py`) exports a MatMul,
   quantizes it with the exact call `ops/onnx/quantize.py` makes, and compares
