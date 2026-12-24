@@ -28,7 +28,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -40,6 +40,9 @@ PROVENANCE_ID = "YouTube-Commons"
 DEFAULT_MIN_S = 5.0
 DEFAULT_MAX_S = 14.0
 DEFAULT_LEAD_S = 0.3  # padding around the caption span so words are not clipped
+# A line's last word can run slightly past the next line's start time. Measured on 99 sections:
+# 0 s loses the last word in ASR far more often, 0.05 s recovers most without extra words.
+TAIL_OVERLAP_S = 0.05
 DEFAULT_SLEEP = (4.0, 8.0)  # jittered seconds between yt-dlp invocations
 
 CC_LICENSE = re.compile(r"creative commons", re.IGNORECASE)
@@ -121,23 +124,46 @@ def windows_from_cues(cues: list[Cue], *, min_s: float = DEFAULT_MIN_S,
                       max_s: float = DEFAULT_MAX_S, lead_s: float = DEFAULT_LEAD_S,
                       max_gap: float = 0.8) -> list[Window]:
     """Group cues into continuous-speech spans, then cut each span into sections of at
-    most max_s seconds. Returns spans of at least min_s seconds, longest first."""
-    ordered = sorted(cues, key=lambda c: c.start)
-    spans: list[list[Cue]] = []
-    for cue in ordered:
-        if spans and cue.start - spans[-1][-1].end <= max_gap \
-                and cue.end - spans[-1][0].start <= max_s:
-            spans[-1].append(cue)
+    most max_s seconds. Returns spans of at least min_s seconds, longest first.
+
+    A window stops at the neighbouring lines (bar TAIL_OVERLAP_S). Auto captions roll: a cue
+    stays on screen while the next line is already being spoken, so each cue ends where
+    the next one starts. The lead and trailing pad only use the silence between cues,
+    which also covers manual captions, whose cues do not overlap."""
+    ordered = _end_at_next_start(sorted(cues, key=lambda c: c.start))
+    spans: list[list[int]] = []
+    for index, cue in enumerate(ordered):
+        if spans and cue.start - ordered[spans[-1][-1]].end <= max_gap \
+                and cue.end - ordered[spans[-1][0]].start <= max_s:
+            spans[-1].append(index)
         else:
-            spans.append([cue])
+            spans.append([index])
     windows = []
     for span in spans:
-        start, end = span[0].start - lead_s, span[-1].end + lead_s
+        first, last = ordered[span[0]], ordered[span[-1]]
+        start, end = first.start - lead_s, last.end + lead_s
+        if span[0] > 0:
+            start = max(start, min(first.start, ordered[span[0] - 1].end))
+        if span[-1] + 1 < len(ordered):
+            end = min(end, max(last.end, ordered[span[-1] + 1].start + TAIL_OVERLAP_S))
+        start = max(0.0, start)
         if end - start < min_s:
             continue
-        text = clean_text(" ".join(c.text for c in span))
-        windows.append(Window(max(0.0, start), end, text))
+        text = clean_text(" ".join(ordered[i].text for i in span))
+        windows.append(Window(start, end, text))
     return sorted(windows, key=lambda w: len(w.text), reverse=True)
+
+
+def _end_at_next_start(ordered: list[Cue]) -> list[Cue]:
+    """Clamp each cue's end to the next later start. Cues that start together (two manual
+    lines on screen at once) share that limit instead of clamping each other to nothing."""
+    clamped: list[Cue] = []
+    limit = later = float("inf")
+    for cue in reversed(ordered):
+        if cue.start < later:
+            limit, later = later, cue.start
+        clamped.append(replace(cue, end=min(cue.end, limit)))
+    return clamped[::-1]
 
 
 # --- row and caption-track selection -----------------------------------------------------------
