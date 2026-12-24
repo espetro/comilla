@@ -17,6 +17,7 @@
 
     <OUT_ROOT>/labels/<dataset>_<split>_transcript_lengths_seg16s.csv
     <OUT_ROOT>/<dataset>/<dataset>_video_seg16s/<clip>.mp4
+    <OUT_ROOT>/<dataset>/<dataset>_video_seg16s/<clip>.wav   when the export has one
     <OUT_ROOT>/<dataset>/<dataset>_text_seg16s/<clip>.txt
 
 Field mapping (upstream pin ``182b62837773ab01052d4ac21ef1d2203ea7d267``):
@@ -66,6 +67,7 @@ def _convert(args: argparse.Namespace) -> int:
                 "label_files": report.label_files,
                 "media": len(report.media),
                 "text": len(report.text),
+                "audio": len(report.audio),
                 "errors": report.errors,
             },
             indent=2,

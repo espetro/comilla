@@ -36,13 +36,20 @@ from training.crops import (  # noqa: E402
 )
 
 
-def write_export(root: Path, rows: list[tuple[str, int]], dataset: str = "comilla") -> Path:
+def write_export(
+    root: Path,
+    rows: list[tuple[str, int]],
+    dataset: str = "comilla",
+    with_audio: bool = False,
+) -> Path:
     """Write an export bundle in the layout ``tools/vsr_data/crop_video.py`` produces."""
     label_lines: list[str] = []
     for stem, frames in rows:
         media = root / dataset / f"{dataset}_video" / f"{stem}.mp4"
         media.parent.mkdir(parents=True, exist_ok=True)
         media.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 32)
+        if with_audio:
+            (root / dataset / f"{dataset}_video" / f"{stem}.wav").write_bytes(b"RIFF" + b"0" * 32)
         text = root / dataset / f"{dataset}_text" / f"{stem}.txt"
         text.parent.mkdir(parents=True, exist_ok=True)
         text.write_text("spoken words\n", encoding="utf-8")
@@ -145,6 +152,41 @@ class ConvertTests(unittest.TestCase):
             report = aa.convert_export(export, work / "tree", check_frames=False)
             self.assertFalse(report.ok)
             self.assertIn("missing media", report.errors[0])
+
+    def test_convert_carries_same_stem_wavs_for_ssl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            export = write_export(
+                work / "export", [("clip_000", 25), ("clip_001", 30)], with_audio=True
+            )
+            root = work / "tree"
+            report = aa.convert_export(export, root, check_frames=False)
+            self.assertTrue(report.ok, report.errors)
+            self.assertEqual(len(report.audio), 2)
+            for stem in ("clip_000", "clip_001"):
+                mp4 = root / "comilla" / "comilla_video_seg16s" / f"{stem}.mp4"
+                # ssl_raven's PairDataset resolves audio as path[:-4] + ".wav".
+                self.assertEqual(Path(str(mp4)[:-4] + ".wav"), mp4.with_suffix(".wav"))
+                self.assertTrue(mp4.with_suffix(".wav").is_file())
+
+    def test_convert_without_wavs_still_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            export = write_export(work / "export", [("clip_000", 25)])
+            report = aa.convert_export(export, work / "tree", check_frames=False)
+            self.assertTrue(report.ok, report.errors)
+            self.assertEqual(report.audio, [])
+
+    def test_convert_move_mode_moves_the_wav_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            export = write_export(work / "export", [("clip_000", 25)], with_audio=True)
+            report = aa.convert_export(export, work / "tree", copy=False, check_frames=False)
+            self.assertTrue(report.ok, report.errors)
+            self.assertEqual(len(report.audio), 1)
+            self.assertFalse(
+                (export / "comilla" / "comilla_video" / "clip_000.wav").exists()
+            )
 
     def test_convert_without_an_export_directory_fails_loudly(self):
         with tempfile.TemporaryDirectory() as tmp:

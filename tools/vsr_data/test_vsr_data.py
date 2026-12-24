@@ -33,6 +33,8 @@ import candidate_filter as cf
 import crop_video as cv
 import dataset_manifest as dm
 import export_history
+import kaggle_export as ke
+import refetch_audio as ra
 import peertube_fetch as pf
 import pseudo_label as pl
 import trim_overhang as to
@@ -885,6 +887,55 @@ class TrimOverhangTest(unittest.TestCase):
             self.assertEqual(result["counts"], {"trimmed": 1})
             self.assertFalse((batch / "report.jsonl").exists())
             self.assertEqual(json.loads((batch / "manifest.jsonl").read_text())["frames"], 290)
+
+
+class KaggleExportTest(unittest.TestCase):
+    def test_export_links_same_stem_wavs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batch = root / "batch"
+            dataset = "youtube-commons"
+            video_dir = batch / dataset / f"{dataset}_video"
+            text_dir = batch / dataset / f"{dataset}_text"
+            video_dir.mkdir(parents=True)
+            text_dir.mkdir(parents=True)
+            rows = []
+            for clip_id, has_wav in (("clip-a", True), ("clip-b", False)):
+                (video_dir / f"{clip_id}.mp4").write_bytes(b"mp4")
+                if has_wav:
+                    (video_dir / f"{clip_id}.wav").write_bytes(b"wav")
+                (text_dir / f"{clip_id}.txt").write_text("HELLO WORLD\n")
+                rows.append({"clip_id": clip_id,
+                             "crop_path": f"{dataset}/{dataset}_video/{clip_id}.mp4",
+                             "frames": 100, "provenance_id": "YouTube-Commons"})
+            (batch / "manifest.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in rows))
+            splits = root / "splits.json"
+            splits.write_text(json.dumps({"clips": [
+                {"id": f"{dataset}/{clip_id}", "split": "train"}
+                for clip_id in ("clip-a", "clip-b")]}))
+            export = root / "export"
+            rc = ke.main(["--batch", str(batch), "--splits", str(splits),
+                          "--export-dir", str(export), "--spm-dir", str(root / "spm")])
+            self.assertEqual(rc, 0)
+            self.assertTrue((export / dataset / f"{dataset}_video" / "clip-a.wav").is_file())
+            self.assertFalse((export / dataset / f"{dataset}_video" / "clip-b.wav").exists())
+
+
+class RefetchAudioTest(unittest.TestCase):
+    def test_download_window_plain_section(self):
+        row = {"section": [10.5, 24.0], "frames": 300}
+        self.assertEqual(ra.download_window(row), (10.5, 24.0, 0.0))
+
+    def test_download_window_rebuilds_the_pre_trim_section(self):
+        row = {"section": [10.8, 23.5],
+               "trim": {"head_s": 0.3, "tail_s": 0.5, "frames_before": 320},
+               "frames": 280}
+        self.assertEqual(ra.download_window(row), (10.5, 24.0, 0.3))
+
+    def test_download_window_ignores_a_status_only_trim(self):
+        row = {"section": [10.5, 24.0], "trim": {"status": "offset_unknown"}}
+        self.assertEqual(ra.download_window(row), (10.5, 24.0, 0.0))
 
 
 class AsrValidateTest(unittest.TestCase):
