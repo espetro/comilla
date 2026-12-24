@@ -116,7 +116,9 @@ def venue_config(data_root: Path, exp_dir: Path, labels: dict, max_frames: int, 
         train_file=labels.get("train") or "comilla_train_transcript_lengths_seg16s.csv",
         val_file=labels.get("val"),
         test_file=labels.get("test"),
-        logger="none",
+        # train.py always attaches LearningRateMonitor, which PL>=2.x rejects
+        # under logger=False; csv also gives us per-step metrics for free.
+        logger="csv",
         sync_batchnorm=True,
         video_decoder="torchcodec",
         env={"SLURM_JOB_ID": "0", "WANDB_MODE": "disabled", "WANDB_SILENT": "true"},
