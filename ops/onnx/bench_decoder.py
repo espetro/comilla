@@ -25,6 +25,8 @@ from pathlib import Path
 from common import OUT, load_decoder, load_model, load_network
 from export_decoder import DIM, LAYERS
 
+# The converted model's token count; set from tokens.json in main (a trained
+# checkpoint is not the published 5049).
 VOCAB = 5049
 # Latency grid: batch x prefix length, memory at the longest utterance the app accepts.
 BATCHES = (1, 8, 40)
@@ -207,6 +209,8 @@ def main() -> None:
     import onnxruntime as ort
 
     tokens = json.loads((OUT / "tokens.json").read_text(encoding="utf-8"))
+    global VOCAB
+    VOCAB = len(tokens)
     session = ort.InferenceSession(str(args.model), providers=["CPUExecutionProvider"])
 
     report = {"file": str(args.model), "memory": bench_memory(args.model, session)}

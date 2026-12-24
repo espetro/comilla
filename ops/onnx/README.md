@@ -31,6 +31,9 @@ Python 3.11, with `uv`:
     cd ops/onnx
     uv sync
     uv run python convert.py          # the checkpoint -> model.pth, model.json, tokens.json
+    # or a Lightning training run, with the units file it trained against:
+    uv run python convert.py --ckpt exp/vsr-mps-v1/last.ckpt \
+        --units /path/to/unigram5000_units.txt
     uv run python export.py           # the FP32 encoder+CTC graph, checked against PyTorch
     uv run python quantize.py         # the INT8 encoder graph
     uv run python regress.py          # PyTorch against both graphs, with the gates
@@ -53,6 +56,12 @@ app's own `MouthTracker`):
 the video front-end `encoder.frontend.*` and the projection `encoder.embed.0.*`; the upstream
 network calls them `frontend.*` and `proj_encoder.*`. Everything else keeps its name. The result
 loads into the upstream network with nothing missing and nothing unexpected.
+
+With `--ckpt` the source is a Lightning checkpoint from `ops/vsr_train` instead: the weights sit
+one level deeper under `state_dict["model.*"]` and the prefix is stripped. A trained run carries
+its own vocabulary — the CTC head's output width is the token count, and `--units` must name the
+SentencePiece units file the run trained against, because the pieces are not recoverable from the
+weights. The converter refuses a units file whose token count does not match the checkpoint.
 
 **export.py** exports the video front-end, the conformer encoder and the CTC head as one graph,
 then checks it against PyTorch at three utterance lengths. The check is the point of the step: a
