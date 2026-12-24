@@ -28,24 +28,6 @@ SUBDIR = "youtube-commons_video_seg16s"
 LABEL_FILE = "ssl_train.csv"
 
 
-def first_face_time(path: Path, landmarks) -> float:
-    """Timestamp of the first frame crop_clip keeps, where its output starts."""
-    import cv2
-
-    for time, bgr in crop_video.frames(path):
-        if landmarks(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)) is not None:
-            return time
-    raise crop_video.Skip("no usable face")
-
-
-def write_audio(source: Path, out: Path, start: float, seconds: float) -> None:
-    subprocess.run(
-        ["ffmpeg", "-loglevel", "error", "-y", "-i", str(source), "-ss", f"{start:.3f}",
-         "-t", f"{seconds:.3f}", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out)],
-        check=True,
-    )
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out", type=Path)
@@ -68,11 +50,10 @@ def main() -> int:
             name = f"{SUBDIR}/{row['clip_id']}.mp4"
             target = args.out / DATASET / name
             try:
-                crops, _ = crop_video.crop_clip(source, landmarks, 0.9, args.max_frames)
+                crops, _, start = crop_video.crop_clip(source, landmarks, 0.9, args.max_frames)
                 crop_video.write_video(target, crops)
-                write_audio(source, target.with_suffix(".wav"),
-                            first_face_time(source, landmarks), len(crops) / 25)
-            except (crop_video.Skip, subprocess.CalledProcessError) as reason:
+                crop_video.write_audio(source, target.with_suffix(".wav"), start, len(crops) / 25)
+            except (crop_video.Skip, subprocess.CalledProcessError, OSError) as reason:
                 print(f"skip {row['clip_id']}: {reason}", file=sys.stderr)
                 continue
             labels.append(f"{DATASET},{name},{len(crops)},")
