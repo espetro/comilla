@@ -224,6 +224,15 @@ uv run tools/vsr_data/to_auto_avsr.py verify /Volumes/Sandisk/agents/tmp/comilla
 
 For a new export, also copy `labels/unigram5000.model` and `labels/unigram5000_units.txt` into the auto_avsr tree, as the prior tree does. New token IDs invalidate old label-token compatibility; regenerate all labels together and keep the model/units beside them. Add more `--batch` arguments in deterministic order as waves complete, then rerun the manifest/export/convert/verify sequence into fresh output directories. `dataset-manifest.json` is the count and hours ledger for the accepted crop batches; the auto_avsr CSV frame counts provide the equivalent totals for the converted tree.
 
+### One-shot consolidation
+
+`consolidate.py` runs the steps above over every `DATA_ROOT/*/manifest.jsonl` at once. It hardlinks the batches into a snapshot, trims the snapshot (video and wav), drops any clip that fails validation or whose caption window cannot be verified, then exports, converts and verifies a fresh tree with `manifest.json` counts. The live batches are not modified.
+
+```bash
+python3 tools/vsr_data/consolidate.py "$DATA" /Volumes/Sandisk/agents/tmp/comilla-vsr-v4 \
+  --captions "$ROOT"/work*
+```
+
 ## Internet Archive fetch (2026-12-24)
 
 `archive_fetch.py` is the same pilot shape for archive.org items: candidates JSONL in, SubRip-captioned section videos plus `manifest.jsonl` out. It exists because `format:"SubRip"` items with permissive `licenseurl` values number in the tens of thousands, and the `gov.*` film collections (`gov.house.*` hearings, `usgovfilms`, `fedflix`) are US federal works — public domain under 17 U.S.C. 105. Source survey and license analysis: `docs/research/2026-12-24-permissive-video-sources.md`.
