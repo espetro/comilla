@@ -71,6 +71,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--train-num-buckets", type=int, default=8)
     parser.add_argument("--lr", type=float, default=0.0002)
     parser.add_argument("--save-top-k", type=int, default=1)
+    parser.add_argument(
+        "--no-save-last",
+        dest="save_last",
+        action="store_false",
+        default=True,
+        help="skip the duplicate last.ckpt (each checkpoint is ~2.9 GB)",
+    )
     parser.add_argument("--limit-train-batches", type=int, default=None)
     parser.add_argument("--limit-val-batches", type=int, default=None)
     parser.add_argument(
@@ -128,6 +135,8 @@ def probe_train(args: argparse.Namespace, qat: bool) -> dict:
         "--lr", str(args.lr),
         "--save-top-k", str(args.save_top_k),
     ]
+    if not args.save_last:
+        argv.append("--no-save-last")
     if args.exp_name:
         argv += ["--exp-name", args.exp_name]
     if qat:

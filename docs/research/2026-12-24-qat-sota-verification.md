@@ -128,6 +128,95 @@ other projects' MPS work instead of starving them. Job 493.
 
 The numbers, and what they do and do not show, are in the run record below.
 
+## The PTQ control (same recipe, no fake quantization)
+
+Job 495 ran the identical two-epoch recipe on the same 20+5 batches with
+`qat_schedule=none`, under the same `mps:gpu` lease, so the two runs differ
+only in whether the last epoch's forward sees quantized weights.
+
+| | QAT (493) | PTQ control (495) |
+| --- | --- | --- |
+| step loss, first | 557.2 | 553.8 |
+| step loss, last | 371.1 | 366.4 |
+| step loss, min | 280.8 | 269.0 |
+| validation loss, epoch 0 / 1 | 448.1 / 450.4 | 427.5 / 414.3 |
+| validation CTC loss, epoch 0 / 1 | 699.8 / 844.9 | 501.5 / 496.4 |
+| validation attention loss, epoch 0 / 1 | 420.1 / 406.6 | 419.3 / 405.2 |
+| MPS driver memory, max | 10.61 GB | 10.47 GB |
+| MPS allocated memory, max | 3.78 GB | 3.77 GB |
+| steps / quantized steps | 40 / 20 | 40 / 0 |
+
+**What this shows.** The QAT run is as stable as the control: the loss descends
+at the same rate, the memory envelope is the same to within 0.2%, and nothing
+diverges across the quantization boundary. The attention loss, which the fake
+quantizer does not touch (the decoder ships in FP32), is nearly identical in
+the two runs, which is the sanity check that the two runs really are the same
+recipe with one variable changed.
+
+**What it does not show.** The validation losses are *not* comparable as a
+quality verdict, and the numbers should not be read as one. The validation CTC
+loss is higher in the QAT run (699.8 and 844.9 against 501.5 and 496.4), which
+is what a quantized forward should look like: the model is being scored
+through the deployment's own arithmetic. A single validation split of 5
+batches, at 40 steps on a 102-clip dataset, cannot separate a quantization
+effect from split noise, and the two runs do not share a seed (upstream's
+`seed_everything(42)` is called before the datamodule is seeded, and the
+dataloader order is not pinned). The honest reading is: *the QAT path is
+operationally sound and numerically stable at this scale*, and the quality
+comparison is deferred to the eval harness at a scale where it means something.
+
+## The checkpoint survives the shipping path
+
+`ops/onnx/verify_qat.py` asks the mechanical question: does the QAT checkpoint
+still travel the path it is meant to travel?
+
+1. **Pristine load.** The checkpoint loads into a freshly built upstream E2E
+   network, built from a clean checkout of the pinned commit rather than from
+   the QAT-wrapped training clone: 767 tensors in, 767 tensors in the network,
+   nothing missing, nothing unexpected. The QAT wrappers reuse the original
+   parameters, so this holds by construction and is now checked.
+2. **Bit-exact agreement with the shipping quantizer.** For every one of the
+   134 quantized encoder modules, the fake quantizer's int8 codes and
+   per-channel scales are compared against what
+   `quantize_dynamic(per_channel=True, QInt8)` actually stores for that
+   weight: exact match on all 134. This is the real trained weights, not the
+   synthetic MatMul the parity unit test uses.
+   One nuance the check found: for an all-zero output channel ORT stores a
+   scale of 1.0 while the fake quantizer clamps to 1e-12 to keep the division
+   finite. The codes are zero either way, so the dequantized value is the
+   same; the comparison skips the scale on rows that carry no information.
+3. **Export and dynamic int8.** The loaded model exports to ONNX (732 MB), the
+   graph matches PyTorch at three utterance lengths (max drift 2.9e-6, 3.8e-6,
+   4.8e-6; argmax agreement 1.0000 at 37, 73 and 151 frames), and the
+   dynamically quantized graph (286 MB) tracks PyTorch at 1.0000 agreement on
+   all three. The report is `qat_verify.json` next to the checkpoint; the run
+   exits non-zero on any failure.
+
+Measured by job 496 under the same `mps:gpu` lease. Zero failures.
+
+The vocabulary is the run's, not the shipping one: a probe trains on a 244
+token table, so the network is built for that vocabulary and the exported
+graph carries it. `ops/onnx/convert.py --ckpt` does the same for a training
+checkpoint that is meant to ship.
+
+## Two things the pipeline was wasting
+
+Both were found while running the above, and both cost disk on a volume that
+repeatedly hit 96%:
+
+- **Every run wrote two identical checkpoints.** Upstream's `train.py` sets
+  both `save_last=True` and `save_top_k=1`, so the top-k copy and `last.ckpt`
+  hold the same weights: 2.87 GB twice per run. `TrainConfig.save_last` and
+  `--no-save-last` now let a run skip the duplicate.
+- **Every harvest pulled three identical checkpoints.** The Kaggle output
+  bundle has `last.ckpt` at the root and again under `train-exp/`, plus the
+  epoch copy: the same 2.87 GB three times. The harvest is pattern-filtered
+  and the duplicates are pruned after.
+
+On a 114 GB external volume shared with other projects this is not a detail:
+it is the difference between a run finishing and a run failing to write its
+last checkpoint.
+
 ## What this does not prove
 
 - **Not a WER claim.** At this clip count and step count the model decodes

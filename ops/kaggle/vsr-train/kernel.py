@@ -108,6 +108,10 @@ def venue_config(data_root: Path, exp_dir: Path, labels: dict, max_frames: int, 
         warmup_epochs=0,
         max_frames=max_frames,
         save_top_k=10,
+        # The top-k copy already holds the final weights, and the harvest pulls
+        # last.ckpt as well: skip the duplicate so a run does not spend its
+        # working-directory budget on the same weights twice.
+        save_last=os.environ.get("SAVE_LAST", "1") != "0",
         lr=PILOT_LR,
         train_num_buckets=8,
         exp_name=EXP_NAME,

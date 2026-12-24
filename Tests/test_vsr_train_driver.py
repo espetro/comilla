@@ -226,6 +226,26 @@ class DriverPatchTests(unittest.TestCase):
             self.assertNotIn("limit_val_batches", text)
             self.assertIn("save_top_k=10,", text)
 
+    def test_save_last_defaults_to_true_and_can_be_dropped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fork = _write_fork(Path(tmp))
+            config = _t4_config(Path(tmp))
+            driver.apply_patches(fork, config)
+            text = (fork / "train.py").read_text()
+            self.assertIn("save_last=True,", text)
+            config.save_last = False
+            driver.apply_patches(fork, config)
+            text = (fork / "train.py").read_text()
+            ast.parse(text)
+            self.assertIn("save_last=False,", text)
+            # re-enabling rewrites the line instead of appending a second one
+            config.save_last = True
+            driver.apply_patches(fork, config)
+            text = (fork / "train.py").read_text()
+            ast.parse(text)
+            self.assertIn("save_last=True,", text)
+            self.assertEqual(text.count("save_last="), 1)
+
 
 class DriverArgvTests(unittest.TestCase):
     def test_t4_argv_shape(self):

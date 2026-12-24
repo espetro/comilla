@@ -108,6 +108,24 @@ class TestORTParity(unittest.TestCase):
         ).detach().numpy()
         self.assertTrue(np.allclose(ours, ort_dequant, atol=1e-6))
 
+    def test_an_all_zero_output_channel_dequantizes_the_same(self):
+        # ORT stores a scale of 1.0 for an all-zero channel; the fake quantizer
+        # clamps to 1e-12 so the division stays finite. The codes are zero in
+        # both, so the dequantized row is zero either way. What matters is the
+        # value, not the scale on a row that carries no information.
+        rng = np.random.default_rng(11)
+        weight = (rng.standard_normal((8, 16)) * 0.3).astype(np.float32)
+        weight[0] = 0.0
+        with tempfile.TemporaryDirectory() as tmp:
+            stored, scales = self._export_and_quantize(Path(tmp), weight)
+
+        self.assertTrue(np.array_equal(stored.T[0], np.zeros(16, dtype=np.int8)))
+        ours = qat.fake_quantize_per_channel_symmetric(
+            torch.from_numpy(weight.copy()), bits=8
+        ).detach().numpy()
+        ort_dequant = stored.T.astype(np.float32) * scales.reshape(-1, 1)
+        self.assertTrue(np.allclose(ours, ort_dequant, atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()
