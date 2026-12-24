@@ -121,15 +121,18 @@ def load_network():
     return network.eval()
 
 
-def load_model(max_frames=500):
+def load_model(max_frames=500, network=None):
     """The converted checkpoint as one module.
 
     Input: video (1, 1, T, 88, 88) float32, normalised mouth crops. Output: log-probabilities
     (T, vocabulary).
+
+    ``network`` is an already-loaded upstream E2E module. The default loads the published
+    checkpoint; a trained checkpoint passes its own so the graph is the trained model.
     """
     import torch
 
-    network = load_network()
+    network = load_network() if network is None else network.eval()
 
     encoder = network.encoder
     table = encoder.embed[0].pe

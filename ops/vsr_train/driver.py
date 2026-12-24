@@ -44,6 +44,10 @@ class TrainConfig:
     warmup_epochs: int = 0
     max_frames: int = 400
     save_top_k: int = 10
+    # Upstream writes both a top-k checkpoint and ``last.ckpt``. The two copies
+    # are the same weights, so on a disk-constrained box that doubles the cost
+    # of every run for nothing: the top-k copy is what the monitor tracks.
+    save_last: bool = True
     lr: float = 0.0002
     train_num_buckets: int = 8
     limit_train_batches: int | None = None  # smoke runs only; None = full epoch
@@ -244,6 +248,13 @@ def build_patches(config: TrainConfig) -> list[Patch]:
             f"        save_top_k={config.save_top_k},",
             "checkpoint top-k for disk budget",
             pattern=r"        save_top_k=\d+,",
+        ),
+        Patch(
+            "train.py",
+            "        save_last=True,\n",
+            f"        save_last={config.save_last},",
+            "drop the duplicate last.ckpt when the top-k copy is enough",
+            pattern=r"        save_last=(True|False),",
         ),
         Patch(
             "datamodule/data_module.py",

@@ -73,6 +73,7 @@ def mps_config(args: argparse.Namespace, data_root: Path, labels: dict, max_fram
         warmup_epochs=args.warmup_epochs,
         max_frames=max_frames,
         save_top_k=args.save_top_k,
+        save_last=args.save_last,
         lr=args.lr,
         train_num_buckets=args.train_num_buckets,
         limit_train_batches=args.limit_train_batches,
@@ -131,6 +132,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=10,
         help="ModelCheckpoint save_top_k; lower it on small external volumes (~2.9 GB per .ckpt)",
+    )
+    parser.add_argument(
+        "--no-save-last",
+        dest="save_last",
+        action="store_false",
+        default=True,
+        help="skip the duplicate last.ckpt; the top-k copy already holds the final weights",
     )
     parser.add_argument(
         "--limit-train-batches",
@@ -232,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
             "warmup_epochs": config.warmup_epochs,
             "max_frames": config.max_frames,
             "save_top_k": config.save_top_k,
+            "save_last": config.save_last,
             "lr": config.lr,
             "train_num_buckets": config.train_num_buckets,
             "logger": config.logger,

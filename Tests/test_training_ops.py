@@ -334,6 +334,7 @@ class VsrTrainRecipeTests(unittest.TestCase):
                 "    )\n"
                 "def cli_main():\n"
                 "    checkpoint = ModelCheckpoint(\n"
+                "        save_last=True,\n"
                 "        save_top_k=10,\n"
                 "    )\n"
                 '    args.slurm_job_id = os.environ["SLURM_JOB_ID"]\n'
