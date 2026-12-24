@@ -221,6 +221,15 @@ Per item it reads `archive.org/metadata/<id>`, picks the smallest playable video
 
 Proof run 2026-12-24: 8 `gov.house.*`/House-hearing items, 8 clips of 13-15 s each, all `caption_kind: "auto"` (archive.org captions are ASR-generated; none of the sampled items had official captions).
 
+## Checking transcripts against the audio
+
+`asr_validate.py` transcribes each section video with a local ASR and marks the clip `pass`, `flag`, `reject` or `no_media`. Run it on a fetch work directory before cropping, while the section videos still exist (`--refetch` downloads them again if not). The ASR text only goes into the verdict file. Method, thresholds, build steps and results are in `docs/research/2026-12-24-asr-validation.md`.
+
+```bash
+uv run tools/vsr_data/asr_validate.py WORK_DIR --out WORK_DIR/asr_verdicts.jsonl \
+  --asr-bin .../transcribe-cli --model .../parakeet-tdt-0.6b-v3-Q8_0.gguf
+```
+
 ## Accepted-dataset manifest and the M3.5 suite
 
 `dataset_manifest.py` turns cropped clips plus the provenance register into `dataset-manifest.json`, and fills the held-out eval suite from it. Both are generated; do not edit them by hand. It needs only the standard library, plus `ffmpeg` once the suite has enough clips to be written.
