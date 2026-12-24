@@ -11,6 +11,7 @@ tokenizer. The first run downloads the pinned face model. The Swift parity test 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -255,6 +256,60 @@ class Converter(unittest.TestCase):
         for name in ("GRID", "AMI Meeting Corpus", "Lombard GRID", "DeepLips"):
             self.assertTrue(statuses[name].startswith("accepted"), name)
         self.assertEqual(statuses[export_history.PROVENANCE_ID], "candidate")
+
+
+class SslPrepare(unittest.TestCase):
+    """ops/vsr_train/ssl_prepare.py pairing for already-cropped mouth videos."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "ssl_prepare", Path(__file__).resolve().parents[2] / "ops" / "vsr_train" / "ssl_prepare.py")
+        cls.sp = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = cls.sp
+        spec.loader.exec_module(cls.sp)
+        cls.folder = Path(tempfile.mkdtemp())
+        cls.crops = (np.arange(50 * 96 * 96, dtype=np.uint16).reshape(50, 96, 96) % 256).astype(np.uint8)
+        cv.write_video(cls.folder / "crop.mp4", cls.crops)
+        with wave.open(str(cls.folder / "crop.wav"), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16000)
+            wav.writeframes(b"\0\0" * 16000 * 2)  # exactly the 50 frames' 2.0 s
+        encode(cls.folder / "full.mp4", [drawn_face(0, 6) for _ in range(25)], 25)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.folder)
+
+    def test_is_pre_cropped_tells_square_crops_from_full_frames(self):
+        self.assertTrue(cv.is_pre_cropped(self.folder / "crop.mp4"))
+        self.assertFalse(cv.is_pre_cropped(self.folder / "full.mp4"))
+        self.assertFalse(cv.is_pre_cropped(self.folder / "missing.mp4"))
+
+    def test_pre_cropped_clip_returns_25fps_crops_without_face_detection(self):
+        out, coverage, _ = cv.pre_cropped_clip(self.folder / "crop.mp4", 400)
+        self.assertEqual(coverage, 1.0)
+        self.assertEqual(out.shape[1:], (96, 96))
+        self.assertEqual(len(out), 50)
+        np.testing.assert_array_equal(out, self.crops)
+
+    def test_pair_audio_copies_a_matching_sibling_wav(self):
+        target = self.folder / "out" / "clip.wav"
+        self.sp.pair_audio(self.folder / "crop.mp4", target, 0.0, 2.0, True)
+        self.assertEqual(target.read_bytes(), (self.folder / "crop.wav").read_bytes())
+
+    def test_pair_audio_rejects_a_duration_mismatch(self):
+        with self.assertRaises(cv.Skip):
+            self.sp.pair_audio(self.folder / "crop.mp4", self.folder / "out" / "clip.wav",
+                               0.0, 3.0, True)
+
+    def test_pair_audio_without_sibling_extracts_from_the_video(self):
+        clip = self.folder / "nosib.mp4"
+        clip.write_bytes((self.folder / "crop.mp4").read_bytes())
+        # crop.mp4 has no audio stream, so extraction must fail loudly, not silently.
+        with self.assertRaises(OSError):
+            self.sp.pair_audio(clip, self.folder / "out" / "nosib.wav", 0.0, 2.0, True)
 
 
 class BackfillAudio(unittest.TestCase):
