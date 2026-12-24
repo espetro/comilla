@@ -8,12 +8,14 @@
         --model .../parakeet-tdt-0.6b-v3-Q8_0.gguf [--windows-per-video 2]
 
 Reads WORK_DIR/manifest.jsonl rows whose ``label_source`` is ``pending-asr``
-(caption_kind "unlabeled", empty transcript — what peertube_fetch.py emits), transcribes
-each downloaded video with the local parakeet ASR (same transcribe-cli + model as
-asr_validate.py; CPU backend by default, anything else needs the mps:gpu lease), picks
-the best contiguous-speech windows with youtube_fetch.windows_from_cues, cuts each
-window to WORK_DIR/sections/, re-transcribes the section alone so the transcript matches
-the clip exactly, and writes:
+(caption_kind "unlabeled", empty transcript — what peertube_fetch.py emits). Parakeet
+returns one segment per file regardless of length, so the speech-localisation pass
+splits each video's audio into --chunk-s second wav chunks (default 10 s), transcribes
+them in one batch per --chunk group of videos, and turns speech-bearing chunks into
+synthetic cues for youtube_fetch.windows_from_cues. Each chosen window is cut to
+WORK_DIR/sections/ with ffmpeg and re-transcribed alone, so the stored transcript
+matches the clip exactly. Same transcribe-cli + parakeet model as asr_validate.py;
+CPU backend by default, anything else needs the mps:gpu lease. Outputs:
 
 * WORK_DIR/manifest.pseudo.jsonl — crop_video.py-shaped rows with the ASR text as
   ``transcript``, ``caption_kind: "auto"``, ``label_source: "asr-pseudo"`` and the
@@ -112,9 +114,69 @@ def transcribe_all(wavs: list[Path], args, scratch: Path) -> dict[str, dict]:
         raise RuntimeError(str(exc)[:200]) from exc
 
 
+def audio_duration(path: Path) -> float:
+    done = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=60)
+    try:
+        return float(done.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def chunk_audio(wav: Path, clip_id: str, chunk_s: float, scratch: Path) -> list[Path]:
+    """Split wav into chunk_s-second files named <clip_id>-NNNNN.wav, in order."""
+    out_dir = scratch / f"chunks_{clip_id}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    done = subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y", "-i", str(wav),
+         "-f", "segment", "-segment_time", f"{chunk_s:.2f}", "-c", "copy",
+         str(out_dir / "part_%05d.wav")],
+        capture_output=True, text=True, timeout=600)
+    if done.returncode != 0:
+        return []
+    chunks = []
+    for index, part in enumerate(sorted(out_dir.glob("part_*.wav"))):
+        dest = out_dir / f"{clip_id}-{index:05d}.wav"
+        part.replace(dest)
+        chunks.append(dest)
+    return chunks
+
+
+def chunk_cues(chunks: list[Path], heard: dict[str, dict], chunk_s: float,
+               duration: float, lang: str) -> list[yf.Cue]:
+    """Speech-bearing chunks become fixed-span cues; windows_from_cues groups them."""
+    cues = []
+    for index, wav in enumerate(chunks):
+        result = heard.get(wav.stem) or {}
+        text = yf.clean_text(str(result.get("text") or ""))
+        if len(av.normalize(text, lang)) < MIN_WORDS:
+            continue
+        cues.append(yf.Cue(index * chunk_s,
+                           min((index + 1) * chunk_s, duration), text))
+    return cues
+
+
+def pick_windows(cues: list[yf.Cue], args) -> list[yf.Window]:
+    """windows_from_cues output, length-filtered, spaced roughly one max_s apart."""
+    windows = [w for w in yf.windows_from_cues(cues, min_s=args.min_s, max_s=args.max_s,
+                                               lead_s=args.lead_s)
+               if w.end - w.start <= args.max_s + 2 * args.lead_s + 1.0]
+    windows.sort(key=lambda w: w.start)
+    picked: list[yf.Window] = []
+    next_start = -1e9
+    for window in windows:
+        if window.start >= next_start:
+            picked.append(window)
+            next_start = window.end + args.max_s * 0.5
+        if len(picked) >= args.windows_per_video:
+            break
+    return picked
+
+
 def label_one(row: dict, work: Path, args, scratch: Path,
-              heard: dict | None) -> dict:
-    """Window + section + re-transcribe for one video, given its whole-audio ASR."""
+              cues: list[yf.Cue]) -> dict:
+    """Window + section + re-transcribe for one video, given its speech cues."""
     clip_id = str(row.get("clip_id") or row.get("video_id") or "unknown")
     report = {"clip_id": clip_id, "video_id": row.get("video_id"),
               "instance": row.get("instance"), "status": "pending"}
@@ -124,19 +186,15 @@ def label_one(row: dict, work: Path, args, scratch: Path,
     if not source.is_file():
         report.update(status="failed", reason="source video missing")
         return report
-    segments = (heard or {}).get("segments") or []
-    cues = segment_cues(segments)
     audio_s = speech_seconds(cues)
-    report.update(speech_seconds=round(audio_s, 1), segments=len(cues))
+    report.update(speech_seconds=round(audio_s, 1), speech_chunks=len(cues))
     if args.max_audio_s and audio_s > args.max_audio_s:
         report.update(status="skipped", reason=f"speech {audio_s:.0f}s over cap")
         return report
     if not cues:
-        report.update(status="skipped", reason="no speech segments")
+        report.update(status="skipped", reason="no speech chunks")
         return report
-    windows = [w for w in yf.windows_from_cues(cues, min_s=args.min_s, max_s=args.max_s,
-                                               lead_s=args.lead_s)
-               if w.end - w.start <= args.max_s + 2 * args.lead_s + 1.0]
+    windows = pick_windows(cues, args)
     if not windows:
         report.update(status="skipped", reason="no usable speech window")
         return report
@@ -251,6 +309,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--chunk", type=int, default=8,
                         help="source videos per ASR batch process")
+    parser.add_argument("--chunk-s", type=float, default=10.0,
+                        help="speech-localisation chunk length; keep below --max-s")
     parser.add_argument("--windows-per-video", type=int, default=2)
     parser.add_argument("--min-s", type=float, default=5.0)
     parser.add_argument("--max-s", type=float, default=14.0)
@@ -320,7 +380,8 @@ def main(argv: list[str] | None = None) -> int:
                       file=sys.stderr)
                 break
             chunk = rows[start:start + args.chunk]
-            # Whole-video ASR pass, batched: one transcribe-cli call per chunk.
+            # Speech-localisation pass: wav per video -> fixed chunks -> one
+            # batched transcribe-cli call for every chunk of every video.
             wavs: dict[str, tuple[dict, Path]] = {}
             for row in chunk:
                 clip_id = str(row.get("clip_id"))
@@ -330,8 +391,18 @@ def main(argv: list[str] | None = None) -> int:
                 wav = scratch / f"{clip_id}.wav"
                 if source.is_file() and av.extract_wav(source, wav):
                     wavs[clip_id] = (row, wav)
+            chunk_wavs: list[Path] = []
+            owners: dict[str, tuple[dict, int]] = {}
+            durations: dict[str, float] = {}
+            for clip_id, (row, wav) in wavs.items():
+                parts = chunk_audio(wav, clip_id, args.chunk_s, scratch)
+                durations[clip_id] = audio_duration(wav) or (
+                    len(parts) * args.chunk_s)
+                for wav_part in parts:
+                    owners[wav_part.stem] = (row, len(chunk_wavs))
+                    chunk_wavs.append(wav_part)
             try:
-                heard = transcribe_all([w for _r, w in wavs.values()], args, scratch)
+                heard = transcribe_all(chunk_wavs, args, scratch)
             except RuntimeError as exc:
                 print(f"chunk ASR failed: {exc}", file=sys.stderr)
                 for row, _wav in wavs.values():
@@ -343,8 +414,17 @@ def main(argv: list[str] | None = None) -> int:
                     counts["failed"] = counts.get("failed", 0) + 1
                 report_file.flush()
                 continue
+            per_video: dict[str, list[tuple[int, Path]]] = {}
+            for wav_part in chunk_wavs:
+                row, order = owners[wav_part.stem]
+                per_video.setdefault(str(row.get("clip_id")), []).append(
+                    (order, wav_part))
             for clip_id, (row, wav) in wavs.items():
-                report = label_one(row, work, args, scratch, heard.get(wav.stem))
+                lang = str(row.get("language") or args.lang)
+                parts = [w for _o, w in sorted(per_video.get(clip_id, []))]
+                cues = chunk_cues(parts, heard, args.chunk_s,
+                                  durations.get(clip_id, 0.0), lang)
+                report = label_one(row, work, args, scratch, cues)
                 report_file.write(json.dumps(report, ensure_ascii=False) + "\n")
                 report_file.flush()
                 counts[report["status"]] = counts.get(report["status"], 0) + 1
