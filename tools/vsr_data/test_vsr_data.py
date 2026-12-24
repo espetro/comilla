@@ -823,6 +823,11 @@ class TrimOverhangTest(unittest.TestCase):
         self.assertEqual(plan["status"], "trimmed")
         self.assertEqual(plan["frames_after"], 204)
 
+    def test_plan_accepts_a_window_from_the_fixed_fetcher(self):
+        # Starts at the previous line's end, not one lead pad before the first cue.
+        row = self.row(section=[9.9, 18.05], frames=204)
+        self.assertEqual(to.plan_trim(row, {"vid1": self.cues()}, 204)["status"], "unchanged")
+
     def test_plan_skips_unverifiable_clips(self):
         cues = {"vid1": self.cues()}
         self.assertEqual(to.plan_trim(self.row(video_id="other"), cues, 290)["status"],

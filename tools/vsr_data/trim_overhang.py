@@ -120,6 +120,34 @@ def match_window(row: dict, cues: list[yf.Cue]) -> tuple[float, float] | None:
     return None
 
 
+def is_fixed_window(row: dict, cues: list[yf.Cue]) -> bool:
+    """Whether the section is already what the fixed windows_from_cues emits for this
+    transcript. Its start is clamped to the previous line, so it is not always one
+    lead pad before the first cue and match_window would not find it."""
+    section = row.get("section")
+    transcript = yf.clean_text(str(row.get("transcript", "")))
+    if not section or not transcript:
+        return False
+    lead = yf.DEFAULT_LEAD_S
+    for i, first in enumerate(cues):
+        start = first.start - lead
+        if i:
+            start = max(start, min(first.start, cues[i - 1].end))
+        if abs(max(0.0, start) - float(section[0])) > 0.02:
+            continue
+        for j in range(i, len(cues)):
+            text = yf.clean_text(" ".join(x.text for x in cues[i:j + 1]))
+            if text == transcript:
+                end = cues[j].end + lead
+                if j + 1 < len(cues):
+                    end = min(end, max(cues[j].end, cues[j + 1].start + yf.TAIL_OVERLAP_S))
+                if abs(end - float(section[1])) <= 0.02:
+                    return True
+            if len(text) > len(transcript):
+                break
+    return False
+
+
 def plan_trim(row: dict, cues: dict[str, list[yf.Cue]], frames: int | None) -> dict:
     """The trim decision for one clip. `frames` is the crop's current 25 fps count."""
     plan = {"clip_id": row.get("clip_id"), "status": "unmatched", "head_s": 0.0,
@@ -131,7 +159,10 @@ def plan_trim(row: dict, cues: dict[str, list[yf.Cue]], frames: int | None) -> d
     if frames is None:
         plan["status"] = "no_frames"
         return plan
-    matched = match_window(row, cues[vid])
+    if is_fixed_window(row, cues[vid]):
+        matched = (float(row["section"][0]), float(row["section"][1]))
+    else:
+        matched = match_window(row, cues[vid])
     if matched is None:
         return plan
     new_start, new_end = matched
