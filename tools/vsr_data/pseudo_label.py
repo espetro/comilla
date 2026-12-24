@@ -1,6 +1,6 @@
 # /// script
-# requires-python = ">=3.11"
-# dependencies = []
+# requires-python = "==3.12.*"
+# dependencies = ["mediapipe==1.5.0", "numpy>=2,<3", "sentencepiece>=0.2,<0.3"]
 # ///
 """ASR pseudo-labels for unlabeled fetch rows (PeerTube today, any captionless source).
 
@@ -347,16 +347,22 @@ def main(argv: list[str] | None = None) -> int:
 
     done: dict[str, dict] = {}
     labeled_rows: list[dict] = []
-    if args.resume and pseudo_manifest.exists():
-        labeled_rows = [json.loads(line) for line in
-                        pseudo_manifest.read_text(encoding="utf-8").splitlines()
-                        if line.strip()]
+    recovered: list[dict] = []
     if report_path.exists():
         for line in report_path.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 row = json.loads(line)
                 if row.get("clip_id"):
                     done[str(row["clip_id"])] = row
+                recovered.extend(row.get("manifest") or [])
+    if args.resume and pseudo_manifest.exists():
+        labeled_rows = [json.loads(line) for line in
+                        pseudo_manifest.read_text(encoding="utf-8").splitlines()
+                        if line.strip()]
+    elif args.resume:
+        # A run that died after labeling but before write_outputs (e.g. in
+        # --face-gate) still has every labeled row inside the report ledger.
+        labeled_rows = recovered
     skip = {cid for cid, r in done.items()
             if r.get("status") in ("done", "skipped")
             or (r.get("status") == "failed" and not args.retry_failed)}
