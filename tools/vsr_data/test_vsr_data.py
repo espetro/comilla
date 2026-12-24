@@ -10,12 +10,14 @@ tokenizer. The first run downloads the pinned face model. The Swift parity test 
 
 from __future__ import annotations
 
+import argparse
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import cv2
@@ -23,6 +25,7 @@ import numpy as np
 import sentencepiece
 
 sys.path.insert(0, str(Path(__file__).parent))
+import bulk_wave as bw
 import candidate_filter as cf
 import crop_video as cv
 import dataset_manifest as dm
@@ -193,6 +196,26 @@ class Converter(unittest.TestCase):
             with self.subTest(row), self.assertRaises(SystemExit):
                 cv.load_manifest(self.manifest("bad.jsonl", row), self.register)
 
+    def test_resume_does_not_need_deleted_sources(self):
+        out = self.folder / "resume"
+        cv.convert(self.manifest("resume.jsonl", {"clip_id": "good"}), out,
+                   landmarks=self.landmarks, register=self.register)
+        first = json.loads((out / "manifest.jsonl").read_text())
+        original = self.folder / "face.mp4"
+        original.rename(self.folder / "face-away.mp4")
+        try:
+            done, skipped = cv.convert(
+                self.manifest("resume.jsonl", {"clip_id": "good"},
+                              {"clip_id": "new", "video_path": "face-away.mp4"}),
+                out, landmarks=self.landmarks, register=self.register)
+        finally:
+            (self.folder / "face-away.mp4").rename(original)
+        self.assertEqual((done, skipped), (2, 0))
+        self.assertEqual((out / "manifest.jsonl").read_text().count("\n"), 2)
+        skipped_text = (out / "skipped.jsonl").read_text()
+        self.assertEqual(json.loads(skipped_text) if skipped_text else [], [])
+        self.assertTrue(first["crop_path"])
+
     def test_real_register_parses(self):
         statuses = cv.corpus_statuses(cv.REGISTER)
         for name in ("GRID", "AMI Meeting Corpus", "Lombard GRID", "DeepLips"):
@@ -313,6 +336,13 @@ class CandidateFilter(unittest.TestCase):
         self.assertEqual([r["video_id"] for r in ranked], ["good"])
         self.assertEqual(len(cf.rank_rows(rows, "en", limit=1)), 1)
 
+    def test_visual_negatives_are_hard_gates(self):
+        for title in ("WordPress tutorial interview", "Elden Ring walkthrough review",
+                      "My piano lesson", "Excel webinar"):
+            with self.subTest(title=title):
+                self.assertIsNone(cf.score_row(self.row(title=title)))
+        self.assertIsNotNone(cf.score_row(self.row(title="Vlog interview: my daily routine")))
+
     def test_resume_statuses(self):
         work = Path(tempfile.mkdtemp())
         try:
@@ -326,6 +356,31 @@ class CandidateFilter(unittest.TestCase):
             self.assertEqual(yf.load_report_statuses(work / "missing.jsonl"), {})
         finally:
             shutil.rmtree(work)
+
+
+class BulkWave(unittest.TestCase):
+    def test_low_disk_pauses_before_fetch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            args = argparse.Namespace(data_root=root, min_free_gib=1024 * 1024)
+            self.assertEqual(bw.wave(args), 75)
+
+    def test_crop_pending_deletes_only_processed_sections(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            work = root / "work"
+            videos = work / "videos"
+            videos.mkdir(parents=True)
+            (work / "manifest.jsonl").write_text(json.dumps(
+                {"clip_id": "one", "video_path": "videos/one.mp4"}) + "\n")
+            (root / "data" / "batch").mkdir(parents=True)
+            (videos / "one.mp4").write_bytes(b"section")
+            (videos / "unlisted.mp4").write_bytes(b"not in ledger")
+            with unittest.mock.patch.object(bw.subprocess, "run",
+                                            return_value=subprocess.CompletedProcess([], 0)):
+                self.assertEqual(bw.crop_pending(work, root / "data", "batch", 0), 0)
+            self.assertFalse((videos / "one.mp4").exists())
+            self.assertTrue((videos / "unlisted.mp4").exists())
 
 
 class DatasetManifest(unittest.TestCase):
