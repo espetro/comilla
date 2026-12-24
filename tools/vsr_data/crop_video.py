@@ -38,6 +38,7 @@ MAX_GAP = 0.5  # a longer gap starts a new track
 UTTERANCE_GAP = 0.32  # Recording.swift ends the utterance here
 STEP = 0.04  # 25 fps
 SIDE = 96  # training crop; its centre 88x88 is the on-device crop
+PRE_CROP_MAX_SIDE = 256  # square frames at or under this side are already mouth crops
 
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
              "face_landmarker/float16/1/face_landmarker.task")
@@ -298,6 +299,63 @@ def first_face_time(path: Path, landmarks) -> float:
         if landmarks(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)) is not None:
             return time
     raise Skip("no usable face")
+
+
+def is_pre_cropped(path: Path) -> bool:
+    """True when the clip already is a small square mouth crop, not a full frame."""
+    import cv2
+
+    if not path.is_file():
+        return False
+    capture = cv2.VideoCapture(str(path))
+    try:
+        ok, frame = capture.read()
+    finally:
+        capture.release()
+    if not ok:
+        return False
+    height, width = frame.shape[:2]
+    return width == height and 0 < width <= PRE_CROP_MAX_SIDE
+
+
+def pre_cropped_clip(path: Path, max_frames: int) -> tuple[np.ndarray, float, float]:
+    """Decodes an already-cropped clip to 25 fps 96x96 gray frames.
+
+    Same return shape as crop_clip: (crops, coverage, first frame's seconds).
+    Coverage is 1.0 because no face detection runs; the first frame sits at
+    the clip's own start, so audio lines up from 0.
+    """
+    import cv2
+
+    if not path.is_file():
+        raise Skip("video not found")
+    samples, total = [], 0
+    for time, bgr in frames(path):
+        total += 1
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        if gray.shape[0] != gray.shape[1]:
+            raise Skip(f"pre-cropped clip is {gray.shape[1]}x{gray.shape[0]}, not square")
+        if gray.shape[0] != SIDE:
+            gray = cv2.resize(gray, (SIDE, SIDE), interpolation=cv2.INTER_AREA)
+        samples.append((time, gray))
+        if total > max_frames * 10:  # bounds memory for a mistakenly long input
+            raise Skip("video is far longer than --max-frames")
+    if not samples:
+        raise Skip("no frames")
+    out = resample(samples)
+    if len(out) > max_frames:
+        raise Skip(f"{len(out)} frames at 25 fps, more than {max_frames}; split the clip")
+    return np.stack(out), 1.0, samples[0][0]
+
+
+def media_duration(path: Path) -> float | None:
+    """Container duration in seconds, or None when ffprobe cannot read it."""
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                            "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    try:
+        return float(probe.stdout.strip())
+    except ValueError:
+        return None
 
 
 def write_video(path: Path, crops: np.ndarray) -> None:
