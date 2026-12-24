@@ -34,7 +34,7 @@ import youtube_fetch as yf
 
 # Thresholds were set on YouTube-Commons en clips, see docs/research/2026-12-24-asr-validation.md.
 DEFAULT_PASS = 0.15  # mismatch at or below this passes
-DEFAULT_REJECT = 0.40  # core mismatch above this rejects
+DEFAULT_REJECT = 0.30  # core mismatch above this rejects
 MIN_SPEECH_WORDS = 3
 
 ANNOTATION = re.compile(r"\[[^\]]*\]|\([^)]*\)|♪[^♪]*♪|[♪♫]|>>+")
@@ -67,47 +67,39 @@ def normalize(text: str, lang: str = "en") -> list[str]:
     return [w for w in words if w and w not in FILLERS]
 
 
-def align(caption: list[str], heard: list[str]) -> str:
-    """Levenshtein path, one op per step: = match, S substitution, D caption word not
-    heard, I heard word missing from the caption."""
-    n, m = len(caption), len(heard)
-    cost = [[i + j if not i or not j else 0 for j in range(m + 1)] for i in range(n + 1)]
-    for i in range(1, n + 1):
-        for j in range(1, m + 1):
-            cost[i][j] = min(cost[i - 1][j - 1] + (caption[i - 1] != heard[j - 1]),
-                             cost[i - 1][j] + 1, cost[i][j - 1] + 1)
-    ops, i, j = [], n, m
-    while i or j:
-        if i and j and cost[i][j] == cost[i - 1][j - 1] + (caption[i - 1] != heard[j - 1]):
-            ops.append("=" if caption[i - 1] == heard[j - 1] else "S")
-            i, j = i - 1, j - 1
-        elif i and cost[i][j] == cost[i - 1][j] + 1:
-            ops.append("D")
-            i -= 1
-        else:
-            ops.append("I")
-            j -= 1
-    return "".join(reversed(ops))
+def align(caption: list[str], heard: list[str], *, free_ends: bool = False) -> tuple[int, int, int]:
+    """Word edit distance as (errors, start, end): heard[start:end] is what the caption was
+    compared with. free_ends lets words heard before and after the caption cost nothing."""
+    # Each cell is (cost, index in heard where this alignment started).
+    row = [(0, j) if free_ends else (j, 0) for j in range(len(heard) + 1)]
+    for i, word in enumerate(caption, 1):
+        previous, row = row, [(i, 0)]
+        for j, other in enumerate(heard, 1):
+            row.append(min((previous[j - 1][0] + (word != other), previous[j - 1][1]),
+                           (previous[j][0] + 1, previous[j][1]),
+                           (row[j - 1][0] + 1, row[j - 1][1])))
+    # Ties take the longer span, so a misheard last word counts as heard, not as deleted.
+    end = min(reversed(range(len(row))), key=lambda j: row[j][0]) if free_ends else len(heard)
+    return row[end][0], row[end][1], end
 
 
 def score(caption: str, heard: str, lang: str = "en") -> dict:
     ref, hyp = normalize(caption, lang), normalize(heard, lang)
-    ops = align(ref, hyp)
-    lead = len(ops) - len(ops.lstrip("I"))
-    trail = len(ops) - len(ops.rstrip("I")) if ref else 0
-    errors = len(ops) - ops.count("=")
-    longest = max(len(ref), len(hyp), 1)
+    errors = align(ref, hyp)[0]
+    core_errors, start, end = align(ref, hyp, free_ends=True)
+    if not ref:
+        core_errors, start, end = len(hyp), 0, len(hyp)
     common = sum(min(ref.count(w), hyp.count(w)) for w in set(ref))
     return {
         "caption_words": len(ref),
         "asr_words": len(hyp),
         # 0 = identical, 1 = nothing in common.
-        "mismatch": round(errors / longest, 4),
+        "mismatch": round(errors / max(len(ref), len(hyp), 1), 4),
         # Same, ignoring words heard only before or after the captioned span.
-        "core_mismatch": round((errors - lead - trail) / max(longest - lead - trail, 1), 4),
+        "core_mismatch": round(core_errors / max(len(ref), end - start, 1), 4),
         "token_f1": round(2 * common / max(len(ref) + len(hyp), 1), 4),
-        "lead_extra": lead,
-        "trail_extra": trail,
+        "lead_extra": start,
+        "trail_extra": len(hyp) - end,
     }
 
 

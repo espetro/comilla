@@ -653,6 +653,11 @@ class AsrValidateTest(unittest.TestCase):
         self.assertEqual(scores["core_mismatch"], 0)
         self.assertEqual(result, ("flag", ["boundary"]))
 
+    def test_a_misheard_last_word_does_not_hide_the_overrun(self):
+        scores, _ = self.check("the exclusive nature of yahweh",
+                               "the exclusive nature of yahuwah there is no other")
+        self.assertEqual((scores["trail_extra"], scores["core_mismatch"]), (4, 0.2))
+
     def test_wrong_text_and_silence_are_rejected(self):
         self.assertEqual(self.check("the quick brown fox jumps", "please subscribe to my channel")[1],
                          ("reject", ["text_mismatch"]))
