@@ -32,6 +32,7 @@ def _write_fork(root: Path) -> Path:
     (fork / "datamodule").mkdir(parents=True)
     (fork / "train.py").write_text(
         "import os\n"
+        "from datamodule.data_module import DataModule\n"
         "from pytorch_lightning.loggers import WandbLogger\n"
         "def get_trainer(args):\n"
         "    return Trainer(\n"
@@ -46,6 +47,9 @@ def _write_fork(root: Path) -> Path:
         '        logger=WandbLogger(name=args.exp_name, project="auto_avsr_lipreader", group=args.group_name),\n'
         "        gradient_clip_val=10.0,\n"
         "    )\n"
+        "def get_lightning_module(args):\n"
+        "    from lightning import ModelModule\n"
+        "    return ModelModule(args)\n"
         "def cli_main():\n"
         "    checkpoint = ModelCheckpoint(\n"
         "        save_last=True,\n"

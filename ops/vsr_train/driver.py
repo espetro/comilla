@@ -24,6 +24,9 @@ AUTO_AVSR_PIN = "182b62837773ab01052d4ac21ef1d2203ea7d267"
 # of imported as a package.
 QAT_RUNTIME_NAME = "qat_runtime.py"
 QAT_SCHEDULES = ("none", "final-fraction")
+SSL_RUNTIME_NAME = "ssl_runtime.py"
+SSL_CONFIG_ENV = "COMILLA_SSL_CONFIG"
+OBJECTIVES = ("supervised", "ssl-raven")
 
 
 def _qat_runtime_path() -> Path:
@@ -73,6 +76,16 @@ class TrainConfig:
     qat_fraction: float = 0.25
     qat_bits: int = 8
     qat_include_decoder: bool = False  # decoder ships FP32 today
+    # "ssl-raven" swaps train.py onto ssl_raven.py (audio-visual masked
+    # prediction, no transcripts). The ssl_* values only apply to it.
+    objective: str = "supervised"
+    ssl_mask_prob: float = 0.2
+    ssl_mask_length: int = 3
+    ssl_ema_momentum: float = 0.999
+    ssl_predictor_dim: int = 512
+    ssl_predictor_blocks: int = 2
+    ssl_encoder_blocks: int = 12  # fewer only for mechanics checks
+    ssl_weight_decay: float = 0.04
     env: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -90,6 +103,15 @@ class TrainConfig:
             raise ValueError(f"qat_fraction must be in [0,1], got {self.qat_fraction}")
         if self.qat_bits not in (4, 8):
             raise ValueError(f"qat_bits must be 4 or 8, got {self.qat_bits}")
+        if self.objective not in OBJECTIVES:
+            raise ValueError(f"objective must be one of {OBJECTIVES}, got {self.objective!r}")
+        if self.objective != "supervised":
+            if self.qat_schedule != "none":
+                raise ValueError("QAT applies to supervised fine-tuning, not SSL pretraining")
+            if not 0.0 < self.ssl_mask_prob < 1.0 or self.ssl_mask_length < 1:
+                raise ValueError("ssl_mask_prob must be in (0,1) and ssl_mask_length >= 1")
+            if not 0.0 < self.ssl_ema_momentum <= 1.0:
+                raise ValueError(f"ssl_ema_momentum must be in (0,1], got {self.ssl_ema_momentum}")
 
 
 @dataclass(frozen=True)
@@ -187,6 +209,57 @@ _TORCHCODEC_PATCH = Patch(
 )
 
 
+def _objective_patches(config: TrainConfig) -> list[Patch]:
+    """Point ``train.py`` at the module and datamodule for ``config.objective``.
+
+    Always rendered, so a clone patched for SSL goes back to supervised.
+    """
+    ssl = config.objective == "ssl-raven"
+    return [
+        Patch(
+            "train.py",
+            "from datamodule.data_module import DataModule\n",
+            "from ssl_runtime import SSLDataModule as DataModule\n" if ssl
+            else "from datamodule.data_module import DataModule\n",
+            f"datamodule for {config.objective}",
+            pattern=r"from (?:datamodule\.data_module import DataModule|ssl_runtime import SSLDataModule as DataModule)\n",
+        ),
+        Patch(
+            "train.py",
+            "    from lightning import ModelModule\n",
+            "    from ssl_runtime import SSLModule as ModelModule\n" if ssl
+            else "    from lightning import ModelModule\n",
+            f"lightning module for {config.objective}",
+            pattern=r"    from (?:lightning import ModelModule|ssl_runtime import SSLModule as ModelModule)\n",
+        ),
+    ]
+
+
+def ssl_env(config: TrainConfig) -> dict[str, str]:
+    """The SSL settings the runtime reads; empty for supervised runs."""
+    if config.objective == "supervised":
+        return {}
+    return {SSL_CONFIG_ENV: json.dumps({
+        "mask_prob": config.ssl_mask_prob,
+        "mask_length": config.ssl_mask_length,
+        "ema_momentum": config.ssl_ema_momentum,
+        "predictor_dim": config.ssl_predictor_dim,
+        "predictor_blocks": config.ssl_predictor_blocks,
+        "encoder_blocks": config.ssl_encoder_blocks,
+        "weight_decay": config.ssl_weight_decay,
+        "num_workers": config.num_workers,
+    })}
+
+
+def prepare_ssl(fork: Path, runtime_path: Path | None = None) -> bool:
+    """Copy the SSL runtime next to the clone; returns True when it exists."""
+    src = runtime_path or Path(__file__).resolve().parent / "ssl_raven.py"
+    if not src.is_file():
+        return False
+    (Path(fork) / SSL_RUNTIME_NAME).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    return True
+
+
 def build_patches(config: TrainConfig) -> list[Patch]:
     """Render the patch list for ``config`` against the pinned clone."""
     logger_import_old = "from pytorch_lightning.loggers import WandbLogger\n"
@@ -199,6 +272,7 @@ def build_patches(config: TrainConfig) -> list[Patch]:
                               "drop WandbLogger import")
 
     patches = [
+        *_objective_patches(config),
         logger_import,
         Patch(
             "train.py",
@@ -348,6 +422,10 @@ def apply_patches(fork: Path, config: TrainConfig) -> list[str]:
                 "the QAT runtime must be shipped with the driver"
             )
         applied.append("QAT runtime copied to the clone")
+    if config.objective == "ssl-raven":
+        if not prepare_ssl(fork):
+            raise SystemExit("objective is ssl-raven but ops/vsr_train/ssl_raven.py is missing")
+        applied.append("SSL runtime copied to the clone")
     for patch in build_patches(config):
         path = Path(fork) / patch.rel
         text = path.read_text(encoding="utf-8")
@@ -436,6 +514,7 @@ def run(
     cmd = [python, str(Path(fork) / "train.py"), *argv[2:]]
     env = os.environ.copy()
     env.update(config.env)
+    env.update(ssl_env(config))
     log_path = Path(log_path) if log_path else Path(f"{config.exp_name}.train.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     print("TRAIN-CMD " + json.dumps(cmd), flush=True)
