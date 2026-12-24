@@ -32,6 +32,8 @@ import candidate_filter as cf
 import crop_video as cv
 import dataset_manifest as dm
 import export_history
+import peertube_fetch as pf
+import pseudo_label as pl
 import trim_overhang as to
 import youtube_fetch as yf
 
@@ -810,6 +812,70 @@ class AsrValidateTest(unittest.TestCase):
         scores, result = self.check(">> [Applause] thank you all very much", "Thank you all very much.")
         self.assertEqual(scores["mismatch"], 0)
         self.assertEqual(result, ("flag", ["annotation_in_caption"]))
+
+
+class PeerTubeFetchTest(unittest.TestCase):
+    def video(self, **kw):
+        base = {"uuid": "abc-123-def", "name": "Interview with a researcher",
+                "description": "a long talk about our new results",
+                "duration": 1800, "licence": {"id": 1, "label": "Attribution"},
+                "category": {"id": 27, "label": "Education"},
+                "language": {"id": "en"},
+                "channel": {"name": "lab", "displayName": "The Lab",
+                            "host": "tube.example.org"}}
+        base.update(kw)
+        return base
+
+    def test_license_whitelist(self):
+        for good in ("Attribution", "CC0", "Public domain",
+                     "Free of known copyright restrictions"):
+            self.assertIsNotNone(pf.license_ok(good), good)
+        for bad in ("Attribution - Share Alike", "Attribution - Non Commercial",
+                    "Attribution - Non Commercial - Share Alike",
+                    "Attribution - No Derivatives", "All Rights Reserved",
+                    "Unknown", "", None):
+            self.assertIsNone(pf.license_ok(bad), bad)
+
+    def test_score_prefers_talks_over_games(self):
+        talk = pf.score_video(self.video())
+        game = pf.score_video(self.video(
+            name="Minecraft let\'s play ep 42", category={"id": 7, "label": "Gaming"}))
+        self.assertIsNotNone(talk)
+        self.assertIsNotNone(game)
+        self.assertGreater(talk[0], game[0])
+        self.assertIn("category:+education", talk[1])
+
+    def test_hard_visual_negative_gates(self):
+        self.assertIsNone(pf.score_video(self.video(name="Screencast: excel tutorial")))
+
+    def test_pick_file_prefers_small_lowres_with_av(self):
+        files = [
+            {"fileUrl": "https://m/x-1080.mp4", "hasAudio": True, "hasVideo": True,
+             "size": 900_000_000, "resolution": {"height": 1080}},
+            {"fileUrl": "https://m/x-360.mp4", "hasAudio": True, "hasVideo": True,
+             "size": 200_000_000, "resolution": {"height": 360}},
+            {"fileUrl": "https://m/x-audio.mp3", "hasAudio": True, "hasVideo": False,
+             "size": 10, "resolution": {"height": 0}},
+        ]
+        self.assertEqual(pf.pick_file(files, 480)["fileUrl"], "https://m/x-360.mp4")
+        self.assertIsNone(pf.pick_file([files[2]], 480))
+        self.assertIsNone(pf.pick_file([], 480))
+
+
+class PseudoLabelTest(unittest.TestCase):
+    def test_segment_cues_reads_transcribe_cli_shape(self):
+        cues = pl.segment_cues([
+            {"t0_ms": 1500, "t1_ms": 4200, "text": "hello there"},
+            {"t0_ms": 5000, "t1_ms": 9000, "text": "general kenobi"},
+            {"t0_ms": "bad", "t1_ms": 1, "text": "ignored"},
+            "not-a-dict",
+        ])
+        self.assertEqual([(c.start, c.end, c.text) for c in cues],
+                         [(1.5, 4.2, "hello there"), (5.0, 9.0, "general kenobi")])
+
+    def test_csv_quote(self):
+        self.assertEqual(pl.csv_quote("plain text"), "plain text")
+        self.assertEqual(pl.csv_quote('say "hi", ok'), '"say ""hi"", ok"')
 
 
 if __name__ == "__main__":
