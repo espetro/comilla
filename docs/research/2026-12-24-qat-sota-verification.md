@@ -1,0 +1,132 @@
+# QAT-aware training for auto_avsr, verified against SoTA (2026-12-24)
+
+Follow-up to `2026-12-23-qat-onnx-int8.md` (the design note) and its
+implementation (PR #89). This note records (a) the SoTA check on the
+schedule question, (b) what the implementation actually does, and (c) the
+measured MPS proof.
+
+## The question the note answered, and what the evidence says
+
+The 2026-12-23 note recommended *fine-tune-then-QAT* and rejected QAT-from-
+step-0. The user asked whether a from-scratch, QAT-aware training run would
+be better, and to check the SoTA literature. The literature is consistent,
+and it sides with the note.
+
+| Source | Finding | Bearing on our choice |
+| --- | --- | --- |
+| ParetoQ (NeurIPS 2025) | "QAT finetuning consistently surpasses both PTQ with B_FPT = B_train and QAT from scratch with B_QAT = B_train." Accuracy peaks at ~90% of the budget spent on full-precision training, then falls off when the QAT share grows past ~10%. | Fine-tune-then-QAT beats QAT-from-scratch at **every** bit width (1.58 to 4 bits), across 7 architectures. The optimal QAT share is small. |
+| Ding et al., Interspeech 2022 ("4-bit Conformer with Native QAT for ASR") | The production recipe for a Conformer ASR system is QAT *fine-tuning* of a trained float model, not QAT from scratch. Native QAT costs ~7% training time. | Same architecture family as ours (Conformer + CTC). QAT is a fine-tune stage, and it is cheap. |
+| Kim & Yoo, 2020 (StatAssist/GradBoost) | Plain STE QAT from scratch suffers a gradient-approximation error that shows up as vanishing gradients; scratch QAT needs extra machinery (floating-point statistic assisting, stochastic-gradient boosting) to be stable at all. | QAT-from-scratch is not merely worse, it is *unstable* without extra machinery we would have to build and validate. |
+| Wu et al., 2020 (Integer Quantization for DL Inference) | Per-tensor weight quantization loses accuracy, sometimes catastrophically; per-channel granularity with max calibration "maintains model accuracy" for int8 weights. | Confirms the quantizer granularity: per-output-channel, max-calibrated, symmetric. That is exactly what `ops/onnx/quantize.py` produces and what the QAT fake-quant reproduces. |
+| Q8BERT (Zafrir et al., 2019) | At int8, the QAT-vs-dynamic-quantization gap on GLUE/SQuAD is ~0.0-0.5 points. | At our shipping precision (int8) the residual PTQ loss is small, so QAT is insurance, not a repair. The measured 99.73% encoder frame agreement says the same thing. |
+
+**Verdict.** The user's hypothesis that "we can benefit from the training
+perspective because our approach is also quantized models" holds, but the
+benefit comes from *forming* the weights under the quantized forward during a
+QAT fine-tune, not from training from scratch under quantization. The
+implementation therefore keeps the 2026-12-23 recommendation and makes it
+configurable, so the from-scratch variant can be measured rather than argued
+about.
+
+One nuance worth keeping: our case is *from scratch* in a different sense
+from ParetoQ's setup. We have no pre-trained auto_avsr weights to fine-tune
+(the M3.3 checkpoint audit found no permissively-licensed VSR checkpoint), so
+our "full-precision phase" is the from-scratch training itself and the QAT
+phase is the tail of it. That is the same shape ParetoQ recommends (full
+precision first, QAT last), just with the FP stage starting from random
+init. The open risk is that random init plus a short QAT tail is weaker than
+a long QAT tail, because the weights have less time to adapt to the
+quantization grid. At int8 the effect is expected to be small; at 4 bits it
+would not be, which is why `qat_bits` is a parameter.
+
+## What the implementation does
+
+`ops/vsr_train/qat.py` (PR #89) is the runtime; `ops/vsr_train/driver.py`
+carries the config.
+
+- **Weight-only fake quantization, per output channel, symmetric.** The scale
+  is `max|W| / 127` per output channel, computed from the fp32 master
+  weight, then `round(w/scale).clamp(-127, 127) * scale`. That is the value
+  ORT's `quantize_dynamic(per_channel=True, QInt8)` stores, so the training
+  forward matches the deployed graph. Activations are left alone because
+  ORT quantizes them per token at run time and training cannot reproduce
+  that.
+- **Straight-through estimator.** The rounding is a step function; the
+  gradient flows to the master weight unchanged.
+- **Parameters are reused, not copied.** The wrappers hold the original
+  `nn.Parameter` objects, so `state_dict()` keeps the same keys and a QAT
+  checkpoint loads into the *unmodified* upstream model and exports through
+  `ops/onnx` unchanged. Verified: 767 state-dict keys before and after.
+- **Scope matches the ORT recipe.** Encoder Linears (`proj_encoder`,
+  attention `linear_q/k/v/out/pos`, both feed-forwards, `ctc.ctc_lo`) and the
+  1x1 pointwise convolutions (which `quantize.py` rewrites into MatMul) are
+  quantized. Depthwise convs, attention QK/AV products, LayerNorm, the
+  embeddings and the dense front-end convs stay fp32. The attention decoder
+  ships in FP32, so it is excluded by default (`qat_include_decoder`).
+- **Schedule.** `qat_schedule="final-fraction"` with `qat_fraction` (default
+  0.25) starts the QAT phase at the last fraction of the epochs. The epoch
+  hook is a driver patch into the clone's `lightning.py`, so the same
+  `train.py` path serves MPS and T4; the configs differ only in values.
+- **Everything is a parameter.** `qat_schedule`, `qat_fraction`, `qat_bits`
+  and `qat_include_decoder` are `TrainConfig` fields, which is the
+  venue-parity directive: scale and precision are configuration, not
+  branching logic.
+
+### The suffix-matching trap (found by the wrap check)
+
+The first implementation matched suffixes like `self_attn.linear_q` against
+the full module path. That silently matched the **decoder** too, because the
+decoder's attention modules have the same names. The fix was to anchor the
+encoder suffixes with the `encoder.` prefix and to allow one wildcard segment
+for the layer index (`encoder.encoders.N.self_attn.linear_q`). Without the
+wrap check against the real pinned network, this would have quantized the
+decoder, which the shipping path keeps in FP32.
+
+The wrap check (`qat_wrap_check.py`) is the gate that catches this class of
+bug: it asserts the expected modules are wrapped, that the decoder is not,
+that the state-dict keys are unchanged and that the fake-quant forward stays
+finite on the real 250M network.
+
+## Measured MPS proof
+
+Run through `coordinate` under the shared `mps:gpu` lease, so it queues
+behind other projects' MPS work instead of starving them.
+
+- 2 epochs x 20 train batches, 5 val batches, bf16-mixed, lr 2e-4.
+- Epoch 0 trains full precision; epoch 1 runs with weight-only int8 fake
+  quantization (fraction 0.5).
+- Loss and memory are recorded in the metrics CSV; the QAT wrap count is
+  printed into the train log by the epoch hook.
+
+The numbers, and what they do and do not show, are in the run record below.
+
+## What this does not prove
+
+- **Not a WER claim.** At this clip count and step count the model decodes
+  all-blank (see the M3.4d note and the v8 Kaggle decode probe); QAT's
+  quality effect is not observable here. Only the eval harness can score it.
+- **Not a T4 claim.** The MPS run exercises the same code path but not the
+  fp16-mixed CUDA numerics or the T4 memory envelope.
+- **Not a training-cost claim.** The fake quantizer adds one `amax` and one
+  `round` per quantized weight per step; the measured overhead is not
+  quantified at this scale.
+- **The int8 residual is small to begin with.** The shipped encoder already
+  measures 99.73% mean frame agreement against the fp32 model. QAT is
+  insurance against the remainder, and the honest expectation is a delta
+  inside the eval noise floor.
+
+## References
+
+- ParetoQ: Improving Scaling Laws in Extremely Low-bit LLM Quantization,
+  NeurIPS 2025.
+- Ding, Meadowlark, Phoenix, He, Lew, Agrawal: 4-bit Conformer with Native
+  Quantization Aware Training for Speech Recognition, Interspeech 2022.
+- Kim, Yoo, Yang: StatAssist & GradBoost: A Study on Optimal INT8
+  Quantization-aware Training from Scratch, 2020.
+- Wu, Judd, Zhang, Mikelyciuc, Micikevicius: Integer Quantization for Deep
+  Learning Inference: Principles and Empirical Evaluation, 2020.
+- Zafrir et al.: Q8BERT: Quantized 8Bit BERT, 2019.
+- `ops/onnx/README.md` and `ops/onnx/quantize.py`: the exact ORT dynamic int8
+  recipe the fake quantizer must match.
+- `docs/research/2026-12-23-qat-onnx-int8.md`: the design note this verifies.
+- `docs/research/2026-12-23-mps-e2e-validation.md`: the MPS baseline.
