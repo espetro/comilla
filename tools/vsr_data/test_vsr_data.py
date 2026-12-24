@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 import unittest.mock
 from pathlib import Path
 
@@ -863,6 +864,21 @@ class TrimOverhangTest(unittest.TestCase):
             to.trim_video(src, dst, 10, 60)
             self.assertEqual(to.count_frames(dst), 50)
             self.assertIsNone(to.count_frames(Path(tmp) / "missing.mp4"))
+
+    def test_trim_audio_follows_the_video_cut(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not on PATH")
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "c.mp4"
+            to.trim_audio(video, 10, 50)  # no wav: a no-op
+            wav = video.with_suffix(".wav")
+            with wave.open(str(wav), "wb") as out:
+                out.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+                out.writeframes(b"\0\0" * 6400 + b"\1\0" * 57600)  # 4 s, marker at 0.4 s
+            to.trim_audio(video, 10, 50)
+            with wave.open(str(wav), "rb") as cut:
+                self.assertEqual(cut.getnframes(), 32000)
+                self.assertEqual(cut.readframes(1), b"\1\0")
 
     def test_update_labels_rewrites_only_trimmed_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
