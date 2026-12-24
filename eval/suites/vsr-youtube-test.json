@@ -16,6 +16,7 @@
     "args": ["{clip}"],
     "env": {
       "COMILLA_EVAL_MODEL_PATH": "../datasets/vsr-youtube-test/models/encoder_ctc.int8.onnx",
+      "COMILLA_EVAL_DECODER": "../datasets/vsr-youtube-test/models/decoder_step.onnx",
       "COMILLA_EVAL_DECODE_MODE": "beam"
     }
   },
