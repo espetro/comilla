@@ -47,7 +47,7 @@ OUT_DIR/
   skipped.jsonl                             clip_id, video_path, reason
 ```
 
-Every accepted clip also gets a same-stem `.wav` next to its `.mp4`, extracted before the source section can be deleted: 16 kHz mono `pcm_s16le` starting at the first cropped frame and spanning `frames`/25 s, the layout `ops/vsr_train/ssl_prepare.py` and auto_avsr's `load_audio` read. A section with no audio stream keeps its crop and is marked `"audio": "none"` in `manifest.jsonl` instead of failing the clip. `backfill_audio.py` writes the same wavs for sections that still exist under a fetch work dir after the fact.
+Every accepted clip also gets a same-stem `.wav` next to its `.mp4`, extracted before the source section can be deleted: 16 kHz mono `pcm_s16le` starting at the first cropped frame and spanning `frames`/25 s, the layout `ops/vsr_train/ssl_prepare.py` and auto_avsr's `load_audio` read. A section with no audio stream keeps its crop and is marked `"audio": "none"` in `manifest.jsonl` instead of failing the clip. `backfill_audio.py` writes the same wavs for sections that still exist under a fetch work dir after the fact; `refetch_audio.py` re-downloads the section window for accepted clips whose section was already deleted, then writes the wav the same way.
 
 `<dataset>` is a slug of `provenance_id`, so each source stays separable. `OUT_DIR` must be empty. Keep it out of git.
 
@@ -206,7 +206,7 @@ uv run tools/vsr_data/trim_overhang.py --captions $CAPTIONS --tree TREE_DIR --re
 
 ### Merging accepted crops into auto_avsr
 
-`dataset_manifest.py` scans crop batches, checks the provenance register and assigns stable speaker-disjoint splits. It does not fill or run eval suites here. `kaggle_export.py` combines batches without copying media on the same APFS volume and writes tokenized export CSVs; `to_auto_avsr.py` converts and verifies the training tree. Start from the accepted `bulk-s0` and `bulk-s1` crops, not the 46-clip initial `comilla-vsr-autoavsr` tree.
+`dataset_manifest.py` scans crop batches, checks the provenance register and assigns stable speaker-disjoint splits. It does not fill or run eval suites here. `kaggle_export.py` combines batches without copying media on the same APFS volume and writes tokenized export CSVs; `to_auto_avsr.py` converts and verifies the training tree. The export carries each clip's same-stem `.wav` when the batch has one, and the converted tree keeps it beside the mp4 in `<dataset>_video_seg16s/`, which is where `ssl_prepare.py`'s output and auto_avsr's `load_audio` look for it. Start from the accepted `bulk-s0` and `bulk-s1` crops, not the 46-clip initial `comilla-vsr-autoavsr` tree.
 
 ```bash
 python3 tools/vsr_data/dataset_manifest.py "$DATA" \

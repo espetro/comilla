@@ -41,9 +41,12 @@ Upstream: ``mpc001/auto_avsr`` at ``182b62837773ab01052d4ac21ef1d2203ea7d267``
   timings. Our export has no word timings, so the converter refuses clips
   longer than one segment instead of mislabelling them.
 
-* Video only. Upstream's video branch (``datamodule/av_dataset.py``) reads
-  the mp4 and the label row; the ``.wav`` sibling belongs to the audio
-  branch, which this contract does not use.
+* Audio sibling. The SSL path (``ops/vsr_train/ssl_prepare.py`` and
+  ``ssl_raven.PairDataset``) reads ``load_audio(path)``, which opens
+  ``path[:-4] + ".wav"`` — a same-stem 16 kHz mono wav beside the mp4. The
+  converter carries the export's ``<dataset>_video/<clip>.wav`` into
+  ``<dataset>_video_seg16s/`` when the batch produced one; clips whose source
+  had no audio stream convert without it.
 
 Stdlib only, on purpose: the converter has to run in the same place as
 ``tools/vsr_data/crop_video.py`` without pulling torch into the data tools.
@@ -170,6 +173,7 @@ class ConvertReport:
     label_files: dict[str, int] = field(default_factory=dict)
     media: list[str] = field(default_factory=list)
     text: list[str] = field(default_factory=list)
+    audio: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -222,6 +226,7 @@ def convert_export(
         <out_root>/
           labels/<dataset>_<split>_transcript_lengths_seg16s.csv
           <dataset>/<dataset>_video_seg16s/<clip>.mp4
+          <dataset>/<dataset>_video_seg16s/<clip>.wav   when the export has one
           <dataset>/<dataset>_text_seg16s/<clip>.txt
 
     Nothing is downloaded and nothing is trained here. Clips longer than one
@@ -300,6 +305,16 @@ def convert_export(
                 target_media.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(source_media), str(target_media))
             report.media.append(str(target_media))
+
+            source_wav = source_media.with_suffix(".wav")
+            if source_wav.is_file():
+                target_wav = target_media.with_suffix(".wav")
+                if copy:
+                    shutil.copy2(source_wav, target_wav)
+                else:
+                    target_wav.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(source_wav), str(target_wav))
+                report.audio.append(str(target_wav))
 
             source_text = export_dir / dataset / f"{dataset}_text" / f"{source_rel.stem}.txt"
             if source_text.is_file():

@@ -19,11 +19,15 @@ manifest README.
 The export layout is what ``to_auto_avsr.py convert`` reads::
 
     EXPORT_DIR/<dataset>/<dataset>_video/<clip>.mp4
+    EXPORT_DIR/<dataset>/<dataset>_video/<clip>.wav   when the batch has one
     EXPORT_DIR/<dataset>/<dataset>_text/<clip>.txt
     EXPORT_DIR/labels/<split>.csv   dataset,rel_path,frames,token_ids
 
-Media and text are hardlinked from the batch dirs (same volume required),
-never symlinked, so a Kaggle upload sees real files.
+Media, text and the same-stem 16 kHz wav (the audio ``ssl_prepare.py`` and
+auto_avsr's ``load_audio`` read) are hardlinked from the batch dirs (same
+volume required), never symlinked, so a Kaggle upload sees real files. A clip
+whose source had no audio stream exports without a wav; the summary counts
+them so an SSL run knows the gap.
 
 A unigram SentencePiece model (vocab_size 500, character_coverage 1.0,
 byte_fallback, matching ``ops/kaggle/vsr-train/kernel.py``'s trainer call
@@ -149,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     texts: list[str] = []
     clip_texts: dict[str, str] = {}
     problems: list[str] = []
+    audio = 0
     for clip_id, (row, batch) in sorted(clips.items()):
         if clip_id not in splits:
             problems.append(f"{clip_id}: not in {args.splits}")
@@ -164,6 +169,10 @@ def main(argv: list[str] | None = None) -> int:
             problems.append(f"{clip_id}: missing media/text under {batch}")
             continue
         link(video_src, export / dataset / f"{dataset}_video" / f"{clip_id}.mp4")
+        wav_src = batch / dataset / f"{dataset}_video" / f"{clip_id}.wav"
+        if wav_src.is_file():
+            link(wav_src, export / dataset / f"{dataset}_video" / f"{clip_id}.wav")
+            audio += 1
         link(text_src, export / dataset / f"{dataset}_text" / f"{clip_id}.txt")
         text = normalise(text_src.read_text(encoding="utf-8"))
         clip_texts[clip_id] = text
@@ -198,7 +207,10 @@ def main(argv: list[str] | None = None) -> int:
         (label_dir / f"{split}.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     counts = {split: len(lines) for split, lines in labels.items()}
+    exported = sum(counts.values())
     print(json.dumps({"clips": len(clips), "splits": counts,
+                      "audio": {"with_wav": audio,
+                                "without_wav": exported - audio},
                       "spm_model": str(model), "spm_units": str(units),
                       "export_dir": str(export)}, indent=2))
     return 0
