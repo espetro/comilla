@@ -516,6 +516,17 @@ def export_artifacts(pilot_out: Path, exp_dir: Path) -> list[str]:
             shutil.rmtree(dest)
         shutil.copytree(train_exp, dest)
         copied.append("train-exp")
+        # copytree drops empty directories, so the CSVLogger version dir
+        # (exp/<name>/version_N/metrics.csv) can end up as an empty dir when
+        # the only file inside it was the metrics CSV. Collect those files
+        # explicitly so the per-step loss/metrics CSV is never lost.
+        for metrics in sorted(train_exp.glob("version_*/metrics.csv")):
+            rel = metrics.relative_to(train_exp)
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(metrics, target)
+            if str(rel) not in copied:
+                copied.append(f"train-exp/{rel}")
         for name in ("last.ckpt", "model_avg_10.pth"):
             src = train_exp / name
             if src.is_file():

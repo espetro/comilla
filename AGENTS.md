@@ -38,6 +38,7 @@ See `CONTRIBUTING.md` for the full check list and `docs/evaluation.md` for recog
 6. **macOS remains the shipping platform until the roadmap says otherwise.** Cross-platform work lands behind flags; it does not destabilize the macOS app.
 7. **Privacy invariant.** No video frames, audio or transcripts leave the device unless a user explicitly enables a feature that says so. History is opt-in, off by default, and never includes video.
 8. **Heavy work goes through the queue.** Long training runs, large downloads and heavy compiles are `coordinate` jobs per `~/rules/delegation.md`, not ad-hoc foreground processes.
+9. **Apple MPS is a shared resource.** Any job that touches the local GPU (training, probes, decode) runs under the `mps:gpu` lease so it serializes with the other projects on this machine instead of starving them: `coordinate run --key mps:gpu -- <cmd>`, or enqueue the job so it queues rather than blocks. The lease slot lives in `~/.config/coordinate/config.toml`. `ops/mps/probe.py` is the sanctioned entry point for MPS probes.
 
 ## Milestone position
 
