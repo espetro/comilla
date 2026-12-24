@@ -239,6 +239,27 @@ Per item it reads `archive.org/metadata/<id>`, picks the smallest playable video
 
 Proof run 2026-12-24: 8 `gov.house.*`/House-hearing items, 8 clips of 13-15 s each, all `caption_kind: "auto"` (archive.org captions are ASR-generated; none of the sampled items had official captions).
 
+## PeerTube unlabeled pool and ASR pseudo-labels (2026-12-24)
+
+`peertube_fetch.py` covers the top unlabeled-pool source from `docs/research/2026-12-24-permissive-video-sources.md`: PeerTube instances expose a per-video `licence.label` in the public API and carry long-form talking-head volume with no caption track. It pages `/api/v1/videos?sort=-publishedAt` on each instance in an instances file (one base URL per line), keeps only `Attribution` (CC BY), `CC0`, `Public domain` and `Free of known copyright restrictions` labels — every NC/SA/ND/ARR/unknown variant is rejected — ranks survivors on the candidate_filter.py keyword heuristics plus the API's real `duration`, and downloads the smallest audio+video file through its direct `fileUrl`, one instance at a time with jittered sleeps. It pauses with exit 75 under 5 GiB free, and `fetch_report.jsonl` makes `--resume` skip reported videos.
+
+```bash
+# instances.txt: one PeerTube base URL per line
+uv run tools/vsr_data/peertube_fetch.py instances.txt WORK_DIR --max-videos 20 --lang en
+```
+
+The manifest rows are the `crop_video.py` shape but with `transcript: ""` and `label_source: "pending-asr"` — PeerTube has no transcripts, so `pseudo_label.py` must run next. It transcribes each whole video with the parakeet ASR (same `transcribe-cli` + model as `asr_validate.py`), picks speech windows with `windows_from_cues`, cuts sections, re-transcribes each section so the transcript matches the clip, and writes `manifest.pseudo.jsonl` (crop-ready rows marked `caption_kind: "auto"`, `label_source: "asr-pseudo"`), `pseudo_labels.csv` (the transcript ledger) and `pseudo_report.jsonl` (yield + timing, resumable via `--resume`). `--face-gate` probes `crop_video`'s detector for coverage without writing crops; `--delete-sources` removes whole-video intermediates after sectioning.
+
+```bash
+uv run tools/vsr_data/pseudo_label.py WORK_DIR \
+  --asr-bin /Volumes/Sandisk/agents/cache/comilla-asr/transcribe-cli \
+  --model /Volumes/Sandisk/agents/cache/comilla-asr/parakeet-tdt-0.6b-v3-Q8_0.gguf \
+  --face-gate --delete-sources
+uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.pseudo.jsonl OUT_DIR
+```
+
+Pseudo-labels are training data, never references: `caption_kind: "auto"` keeps them out of the M3.5 held-out suite, and the `PeerTube` register row stays `candidate` until per-instance review, so `crop_video.py` refuses the batch until promotion — the intended gate. WER implications of ASR pseudo-labels vs manual captions are in `docs/research/2026-12-24-vsr-scaling-plan.md` §1c (auto_avsr: teacher choice mattered less than volume).
+
 ## Checking transcripts against the audio
 
 `asr_validate.py` transcribes each section video with a local ASR and marks the clip `pass`, `flag`, `reject` or `no_media`. Run it on a fetch work directory before cropping, while the section videos still exist (`--refetch` downloads them again if not). The ASR text only goes into the verdict file. Method, thresholds, build steps and results are in `docs/research/2026-12-24-asr-validation.md`.
