@@ -25,6 +25,7 @@ import numpy as np
 import sentencepiece
 
 sys.path.insert(0, str(Path(__file__).parent))
+import asr_validate as av
 import archive_fetch as af
 import bulk_wave as bw
 import candidate_filter as cf
@@ -633,6 +634,34 @@ class HistoryExport(unittest.TestCase):
         for name in ("manifest.json", "entries.jsonl", "labels/train.csv"):
             self.assertEqual((out / name).stat().st_mode & 0o777, 0o600)
         self.assertEqual(export_history.main(["--history", str(history), "--out", str(out)]), 1)
+
+
+class AsrValidateTest(unittest.TestCase):
+    def check(self, caption, heard):
+        scores = av.score(caption, heard)
+        return scores, av.verdict(caption, scores, pass_at=0.15, reject_at=0.40)
+
+    def test_style_differences_are_not_errors(self):
+        scores, result = self.check("Um, chapter 48: it's 5% more", "chapter forty-eight it’s five percent more.")
+        self.assertEqual(scores["mismatch"], 0)
+        self.assertEqual(result, ("pass", []))
+
+    def test_words_outside_the_caption_span_are_a_boundary_flag(self):
+        scores, result = self.check("we change this country together",
+                                    "so then we change this country together and that is")
+        self.assertEqual((scores["lead_extra"], scores["trail_extra"]), (2, 3))
+        self.assertEqual(scores["core_mismatch"], 0)
+        self.assertEqual(result, ("flag", ["boundary"]))
+
+    def test_wrong_text_and_silence_are_rejected(self):
+        self.assertEqual(self.check("the quick brown fox jumps", "please subscribe to my channel")[1],
+                         ("reject", ["text_mismatch"]))
+        self.assertEqual(self.check("[Music] hello there", "")[1], ("reject", ["no_speech"]))
+
+    def test_annotations_are_ignored_in_scoring_but_flagged(self):
+        scores, result = self.check(">> [Applause] thank you all very much", "Thank you all very much.")
+        self.assertEqual(scores["mismatch"], 0)
+        self.assertEqual(result, ("flag", ["annotation_in_caption"]))
 
 
 if __name__ == "__main__":
