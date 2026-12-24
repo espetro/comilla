@@ -89,14 +89,31 @@ finite on the real 250M network.
 
 ## Measured MPS proof
 
-Run through `coordinate` under the shared `mps:gpu` lease, so it queues
-behind other projects' MPS work instead of starving them.
+Run through `coordinate` under the shared `mps:gpu` lease, so it queues behind
+other projects' MPS work instead of starving them. Job 493.
 
-- 2 epochs x 20 train batches, 5 val batches, bf16-mixed, lr 2e-4.
+- 2 epochs x 20 train batches, 5 val batches, bf16-mixed, lr 2e-4, 102-clip
+  train split of `comilla-vsr-autoavsr-v2`.
 - Epoch 0 trains full precision; epoch 1 runs with weight-only int8 fake
-  quantization (fraction 0.5).
-- Loss and memory are recorded in the metrics CSV; the QAT wrap count is
-  printed into the train log by the epoch hook.
+  quantization (fraction 0.5), activated by the driver's `on_train_epoch_start`
+  hook.
+- **The QAT phase activated exactly as scheduled**: the train log records
+  `QAT: wrapped 134 modules` at the start of epoch 1. That count is the
+  expected one for the 12-block Conformer: 12 x (5 attention Linears + 2 FFN
+  Linears x 2 + 2 pointwise convs) = 12 x 11 = 132, plus `proj_encoder` and
+  `ctc.ctc_lo` = 134. The decoder is untouched, as intended.
+- **Training stays stable under fake quantization.** Epoch 0 step loss falls
+  from ~557 (step 0) to ~400 (step 19); epoch 1 (quantized) continues
+  descending, ~315-375 by step 34, with no NaN and no divergence. The MPS
+  driver memory stays at ~10.6 GB (allocated ~3.8 GB), essentially unchanged
+  from the fp32 phase, which is the expected result: the fake quantizer is
+  elementwise rounding on weights, not a memory-hungry extra copy.
+- **The quantized weights are bit-exact against the deployed runtime.** The
+  parity test (`Tests/test_vsr_train_qat_ort_parity.py`) exports a MatMul,
+  quantizes it with the exact call `ops/onnx/quantize.py` makes, and compares
+  the stored int8 codes and scales with ours: exact match, and the
+  dequantized values are identical too. That is the property that makes QAT
+  meaningful: the model is trained against the same grid it will run on.
 
 The numbers, and what they do and do not show, are in the run record below.
 
