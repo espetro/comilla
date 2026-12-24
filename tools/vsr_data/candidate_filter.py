@@ -14,8 +14,10 @@ expect roughly the pilot's ~25% usable yield even after filtering, better only
 if the keyword signals correlate with talking-head uploads.
 
 Hard gates match youtube_fetch.py (Creative Commons license, language fields,
-safe video_id, a minimum transcript length). Everything else is a weighted,
-deterministic heuristic; every point adjustment is recorded in `vsr_reasons`.
+safe video_id, a minimum transcript length). It also rejects known screen,
+gameplay and hands-only tutorial formats from the first bulk crop ledgers.
+Everything else is a weighted, deterministic heuristic; every point adjustment
+is recorded in `vsr_reasons`.
 """
 
 from __future__ import annotations
@@ -54,6 +56,25 @@ NEGATIVE = (
     "vevo", "unboxing", "prank", "fails", "compilation",
 )
 
+
+# Hard gates learned from the zero/low-face outcomes in bulk-s0 and bulk-s1.
+# Keep these separate from NEGATIVE: the latter remains a tunable soft prior,
+# while no amount of "interview" or "tutorial" wording makes a screencast a
+# suitable single-face VSR clip.
+VISUAL_NEGATIVE = (
+    "screencast", "screen recording", "after effects", "photoshop",
+    "blender", "wordpress", "excel", "quickbooks",
+    " coding ", " programming ", " software ", "windows 10", "windows 11",
+    "android", "elden ring", "destiny ", "pokemon", "pokémon",
+    "garry's mod", "garrys mod", "rubik's cube", "rubiks cube",
+    "piano", "guitar", "drum", "cooking", "recipe", "cupcake",
+    "woodworking", "concrete", "knitting", "crochet", "origami",
+    "gym", "workout", "exercise", "yoga", " drone ", "timelapse",
+    "slideshow", "wikipedia audio", "text-to-speech",
+)
+# Product demonstrations and recipes often show only hands or prepared food.
+VISUAL_SOFT = (" recipe ", "cooking", "workout", "exercise", "yoga")
+
 _WORD = re.compile(r"[A-Za-z']+")
 _SENTENCE_END = re.compile(r"[.!?]")
 _PRONOUNS = {
@@ -80,6 +101,21 @@ def _transcript_features(text: str) -> tuple[float, float, float]:
     return punct, pronouns, unique
 
 
+def hard_visual_negative(row: dict) -> list[str]:
+    """Title/channel cues that should never outrank a talking-head keyword.
+
+    These are operational gates, not a claim that the corpus lacks other
+    unsuitable formats. They come from zero/low-face rows in the first two
+    bulk crop ledgers. ``score_row`` omits these rows from ranked output.
+    """
+    title = str(row.get("title") or "")
+    channel = str(row.get("channel") or "")
+    hits = _keyword_hits(f"{title} {channel}", VISUAL_NEGATIVE)
+    if _keyword_hits(title, VISUAL_SOFT) and not _keyword_hits(title, POSITIVE):
+        hits += _keyword_hits(title, VISUAL_SOFT)
+    return hits
+
+
 def score_row(row: dict, lang: str = "en", *, min_words: int = DEFAULT_MIN_WORDS) -> dict | None:
     """Score one corpus row, or return None when a hard gate rejects it.
 
@@ -99,9 +135,12 @@ def score_row(row: dict, lang: str = "en", *, min_words: int = DEFAULT_MIN_WORDS
         word_count = 0
     if word_count < min_words:
         return None
+    negatives = hard_visual_negative(row)
+    if negatives:
+        return None
 
     score = 0.5
-    reasons: list[str] = []
+    reasons: list[str] = []  # visual negatives are hard-gated above
 
     title = str(row.get("title") or "")
     channel = str(row.get("channel") or "")

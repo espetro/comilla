@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -52,6 +53,39 @@ SPLITS = ("train", "val", "test")
 
 class Skip(Exception):
     """This clip cannot be used. The message says why."""
+
+
+def atomic_jsonl(path: Path, rows: list[dict]) -> None:
+    """Replace a generated JSONL without leaving a half-written batch behind."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+                       encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def resume_records(out: Path) -> tuple[list[dict], dict[str, dict]]:
+    """Load prior successful crop rows without requiring their section videos.
+
+    Failed clips are retried: a transient unreadable download must not be made
+    permanent. clip_id is unique inside a crop batch, so it is the resume key.
+    """
+    manifest = out / "manifest.jsonl"
+    done = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()
+            if line.strip()] if manifest.exists() else []
+    seen: dict[str, dict] = {}
+    for row in done:
+        key = (dataset_name(row["provenance_id"]), row["clip_id"])
+        if key in seen:
+            raise SystemExit(f"{manifest}: duplicate clip {row['clip_id']}; resume needs one row per clip")
+        crop = out / row.get("crop_path", "")
+        if not crop.is_file():
+            raise SystemExit(f"{manifest}: missing accepted crop {crop}; do not discard it during a run")
+        seen[key] = row
+    return done, seen
 
 
 # --- provenance ---------------------------------------------------------------------------
@@ -275,13 +309,29 @@ class Tokenizer:
 
 def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: Path = REGISTER,
             min_coverage: float = 0.9, max_frames: int = 600) -> tuple[int, int]:
-    """Returns (clips written, clips skipped)."""
+    """Returns (total accepted clips, skips in this run).
+
+    An existing output is a resumable batch: accepted clips keep their crops
+    and are skipped without reading the deleted source section. Failed clips
+    are attempted again when their source still exists. Only one crop process
+    may own a batch at a time.
+    """
     rows = load_manifest(manifest, register)
-    if out.exists() and any(out.iterdir()):
-        raise SystemExit(f"{out} is not empty")
     out.mkdir(parents=True, exist_ok=True)
-    done, skipped, labels = [], [], {}
+    done, seen = resume_records(out)
+    total_done = len(done)
+    skipped = []
+    labels = {split: [] for split in SPLITS}
+    for previous in done:
+        if tokenizer:
+            dataset = dataset_name(previous["provenance_id"])
+            relative = f"{dataset}_video/{previous['clip_id']}.mp4"
+            labels[previous["split"]].append(
+                f"{dataset},{relative},{previous['frames']},{tokenizer(previous['text'])}")
     for row in rows:
+        key = (dataset_name(row["provenance_id"]), row["clip_id"])
+        if key in seen:
+            continue
         dataset = dataset_name(row["provenance_id"])
         relative = f"{dataset}_video/{row['clip_id']}.mp4"
         try:
@@ -293,6 +343,7 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
         except Skip as reason:
             skipped.append({"clip_id": row["clip_id"], "video_path": row["video_path"], "reason": str(reason)})
             print(f"skip {row['clip_id']}: {reason}", file=sys.stderr)
+            atomic_jsonl(out / "skipped.jsonl", skipped)
             continue
         write_video(out / dataset / relative, crops)
         text_path = out / dataset / f"{dataset}_text" / f"{row['clip_id']}.txt"
@@ -300,19 +351,34 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
         text_path.write_text(text, encoding="utf-8")
         if tokenizer:
             labels.setdefault(row["split"], []).append(f"{dataset},{relative},{len(crops)},{tokenizer(text)}")
-        done.append({**row, "crop_path": f"{dataset}/{relative}", "text": text,
-                     "frames": len(crops), "face_coverage": round(coverage, 4)})
-    for name, records in (("manifest.jsonl", done), ("skipped.jsonl", skipped)):
-        (out / name).write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records),
-                                encoding="utf-8")
-    for split, lines in labels.items():
-        (out / "labels").mkdir(exist_ok=True)
-        (out / "labels" / f"{split}.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        accepted = {**row, "crop_path": f"{dataset}/{relative}", "text": text,
+                    "frames": len(crops), "face_coverage": round(coverage, 4)}
+        done.append(accepted)
+        seen[key] = accepted
+        # A timeout loses at most the current clip, not the preceding batch.
+        atomic_jsonl(out / "manifest.jsonl", done)
+        if tokenizer:
+            atomic_labels(out / "labels", labels)
+    atomic_jsonl(out / "manifest.jsonl", done)
+    atomic_jsonl(out / "skipped.jsonl", skipped)
+    atomic_labels(out / "labels", labels)
     held_out = {r["speaker_id"] for r in done if r["split"] != "train"}
     shared = sorted(held_out & {r["speaker_id"] for r in done if r["split"] == "train"})
     if shared:
         print(f"warning: speakers in train and in val/test: {', '.join(shared)}", file=sys.stderr)
     return len(done), len(skipped)
+
+
+def atomic_labels(label_dir: Path, labels: dict[str, list[str]]) -> None:
+    label_dir.mkdir(exist_ok=True)
+    for split, lines in labels.items():
+        path = label_dir / f"{split}.csv"
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def main() -> int:

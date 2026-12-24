@@ -128,45 +128,83 @@ Training takes a random 88x88 crop from the 96x96 frame; validation and test tak
 
 The tests use a drawn face and random pixels. Before the first real training run, record one consented clip, run both the app's tracker and this tool on it, and compare the crops. That is the only way to size the Vision versus MediaPipe difference.
 
-## YouTube-Commons pilot fetch (issue #29)
+## YouTube-Commons fetch and bulk waves
 
-`youtube_fetch.py` implements the access path from `docs/research/2026-12-22-youtube-streaming-access.md`: a filtered JSONL of YouTube-Commons rows in, caption-track timings plus section downloads out, `crop_video.py` unchanged. It is a pilot tool — run it on a handful of videos, not a corpus.
+`youtube_fetch.py` implements the access path from `docs/research/2026-12-22-youtube-streaming-access.md`: filtered YouTube-Commons JSONL in, caption-track timings plus section downloads out, `crop_video.py` face validation after each fetch chunk. Access is public and unauthenticated; CC-BY content licensing does not make bulk extraction an official YouTube interface. Keep modest rates, stop on repeated HTTP 429 or bot checks, and never add cookies, account credentials, CAPTCHA handling or a browser work-around.
 
-```bash
-# candidates.jsonl: one YouTube-Commons row per line (video_id, license,
-# transcription_language, original_language, channel_id, title are read)
-uv run tools/vsr_data/youtube_fetch.py candidates.jsonl WORK_DIR --max-videos 12
-uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.jsonl OUT_DIR
-```
+`candidate_filter.py` ranks rows for talking-head likelihood before any yt-dlp call. The corpus has no duration or view counts, so the score uses `title`, `channel`, `text` and `word_count`: CC license and matching language fields are hard gates, followed by talking-head keyword, transcript and duration-proxy signals. Known screencast, game and hands-only tutorial phrases are hard visual negatives learned from the first two crop ledgers. The filter cannot prove that a face is present; only `crop_video.py` accepts a clip, at its unchanged default of one trackable face in at least 90% of frames.
 
-Per video it calls `yt-dlp` three times with jittered sleeps: `-J` for duration and caption-track availability, a subs-only caption download (`json3` preferred, `vtt` fallback), then `--download-sections "*start-end"` for the chosen window into `WORK_DIR/videos/`. Rows are skipped unless the `license` field says Creative Commons and both `original_language` and `transcription_language` equal `--lang` (the corpus mixes original and machine-translated transcripts with no explicit flag; `--allow-original-mismatch` relaxes this). Windows are continuous-speech caption spans padded 0.3 s, 5–14 s, one per video by default. The emitted `manifest.jsonl` carries `video_id` and `section` extra fields for provenance; `crop_video.py` ignores fields it does not know.
+### Reconstructed bulk-s0 and bulk-s1 runs
 
-Requirements: `yt-dlp` on PATH, `ffmpeg`/`ffprobe`, and a JavaScript runtime for yt-dlp (`deno` or `node`; without one the extractor misses formats). No cookies, no auth, public videos only. The network path is not covered by tests; `test_vsr_data.py` covers caption parsing, window selection and the license/language gates offline. Rate limits are real — the spike saw HTTP 429 on a second-language probe — so keep `--sleep` on and abort rather than retry-storm. Videos are the caller's to delete after cropping; the pilot keeps them under `WORK_DIR` on the external volume.
-
-### Candidate pre-filter and bulk runs
-
-`candidate_filter.py` ranks YouTube-Commons rows for talking-head likelihood before any yt-dlp call. The corpus carries no duration or view counts, so it scores on `title`, `channel`, `text` and `word_count`: Creative Commons license and matching language fields are hard gates (same rules as the fetcher), then weighted keyword hits (podcast/interview/lecture/tutorial up, music/gameplay/film/compilation down), transcript features (pronoun density, punctuation, unique-word ratio against lyrics and repetitive speech) and a word_count duration proxy. Output rows gain `vsr_score`, `vsr_reasons` and `vsr_est_minutes`.
+The durable coordinate records are jobs 423, 439, 443 and 474. `candidate_filter.py` at 56a4c87 replayed the saved corpus with this command and produced a byte-identical `ranked-s0.jsonl` (SHA-256 `4dcf6ed27cc9ad8ee2e68126fc9588060820b6da1461459878650c822f6cb536`, 1,526 rows):
 
 ```bash
-# score a shard of corpus rows (deterministic: score desc, then video_id)
-uv run tools/vsr_data/candidate_filter.py rows.jsonl ranked.jsonl --lang en --min-score 0.6
+ROOT=/Volumes/Sandisk/agents/tmp/comilla-yt-bulk
+DATA=/Volumes/Sandisk/agents/tmp/comilla-yt-data
+uv run tools/vsr_data/candidate_filter.py "$ROOT/rows-s0.jsonl" "$ROOT/ranked-s0.jsonl" --lang en --min-score 0.6
 
-# bulk fetch: same fetcher, bigger --max-videos, polite single-stream pacing
-uv run tools/vsr_data/youtube_fetch.py ranked.jsonl WORK_DIR --max-videos 300 \
-    --windows-per-video 1 --sleep 4 8
-```
-
-The filter cannot see faces or screencasts. On the 12-video pilot set its top scores were the usable clips, but a sports interview and a screencast tutorial still ranked mid-pack; expect the pilot's ~25% usable yield to improve, not reach certainty. Every manifest row keeps `channel_id`/`video_id`/`license` provenance fields unchanged.
-
-Bulk runs belong in a `coordinate` job, not a foreground shell:
-
-```bash
-coordinate enqueue --cwd /path/to/comilla --max-runtime 6h --max-attempts 2 -- \
-  uv run tools/vsr_data/youtube_fetch.py ranked.jsonl /Volumes/<vol>/comilla-yt-bulk \
+# s0: coordinate job 423, 2026-12-22 17:19:30-20:51:05 CET (12,695 s)
+coordinate enqueue --cwd "$PWD" --repo comilla --max-runtime 6h -- \
+  uv run tools/vsr_data/youtube_fetch.py "$ROOT/ranked-s0.jsonl" "$ROOT/work" \
     --max-videos 300 --resume
+
+# s0 crop: coordinate job 439, 2026-12-22 21:12:24-21:35:20 CET (1,377 s)
+coordinate enqueue --cwd "$PWD" --repo comilla --max-runtime 3h --shell -- \
+  "uv run tools/vsr_data/crop_video.py '$ROOT/work/manifest.jsonl' '$DATA/bulk-s0'"
 ```
 
-`--resume` is the checkpoint: report and manifest rows are appended per video, so a killed or timed-out job loses at most the in-flight video; rerun the same command and it skips every `video_id` already in `WORK_DIR/fetch_report.jsonl` (`done`/`skipped` always, `failed` only with `--retry-failed`). `--dry-run` prints the pending plan without network. After the run, `crop_video.py WORK_DIR/manifest.jsonl OUT_DIR` is unchanged, and `WORK_DIR/fetch_report.jsonl` is the per-video outcome ledger for yield analysis.
+The default fetch settings used by both waves are one longest-caption window per video, 5.0-14.0 s captions plus 0.3 s lead padding, format `b[height<=480]/b`, 4-8 s jittered sleeps, English with strict original/transcription language equality, and no retries for failed video IDs. No `--spm-model/--units` was passed to either crop command. `work/fetch_report.jsonl` was used to construct `ranked-s0-b.jsonl`: filter `ranked-s0.jsonl` to video IDs not present in that report and keep the first 400. This reproduces the same candidate IDs, endpoints `61zzE0QF6uE` through `ULovojf56LE`; any difference in an old JSONL copy is limited to JSON spelling.
+
+```bash
+# s1: coordinate job 443, 2026-12-22 21:37:46 to 2026-12-23 00:43:37 CET (11,153 s)
+coordinate enqueue --cwd "$PWD" --repo comilla --max-runtime 6h --shell -- \
+  "uv run tools/vsr_data/youtube_fetch.py '$ROOT/ranked-s0-b.jsonl' '$ROOT/work-b' --max-videos 400 --resume"
+
+# s1 crop: coordinate job 474, 2026-12-23 11:39:47-11:45:26 CET (340 s)
+coordinate enqueue --cwd "$PWD" --repo comilla --max-runtime 3h --shell -- \
+  "uv run tools/vsr_data/crop_video.py '$ROOT/work-b/manifest.jsonl' '$DATA/bulk-s1'"
+```
+
+| Wave | Raw sections | Face-validated crops | Fetch wall time | Crop wall time |
+|---|---:|---:|---:|---:|
+| s0 | 213 | 46 (21.6%) | 3 h 31 m 35 s | 22 m 57 s |
+| s1 | 343 | 72 (21.0%) | 3 h 5 m 53 s | 5 m 40 s |
+
+The earlier 556 count means downloaded sections, not accepted clips. `work/manifest.jsonl` predates `caption_kind`; `work-b/manifest.jsonl` has 326 automatic-caption and 17 manual-caption rows. The merged accepted manifest has 118 clips (0.4590 h), with three pilot duplicates excluded. Only 1 of those 118 clips has a manual-caption reference in the test split, so the held-out suite remains insufficient; this task did not run the eval harness.
+
+### Resumable waves with bounded disk use
+
+`bulk_wave.py` bounds each chunk, crops it and deletes only section files named by that work directory's ledger. It refuses to start or continue under 5 GiB free on the data volume (exit 75), preserves accepted crops, and can be rerun with the same arguments after interruption. `crop_video.py` resumes its own output by `clip_id`, writes accepted rows atomically after each clip, and does not need deleted section files for previously accepted clips. One fetch process may own a work directory and one crop process may own a crop batch at a time.
+
+```bash
+# Each lane stays on the default 4-8 s jittered yt-dlp pacing. Use disjoint
+# candidate slices/work dirs and at most two lanes; increase only with evidence.
+coordinate enqueue --cwd "$PWD" --repo comilla --lane batch --slot youtube:fetch --max-runtime 90m -- \
+  uv run tools/vsr_data/bulk_wave.py "$ROOT/ranked-next-a.jsonl" "$ROOT/work-c" \
+    "$DATA" bulk-s2 --max-videos 240 --chunk 24 --windows-per-video 3
+```
+
+The runner intentionally has no persistent disk-wait loop: on a low-disk exit, free space or retry later rather than leaving an unwatched process. A coordinator that owns the queue must arrange completion mail; for Orca, use a wrapper that sends `--to bot:<owner> --type question --chat new --body-file <report>` on every exit. Do not delete crop outputs to reclaim space. Section intermediates under the completed work directories are safe to delete after their ledgers and crop outputs have been checked.
+
+### Merging accepted crops into auto_avsr
+
+`dataset_manifest.py` scans crop batches, checks the provenance register and assigns stable speaker-disjoint splits. It does not fill or run eval suites here. `kaggle_export.py` combines batches without copying media on the same APFS volume and writes tokenized export CSVs; `to_auto_avsr.py` converts and verifies the training tree. Start from the accepted `bulk-s0` and `bulk-s1` crops, not the 46-clip initial `comilla-vsr-autoavsr` tree.
+
+```bash
+python3 tools/vsr_data/dataset_manifest.py "$DATA" \
+  --out "$DATA/dataset-manifest.json"  # deliberately no --suite and no eval run
+uv run tools/vsr_data/kaggle_export.py \
+  --batch "$DATA/bulk-s0" --batch "$DATA/bulk-s1" \
+  --splits "$DATA/dataset-manifest.json" \
+  --export-dir /Volumes/Sandisk/agents/tmp/comilla-vsr-export-v3 \
+  --spm-dir /Volumes/Sandisk/agents/tmp/comilla-vsr-spm-v3
+uv run tools/vsr_data/to_auto_avsr.py convert \
+  /Volumes/Sandisk/agents/tmp/comilla-vsr-export-v3 \
+  /Volumes/Sandisk/agents/tmp/comilla-vsr-autoavsr-v3
+uv run tools/vsr_data/to_auto_avsr.py verify /Volumes/Sandisk/agents/tmp/comilla-vsr-autoavsr-v3
+```
+
+For a new export, also copy `labels/unigram5000.model` and `labels/unigram5000_units.txt` into the auto_avsr tree, as the prior tree does. New token IDs invalidate old label-token compatibility; regenerate all labels together and keep the model/units beside them. Add more `--batch` arguments in deterministic order as waves complete, then rerun the manifest/export/convert/verify sequence into fresh output directories. `dataset-manifest.json` is the count and hours ledger for the accepted crop batches; the auto_avsr CSV frame counts provide the equivalent totals for the converted tree.
 
 ## Accepted-dataset manifest and the M3.5 suite
 
