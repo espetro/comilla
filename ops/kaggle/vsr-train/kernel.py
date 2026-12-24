@@ -121,6 +121,11 @@ def venue_config(data_root: Path, exp_dir: Path, labels: dict, max_frames: int, 
         logger="csv",
         sync_batchnorm=True,
         video_decoder="torchcodec",
+        # QAT off by default: the venue pilot stays the PTQ control. Set
+        # QAT_SCHEDULE/QAT_FRACTION to run the quantized fine-tune on T4.
+        qat_schedule=os.environ.get("QAT_SCHEDULE", "none"),
+        qat_fraction=float(os.environ.get("QAT_FRACTION", "0.25")),
+        qat_bits=int(os.environ.get("QAT_BITS", "8")),
         env={"SLURM_JOB_ID": "0", "WANDB_MODE": "disabled", "WANDB_SILENT": "true"},
     )
     return drv.smoke_config(config) if smoke else config
