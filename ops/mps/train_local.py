@@ -80,6 +80,9 @@ def mps_config(args: argparse.Namespace, data_root: Path, labels: dict, max_fram
         train_num_buckets=args.train_num_buckets,
         limit_train_batches=args.limit_train_batches,
         limit_val_batches=args.limit_val_batches,
+        max_time_minutes=args.max_time_minutes,
+        # train.py runs with the clone as cwd, so the path must be absolute.
+        pretrained_encoder_path=args.pretrained_encoder.resolve() if args.pretrained_encoder else None,
         exp_name=args.exp_name,
         exp_dir=args.exp_dir,
         root_dir=data_root,
@@ -160,6 +163,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="validate on at most this many batches per epoch (bounded probes)",
+    )
+    parser.add_argument("--max-time-minutes", type=int, default=None, help="wall-clock cap on training")
+    parser.add_argument(
+        "--pretrained-encoder",
+        type=Path,
+        default=None,
+        help="ssl_encoder.pth from an ssl-raven run; initialises the encoder before fine-tuning",
     )
     parser.add_argument(
         "--qat-schedule",

@@ -24,6 +24,7 @@ import copy
 import json
 import math
 import os
+import time
 
 import torch
 import torchvision
@@ -119,6 +120,7 @@ class SSLModule(LightningModule):
         self.v_to_a = Predictor(dim, depth)
         self.a_to_v = Predictor(dim, depth)
         self.a_to_a = Predictor(dim, depth)
+        self._step_end = None
 
     @staticmethod
     def _teacher(student):
@@ -167,8 +169,13 @@ class SSLModule(LightningModule):
         with torch.no_grad():
             spread = torch.nn.functional.normalize(video_target[valid].float(), dim=-1).std(dim=0).mean()
         self.log("teacher_spread", spread, on_step=True, on_epoch=False, batch_size=batch_size)
+        self.log("batch_frames", float(lengths.sum()), on_step=True, on_epoch=False, batch_size=batch_size)
+        self.log("batch_clips", float(batch_size), on_step=True, on_epoch=False, batch_size=batch_size)
         self.log("monitoring_step", torch.tensor(self.global_step, dtype=torch.float32))
         return loss
+
+    def on_train_epoch_start(self):
+        self._step_end = None
 
     def on_train_batch_end(self, outputs, batch, batch_idx):
         momentum = ema_momentum(
@@ -183,6 +190,12 @@ class SSLModule(LightningModule):
         if torch.backends.mps.is_available():
             self.log("mps_driver_gb", torch.mps.driver_allocated_memory() / 2**30,
                      on_step=True, on_epoch=False)
+        # End-to-end step time, data loading included. The first step of an
+        # epoch has no predecessor and is not logged.
+        now = time.perf_counter()
+        if self._step_end is not None:
+            self.log("step_seconds", now - self._step_end, on_step=True, on_epoch=False)
+        self._step_end = now
 
     def on_train_end(self):
         if not self.trainer.is_global_zero or not self.args.exp_dir:

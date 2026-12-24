@@ -320,5 +320,19 @@ class DriverEnvTests(unittest.TestCase):
         self.assertTrue("torch" in report or "torch_error" in report or "error" in report)
 
 
+class PretrainHandoffTest(unittest.TestCase):
+    def test_encoder_init_and_time_cap(self):
+        config = driver.TrainConfig(pretrained_encoder_path=Path("/x/ssl_encoder.pth"), max_time_minutes=130)
+        argv = driver.build_argv(config, "python3")
+        self.assertEqual(argv[-3:], ["--pretrained-model-path", "/x/ssl_encoder.pth", "--transfer-encoder"])
+        self.assertNotIn("--transfer-encoder", driver.build_argv(driver.TrainConfig(), "python3"))
+        with tempfile.TemporaryDirectory() as tmp:
+            fork = _write_fork(Path(tmp))
+            driver.apply_patches(fork, config)
+            self.assertIn('max_time={"minutes": 130},', (fork / "train.py").read_text())
+            driver.apply_patches(fork, driver.TrainConfig())
+            self.assertNotIn("max_time", (fork / "train.py").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
