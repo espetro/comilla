@@ -226,10 +226,10 @@ For a new export, also copy `labels/unigram5000.model` and `labels/unigram5000_u
 
 ### One-shot consolidation
 
-`consolidate.py` runs the steps above over every `DATA_ROOT/*/manifest.jsonl` at once. It hardlinks the batches into a snapshot, trims the snapshot (video and wav), drops any clip that fails validation or whose caption window cannot be verified, then exports, converts and verifies a fresh tree with `manifest.json` counts. The live batches are not modified.
+`consolidate.py` runs the steps above over every `DATA_ROOT/*/manifest.jsonl` at once. It hardlinks the batches into a snapshot, trims the snapshot (video and wav), drops any clip that fails validation or whose caption window cannot be verified, then exports, converts and verifies a fresh tree with `manifest.json` counts. The live batches are not modified. `--extend TREE` updates an existing tree in place with that tree's tokenizer, and `--exclude-batch` skips batches a fetch job is still writing.
 
 ```bash
-python3 tools/vsr_data/consolidate.py "$DATA" /Volumes/Sandisk/agents/tmp/comilla-vsr-v4 \
+uv run tools/vsr_data/consolidate.py "$DATA" /Volumes/Sandisk/agents/tmp/comilla-vsr-v4 \
   --captions "$ROOT"/work*
 ```
 
