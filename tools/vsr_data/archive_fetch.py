@@ -1,0 +1,266 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Internet Archive pilot fetcher: item metadata -> SubRip timings -> section download -> manifest.
+
+    uv run tools/vsr_data/archive_fetch.py candidates.jsonl WORK_DIR [--lang en]
+
+Input rows are JSONL with archive.org fields: identifier (required), licenseurl,
+title, language. licenseurl must pass permissive_license() (CC0/PDM/CC-BY family;
+NC/SA/ND rejected). Per item the fetcher reads the metadata API, picks the smallest
+playable video file (prefers .ogv, then .mp4), picks a SubRip/VTT caption (prefers
+non-ASR files; *.asr.* captions are still used but flagged caption_kind "auto"),
+parses cues with the YouTube fetcher's parser, cuts the chosen window with
+ffmpeg -ss/-t over HTTP range requests, and appends manifest rows that
+crop_video.py consumes unchanged.
+
+Provenance caveat: licenseurl is uploader-asserted. Rows are emitted for review;
+the register gate still decides whether crop_video.py accepts them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from youtube_fetch import parse_vtt, windows_from_cues  # noqa: E402
+
+PROVENANCE_DEFAULT = "Internet Archive permissive uploads"
+PROVENANCE_GOV = "Internet Archive gov.us film collections"
+GOV_COLLECTIONS = {"us_congress", "usgovfilms", "usgov", "fedflix", "nasa"}
+IA_DOWNLOAD = "https://archive.org/download"
+IA_METADATA = "https://archive.org/metadata"
+USER_AGENT = "comilla-vsr-data/0.1 (provenance research; contact via repo)"
+
+SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+VIDEO_EXT = (".ogv", ".mp4", ".mkv", ".avi")
+SUB_EXT = (".srt", ".vtt")
+ASR_MARK = re.compile(r"\.asr\.|_asr|auto-?caption", re.IGNORECASE)
+# permissive_license: CC0, public-domain marks, CC BY any version. Everything else,
+# including CC BY-SA and every NC/ND variant, fails.
+PERMISSIVE_LICENSE = re.compile(
+    r"publicdomain/(?:zero|mark)|licenses/publicdomain/|licenses/by/\d", re.IGNORECASE)
+
+
+def http_json(url: str) -> dict:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def permissive_license(licenseurl: str) -> bool:
+    return bool(PERMISSIVE_LICENSE.search(str(licenseurl or "")))
+
+
+def item_files(metadata: dict) -> list[dict]:
+    return [f for f in metadata.get("files", []) if isinstance(f, dict)]
+
+
+def pick_video(files: list[dict]) -> dict | None:
+    """Smallest playable file wins: section cuts only fetch a range, but a smaller
+    source means less bisection noise. .ogv first because ogg seeks cleanly over HTTP."""
+    videos = []
+    for f in files:
+        name = str(f.get("name", ""))
+        if name.lower().endswith(VIDEO_EXT) and f.get("size"):
+            videos.append((name.lower().endswith(".ogv"), int(f["size"]), f))
+    if not videos:
+        return None
+    videos.sort(key=lambda t: (not t[0], t[1]))
+    return videos[0][2]
+
+
+def pick_subtitle(files: list[dict]) -> dict | None:
+    """Prefer a non-ASR SubRip/VTT; fall back to the smallest .asr. file."""
+    subs = [f for f in files
+            if str(f.get("name", "")).lower().endswith(SUB_EXT) and f.get("size")]
+    if not subs:
+        return None
+    clean = [f for f in subs if not ASR_MARK.search(str(f.get("name", "")))]
+    pool = clean or subs
+    pool.sort(key=lambda f: int(f.get("size") or 0))
+    return pool[0]
+
+
+def caption_kind(name: str) -> str:
+    """Matches the YouTube fetcher's vocabulary: "subs" = human-provided captions,
+    "auto" = machine-generated. dataset_manifest.py holds back "auto" references."""
+    return "auto" if ASR_MARK.search(name) else "subs"
+
+
+def fetch_text(url: str) -> str:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read().decode("utf-8", errors="replace")
+
+
+def cut_section(video_url: str, start: float, end: float, out: Path) -> bool:
+    """ffmpeg range-fetches only the needed pages for ogg/mp4 over HTTP."""
+    duration = max(0.5, end - start)
+    done = subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y",
+         "-ss", f"{start:.2f}", "-t", f"{duration:.2f}", "-i", video_url,
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+         "-c:a", "aac", "-movflags", "+faststart", str(out)],
+        capture_output=True, text=True, timeout=600)
+    return done.returncode == 0 and out.is_file() and out.stat().st_size > 0
+
+
+def slug(text: str) -> str:
+    folded = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text)).strip("-.")
+    return (folded or "unknown")[:60]
+
+
+def fetch_item(row: dict, work: Path, args) -> dict:
+    report = {"identifier": row.get("identifier"), "title": row.get("title"),
+              "clips": 0, "status": "pending"}
+    ident = str(row.get("identifier", ""))
+    if not SAFE_ID.fullmatch(ident):
+        report.update(status="skipped", reason="bad identifier")
+        return report
+    licenseurl = str(row.get("licenseurl") or "")
+    if not permissive_license(licenseurl):
+        report.update(status="skipped", reason="licenseurl is not CC0/PDM/CC-BY")
+        return report
+    try:
+        metadata = http_json(f"{IA_METADATA}/{ident}")
+    except Exception as exc:  # noqa: BLE001 - network errors become report rows
+        report.update(status="failed", reason=f"metadata fetch: {exc}"[:200])
+        return report
+    meta_license = str(metadata.get("metadata", {}).get("licenseurl") or licenseurl)
+    if not permissive_license(meta_license):
+        report.update(status="skipped",
+                      reason=f"item licenseurl {meta_license!r} is not permissive")
+        return report
+    files = item_files(metadata)
+    video = pick_video(files)
+    sub = pick_subtitle(files)
+    if video is None or sub is None:
+        report.update(status="skipped",
+                      reason="no playable video or no SubRip/VTT caption file")
+        return report
+    report["video_file"] = video["name"]
+    report["caption_file"] = sub["name"]
+    report["caption_kind"] = caption_kind(str(sub["name"]))
+    try:
+        raw = fetch_text(f"{IA_DOWNLOAD}/{ident}/{sub['name']}")
+        cues = parse_vtt(raw)
+    except Exception as exc:  # noqa: BLE001
+        report.update(status="failed", reason=f"caption fetch/parse: {exc}"[:200])
+        return report
+    windows = windows_from_cues(cues, min_s=args.min_s, max_s=args.max_s)
+    if not windows:
+        report.update(status="skipped", reason="no usable caption window")
+        return report
+    meta = metadata.get("metadata", {})
+    collection = meta.get("collection")
+    collections = {str(c) for c in collection} if isinstance(collection, list) else {
+        str(collection)} if collection else set()
+    speaker = slug(row.get("speaker") or (sorted(collections)[0] if collections else ident))
+    provenance = str(row.get("provenance_id") or
+                     (PROVENANCE_GOV if ident.startswith("gov.") or collections & GOV_COLLECTIONS
+                      else PROVENANCE_DEFAULT))
+    video_url = f"{IA_DOWNLOAD}/{ident}/{video['name']}"
+    video_dir = work / "videos"
+    video_dir.mkdir(parents=True, exist_ok=True)
+    for index, window in enumerate(windows[: args.windows_per_item], 1):
+        clip_id = f"{speaker}-{ident}-{index}"
+        out = video_dir / f"{clip_id}.mp4"
+        if not cut_section(video_url, window.start, window.end, out):
+            report.setdefault("failed_sections", []).append(
+                {"start": round(window.start, 2), "end": round(window.end, 2)})
+            continue
+        manifest_row = {
+            "video_path": f"videos/{out.name}",
+            "transcript": window.text,
+            "language": args.lang,
+            "speaker_id": speaker,
+            "license": meta_license,
+            "provenance_id": provenance,
+            "split": args.split,
+            "clip_id": clip_id,
+            "video_id": ident,
+            "section": [round(window.start, 2), round(window.end, 2)],
+            "caption_kind": report["caption_kind"],
+            "source_file": video["name"],
+        }
+        report["clips"] += 1
+        report.setdefault("manifest", []).append(manifest_row)
+    report["status"] = "done" if report["clips"] else "failed"
+    if report["status"] == "failed":
+        report["reason"] = "all section downloads failed"
+    return report
+
+
+def load_candidates(path: Path, limit: int | None) -> list[dict]:
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            if row.get("identifier"):
+                rows.append(row)
+        if limit is not None and len(rows) >= limit:
+            break
+    return rows
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("candidates", type=Path, help="JSONL of archive.org rows")
+    parser.add_argument("work", type=Path, help="output dir for videos/, manifest.jsonl")
+    parser.add_argument("--lang", default="en")
+    parser.add_argument("--max-items", type=int, default=8)
+    parser.add_argument("--windows-per-item", type=int, default=1)
+    parser.add_argument("--min-s", type=float, default=5.0)
+    parser.add_argument("--max-s", type=float, default=14.0)
+    parser.add_argument("--split", default="train", choices=["train", "val", "test"])
+    parser.add_argument("--dry-run", action="store_true",
+                        help="validate rows and report what would be fetched; no network")
+    args = parser.parse_args(argv)
+
+    rows = load_candidates(args.candidates, None)
+    if not rows:
+        raise SystemExit("no candidate rows")
+    if args.dry_run:
+        for row in rows[: args.max_items]:
+            print(json.dumps({"identifier": row.get("identifier"),
+                              "licenseurl_ok": permissive_license(str(row.get("licenseurl", "")))}))
+        return 0
+    if not shutil.which("ffmpeg"):
+        raise SystemExit("ffmpeg not on PATH")
+    work = args.work
+    manifest_path = work / "manifest.jsonl"
+    report_path = work / "fetch_report.jsonl"
+    if (manifest_path.exists() or report_path.exists()) and any(work.iterdir()):
+        raise SystemExit(f"{work} already has fetch output; pick a fresh work dir")
+    work.mkdir(parents=True, exist_ok=True)
+    new_rows = 0
+    with report_path.open("a", encoding="utf-8") as report_file, \
+            manifest_path.open("a", encoding="utf-8") as manifest_file:
+        for row in rows[: args.max_items]:
+            report = fetch_item(row, work, args)
+            manifest_rows = report.pop("manifest", [])
+            report_file.write(json.dumps(report, ensure_ascii=False) + "\n")
+            report_file.flush()
+            for manifest_row in manifest_rows:
+                manifest_file.write(json.dumps(manifest_row, ensure_ascii=False) + "\n")
+            manifest_file.flush()
+            new_rows += len(manifest_rows)
+            print(json.dumps({k: report[k] for k in ("identifier", "status", "clips")
+                              if k in report}), file=sys.stderr)
+    total = sum(1 for _ in manifest_path.open(encoding="utf-8"))
+    print(f"{new_rows} new manifest rows ({total} total), {min(len(rows), args.max_items)} items -> {work}")
+    return 0 if total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
