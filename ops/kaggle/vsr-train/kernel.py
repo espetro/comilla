@@ -121,6 +121,11 @@ def venue_config(data_root: Path, exp_dir: Path, labels: dict, max_frames: int, 
         logger="csv",
         sync_batchnorm=True,
         video_decoder="torchcodec",
+        # QAT off by default: the venue pilot stays the PTQ control. Set
+        # QAT_SCHEDULE/QAT_FRACTION to run the quantized fine-tune on T4.
+        qat_schedule=os.environ.get("QAT_SCHEDULE", "none"),
+        qat_fraction=float(os.environ.get("QAT_FRACTION", "0.25")),
+        qat_bits=int(os.environ.get("QAT_BITS", "8")),
         env={"SLURM_JOB_ID": "0", "WANDB_MODE": "disabled", "WANDB_SILENT": "true"},
     )
     return drv.smoke_config(config) if smoke else config
@@ -516,6 +521,17 @@ def export_artifacts(pilot_out: Path, exp_dir: Path) -> list[str]:
             shutil.rmtree(dest)
         shutil.copytree(train_exp, dest)
         copied.append("train-exp")
+        # copytree drops empty directories, so the CSVLogger version dir
+        # (exp/<name>/version_N/metrics.csv) can end up as an empty dir when
+        # the only file inside it was the metrics CSV. Collect those files
+        # explicitly so the per-step loss/metrics CSV is never lost.
+        for metrics in sorted(train_exp.glob("version_*/metrics.csv")):
+            rel = metrics.relative_to(train_exp)
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(metrics, target)
+            if str(rel) not in copied:
+                copied.append(f"train-exp/{rel}")
         for name in ("last.ckpt", "model_avg_10.pth"):
             src = train_exp / name
             if src.is_file():

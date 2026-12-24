@@ -19,6 +19,16 @@ from pathlib import Path
 
 AUTO_AVSR_PIN = "182b62837773ab01052d4ac21ef1d2203ea7d267"
 
+# The driver is loaded by path on Kaggle (the kernel uploads itself flat), so
+# it stays stdlib-only: the QAT runtime is located next to this file instead
+# of imported as a package.
+QAT_RUNTIME_NAME = "qat_runtime.py"
+QAT_SCHEDULES = ("none", "final-fraction")
+
+
+def _qat_runtime_path() -> Path:
+    return Path(__file__).resolve().parent / "qat.py"
+
 
 @dataclass
 class TrainConfig:
@@ -51,6 +61,14 @@ class TrainConfig:
     log_mps_memory: bool = False  # per-step torch.mps memory metrics in lightning.py
     single_process: bool = False  # all_gather returns 0-dim; guard the loss scale
     video_decoder: str = "torchvision"  # "torchvision" | "torchcodec"
+    # Quantization-aware training. "none" = plain training; "final-fraction"
+    # = train full precision, then enable weight-only fake quantization for
+    # the last ``qat_fraction`` of the schedule (the fine-tune-then-QAT shape
+    # that ParetoQ 2025 and Interspeech 2022 recommend over QAT-from-scratch).
+    qat_schedule: str = "none"
+    qat_fraction: float = 0.25
+    qat_bits: int = 8
+    qat_include_decoder: bool = False  # decoder ships FP32 today
     env: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -62,6 +80,12 @@ class TrainConfig:
             raise ValueError(f"logger must be 'none' or 'csv', got {self.logger!r}")
         if self.video_decoder not in ("torchvision", "torchcodec"):
             raise ValueError(f"video_decoder must be 'torchvision' or 'torchcodec', got {self.video_decoder!r}")
+        if self.qat_schedule not in QAT_SCHEDULES:
+            raise ValueError(f"qat_schedule must be one of {QAT_SCHEDULES}, got {self.qat_schedule!r}")
+        if not (0.0 <= self.qat_fraction <= 1.0):
+            raise ValueError(f"qat_fraction must be in [0,1], got {self.qat_fraction}")
+        if self.qat_bits not in (4, 8):
+            raise ValueError(f"qat_bits must be 4 or 8, got {self.qat_bits}")
 
 
 @dataclass(frozen=True)
@@ -241,7 +265,59 @@ def build_patches(config: TrainConfig) -> list[Patch]:
         patches.append(_ALL_GATHER_PATCH)
     if config.video_decoder == "torchcodec":
         patches.append(_TORCHCODEC_PATCH)
+    if config.qat_schedule != "none":
+        patches.append(_qat_patch(config))
     return patches
+
+
+def _qat_patch(config: TrainConfig) -> Patch:
+    """Inject weight-only fake quantization into the clone's ``lightning.py``.
+
+    The QAT runtime is copied next to the clone as ``qat_runtime.py`` by the
+    kernel (see ``prepare_qat``); this patch only adds the import and the
+    on-epoch-start hook that enables fake quantization once the QAT phase
+    starts. The schedule is config-driven: ``qat_schedule`` = "none" disables
+    it, "final-fraction" enables it for the last ``qat_fraction`` of epochs.
+    """
+    anchor = "    def on_test_epoch_start(self):\n"
+    hook = (
+        "    def on_train_epoch_start(self):\n"
+        "        # QAT phase: enable weight-only fake quantization once the\n"
+        "        # schedule says so; no-op when qat_schedule is \"none\".\n"
+        "        if not getattr(self, \"_qat_applied\", False):\n"
+        "            try:\n"
+        "                import qat_runtime\n"
+        "                if qat_runtime.qat_active(\n"
+        f"                    self.current_epoch, qat_runtime.qat_start_epoch(\n"
+        f"                        self.args.max_epochs, {config.qat_fraction},\n"
+        "                    ),\n"
+        "                ):\n"
+        "                    wrapped = qat_runtime.apply_qat(\n"
+        f"                        self.model, bits={config.qat_bits},\n"
+        f"                        include_decoder={config.qat_include_decoder},\n"
+        "                    )\n"
+        "                    self._qat_applied = True\n"
+        "                    print(\"QAT: wrapped\", len(wrapped), \"modules\")\n"
+        "            except Exception as exc:\n"
+        "                print(\"QAT skipped:\", exc)\n"
+        "\n"
+    ) + anchor
+    return Patch("lightning.py", anchor, hook, "QAT weight-only fake quantization")
+
+
+def prepare_qat(fork: Path, runtime_path: Path | None = None) -> bool:
+    """Copy the QAT runtime next to the clone; returns True when it exists.
+
+    The kernel runs this before ``apply_patches`` so the runtime is available
+    when ``lightning.py`` imports it. ``runtime_path`` defaults to the
+    driver's own ``qat.py``.
+    """
+    src = runtime_path or _qat_runtime_path()
+    if not src.is_file():
+        return False
+    dest = Path(fork) / QAT_RUNTIME_NAME
+    dest.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    return True
 
 
 def patch_names(config: TrainConfig) -> list[str]:
@@ -251,6 +327,16 @@ def patch_names(config: TrainConfig) -> list[str]:
 def apply_patches(fork: Path, config: TrainConfig) -> list[str]:
     """Apply ``build_patches(config)`` to the writable clone; fail loudly on drift."""
     applied: list[str] = []
+    if config.qat_schedule != "none":
+        # The clone's lightning.py imports qat_runtime at epoch start; copy it
+        # before the first patch runs so a missing runtime fails here, loudly,
+        # instead of being swallowed by the runtime's try/except.
+        if not prepare_qat(fork):
+            raise SystemExit(
+                "qat_schedule is enabled but ops/vsr_train/qat.py is missing; "
+                "the QAT runtime must be shipped with the driver"
+            )
+        applied.append("QAT runtime copied to the clone")
     for patch in build_patches(config):
         path = Path(fork) / patch.rel
         text = path.read_text(encoding="utf-8")

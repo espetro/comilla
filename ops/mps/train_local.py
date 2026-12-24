@@ -75,6 +75,8 @@ def mps_config(args: argparse.Namespace, data_root: Path, labels: dict, max_fram
         save_top_k=args.save_top_k,
         lr=args.lr,
         train_num_buckets=args.train_num_buckets,
+        limit_train_batches=args.limit_train_batches,
+        limit_val_batches=args.limit_val_batches,
         exp_name=args.exp_name,
         exp_dir=args.exp_dir,
         root_dir=data_root,
@@ -87,6 +89,10 @@ def mps_config(args: argparse.Namespace, data_root: Path, labels: dict, max_fram
         log_mps_memory=True,
         single_process=True,
         video_decoder="torchcodec",
+        qat_schedule=args.qat_schedule,
+        qat_fraction=args.qat_fraction,
+        qat_bits=args.qat_bits,
+        qat_include_decoder=args.qat_include_decoder,
         env={
             "PYTORCH_MPS_HIGH_WATERMARK_RATIO": "0.0",
             "SLURM_JOB_ID": "0",
@@ -125,6 +131,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=10,
         help="ModelCheckpoint save_top_k; lower it on small external volumes (~2.9 GB per .ckpt)",
+    )
+    parser.add_argument(
+        "--limit-train-batches",
+        type=int,
+        default=None,
+        help="train on at most this many batches per epoch (bounded probes)",
+    )
+    parser.add_argument(
+        "--limit-val-batches",
+        type=int,
+        default=None,
+        help="validate on at most this many batches per epoch (bounded probes)",
+    )
+    parser.add_argument(
+        "--qat-schedule",
+        choices=["none", "final-fraction"],
+        default="none",
+        help="weight-only fake quantization schedule; 'none' is plain training",
+    )
+    parser.add_argument(
+        "--qat-fraction",
+        type=float,
+        default=0.25,
+        help="fraction of the schedule that runs with fake quantization enabled",
+    )
+    parser.add_argument(
+        "--qat-bits",
+        type=int,
+        choices=[4, 8],
+        default=8,
+        help="fake quantization bit width; 8 matches the shipping ORT dynamic int8 graph",
+    )
+    parser.add_argument(
+        "--qat-include-decoder",
+        action="store_true",
+        help="also quantize the attention decoder, which ships in FP32 today",
     )
     parser.add_argument("--python", default=None, help="interpreter with the deps installed")
     parser.add_argument("--dry-run", action="store_true")
@@ -194,6 +236,10 @@ def main(argv: list[str] | None = None) -> int:
             "train_num_buckets": config.train_num_buckets,
             "logger": config.logger,
             "video_decoder": config.video_decoder,
+            "qat_schedule": config.qat_schedule,
+            "qat_fraction": config.qat_fraction,
+            "qat_bits": config.qat_bits,
+            "qat_include_decoder": config.qat_include_decoder,
         },
         "labels": labels,
         "tokenizer": kernel.tokenizer_plan(data_root) if data_root.is_dir() else {"action": "missing_data_root"},
