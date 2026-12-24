@@ -74,17 +74,26 @@ def crop_pending(work: Path, data_root: Path, batch: str, min_free: float) -> in
         return done.returncode
     # Never remove anything except a section explicitly named by this work
     # ledger. Do not follow arbitrary video_path values outside the work dir.
+    video_dir = (work / "videos").resolve()
     for row in pending:
-        source = work / row["video_path"]
-        if source.is_file() and source.parent == (work / "videos").resolve():
+        source = (work / row["video_path"]).resolve()
+        if source.is_file() and source.parent == video_dir:
             source.unlink()
     return 0
 
 
 def wave(args: argparse.Namespace) -> int:
-    require_space(args.data_root, args.min_free_gib)
-    for offset in range(0, args.max_videos, args.chunk):
+    try:
         require_space(args.data_root, args.min_free_gib)
+    except RuntimeError as error:
+        print(str(error), file=sys.stderr)
+        return 75
+    for offset in range(0, args.max_videos, args.chunk):
+        try:
+            require_space(args.data_root, args.min_free_gib)
+        except RuntimeError as error:
+            print(str(error), file=sys.stderr)
+            return 75
         count = min(args.chunk, args.max_videos - offset)
         command = ["uv", "run", "tools/vsr_data/youtube_fetch.py",
                    str(args.candidates), str(args.work), "--resume",

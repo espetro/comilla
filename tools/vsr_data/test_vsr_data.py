@@ -373,6 +373,7 @@ class BulkWave(unittest.TestCase):
             videos.mkdir(parents=True)
             (work / "manifest.jsonl").write_text(json.dumps(
                 {"clip_id": "one", "video_path": "videos/one.mp4"}) + "\n")
+            (root / "data" / "batch").mkdir(parents=True)
             (videos / "one.mp4").write_bytes(b"section")
             (videos / "unlisted.mp4").write_bytes(b"not in ledger")
             with unittest.mock.patch.object(bw.subprocess, "run",
