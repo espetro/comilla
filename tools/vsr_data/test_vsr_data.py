@@ -828,12 +828,14 @@ class PeerTubeFetchTest(unittest.TestCase):
 
     def test_license_whitelist(self):
         for good in ("Attribution", "CC0", "Public domain",
-                     "Free of known copyright restrictions"):
+                     "Free of known copyright restrictions",
+                     "CC BY 4.0", "CC BY 3.0", "CC0 1.0"):
             self.assertIsNotNone(pf.license_ok(good), good)
         for bad in ("Attribution - Share Alike", "Attribution - Non Commercial",
                     "Attribution - Non Commercial - Share Alike",
-                    "Attribution - No Derivatives", "All Rights Reserved",
-                    "Unknown", "", None):
+                    "Attribution - No Derivatives", "CC BY-SA 4.0",
+                    "CC BY-NC 4.0", "CC BY-NC-SA 4.0", "CC BY-ND 4.0",
+                    "All Rights Reserved", "Unknown", "", None):
             self.assertIsNone(pf.license_ok(bad), bad)
 
     def test_score_prefers_talks_over_games(self):

@@ -55,9 +55,11 @@ USER_AGENT = "comilla-vsr-data/0.1 (provenance research; contact via repo)"
 DEFAULT_SLEEP = (4.0, 8.0)
 DEFAULT_MIN_FREE_GIB = 5.0
 
-# PeerTube licence labels (videos/new/model/video.ts licence list). Whitelist is
-# exact-match on the label: "Attribution - Share Alike" and friends contain the word
-# Attribution but are SA/NC/ND and must never pass.
+# PeerTube licence labels come in two dialects: the built-in list ("Attribution",
+# "Public domain", ...) and Creative-Commons strings ("CC BY 4.0", "CC0 1.0",
+# "CC BY-NC-SA 4.0"). Whitelist is exact/prefix match after the reject scan:
+# "Attribution - Share Alike" and "CC BY-SA" contain the word Attribution/CC BY but
+# are SA/NC/ND and must never pass.
 LICENSE_PASS = {
     "attribution": "CC BY (PeerTube 'Attribution')",
     "cc0": "CC0",
@@ -66,6 +68,8 @@ LICENSE_PASS = {
 }
 REJECT_MARK = re.compile(r"non ?commercial|share ?alike|no ?deriv|all rights reserved|"
                          r"^unknown$|\bNC\b|\bSA\b|\bND\b", re.IGNORECASE)
+CC0_LABEL = re.compile(r"^cc0\b", re.IGNORECASE)
+CC_BY_LABEL = re.compile(r"^cc[ -]?by(\s|$)", re.IGNORECASE)
 
 # Category ids mirror YouTube's list; talking-head formats cluster in these.
 CATEGORY_POSITIVE = {"education", "science & technology", "news & politics",
@@ -82,9 +86,18 @@ def http_json(url: str, timeout: int = 60) -> dict | list:
 def license_ok(label: str) -> str | None:
     """Mapped license string when the PeerTube label passes, else None."""
     text = str(label or "").strip()
-    if REJECT_MARK.search(text):
+    if not text or REJECT_MARK.search(text):
         return None
-    return LICENSE_PASS.get(text.lower())
+    low = text.lower()
+    if low in LICENSE_PASS:
+        return LICENSE_PASS[low]
+    if CC0_LABEL.match(text):
+        return "CC0"
+    if CC_BY_LABEL.match(text):
+        return "CC BY"
+    if "public domain" in low or "free of known copyright" in low:
+        return "public domain"
+    return None
 
 
 def slug(text: str, limit: int = 60) -> str:
@@ -361,7 +374,37 @@ def main(argv: list[str] | None = None) -> int:
 
     rng = random.Random()
     fetched = 0
+    if args.dry_run:
+        seen_uuids: set[str] = set()
+        for instance in instances:
+            videos = list_videos(instance, args.pages, args.count, args.search,
+                                 tuple(args.sleep), rng)
+            print(f"{instance}: {len(videos)} listed", file=sys.stderr)
+            for video in videos:
+                uuid = str(video.get("uuid") or video.get("shortUUID")
+                           or video.get("id") or "")
+                if uuid in seen_uuids:
+                    continue  # federation mirrors the same video on many instances
+                seen_uuids.add(uuid)
+                licence_label = str((video.get("licence") or {}).get("label") or "")
+                mapped = license_ok(licence_label)
+                lang = str((video.get("language") or {}).get("id") or "")
+                try:
+                    duration = float(video.get("duration") or 0)
+                except (TypeError, ValueError):
+                    duration = 0.0
+                scored = score_video(video)
+                print(json.dumps({
+                    "key": f"{instance}|{uuid}", "title": video.get("name"),
+                    "licence": licence_label, "license_ok": bool(mapped),
+                    "mapped_license": mapped, "language": lang,
+                    "duration_s": duration,
+                    "vsr_score": round(scored[0], 4) if scored else None,
+                    "vsr_reasons": scored[1] if scored else [],
+                    "hard_gated": scored is None}))
+        return 0
     work.mkdir(parents=True, exist_ok=True)
+    seen_uuids: set[str] = set()
     try:
         require = free_gib(work)
         if require < args.min_free_gib:
@@ -380,23 +423,20 @@ def main(argv: list[str] | None = None) -> int:
                         break
                     uuid = str(video.get("uuid") or video.get("shortUUID")
                                or video.get("id") or "")
+                    if uuid in seen_uuids:
+                        continue  # federation mirrors the same video on many instances
+                    seen_uuids.add(uuid)
                     key = f"{instance}|{uuid}"
                     if key in skip:
                         continue
                     licence_label = str((video.get("licence") or {}).get("label") or "")
                     mapped = license_ok(licence_label)
                     lang = str((video.get("language") or {}).get("id") or "")
-                    duration = float(video.get("duration") or 0)
+                    try:
+                        duration = float(video.get("duration") or 0)
+                    except (TypeError, ValueError):
+                        duration = 0.0
                     scored = score_video(video)
-                    if args.dry_run:
-                        print(json.dumps({
-                            "key": key, "title": video.get("name"),
-                            "licence": licence_label, "license_ok": bool(mapped),
-                            "language": lang, "duration_s": duration,
-                            "vsr_score": round(scored[0], 4) if scored else None,
-                            "vsr_reasons": scored[1] if scored else [],
-                            "hard_gated": scored is None}))
-                        continue
                     if mapped is None or scored is None \
                             or scored[0] < args.min_score \
                             or (args.lang != "any" and lang != args.lang) \
