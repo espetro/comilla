@@ -41,15 +41,23 @@ def jsonl(path: Path) -> list[dict]:
 
 def backfill_pair(work: Path, batch: Path, landmarks, report: list[dict]) -> dict:
     accepted = {row["clip_id"]: row for row in jsonl(batch / "manifest.jsonl")}
-    counts = {"accepted": 0, "pending": 0, "present": 0, "no_face": 0,
-              "no_audio": 0, "missing_crop": 0, "error": 0}
+    counts = {"accepted": 0, "pending": 0, "present": 0, "gone": 0, "lost": 0,
+              "no_face": 0, "no_audio": 0, "missing_crop": 0, "error": 0}
     for row in jsonl(work / "manifest.jsonl"):
         clip_id = row["clip_id"]
         source = work / row["video_path"]
         entry = {"clip_id": clip_id, "work": str(work), "batch": str(batch)}
-        if not source.is_file():
-            continue
         done = accepted.get(clip_id)
+        if not source.is_file():
+            # Accepted rows lost their section to the wave by design; only the
+            # wav matters then. Pending sections deleted early are gone for good.
+            if done is None:
+                counts["gone"] += 1
+            else:
+                crop = batch / str(done.get("crop_path", ""))
+                if not crop.with_suffix(".wav").is_file():
+                    counts["lost"] += 1
+            continue
         if done is not None:
             crop = batch / str(done.get("crop_path", ""))
             if not crop.is_file():
