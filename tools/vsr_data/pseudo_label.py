@@ -259,8 +259,9 @@ def face_gate(rows: list[dict], work: Path, args) -> None:
     for row in rows:
         source = work / row["video_path"]
         try:
-            _crops, coverage = cv.crop_clip(source, landmarks, args.min_coverage,
-                                            args.max_frames)
+            _crops, coverage, _start = cv.crop_clip(source, landmarks,
+                                                    args.min_coverage,
+                                                    args.max_frames)
             row["face_coverage"] = round(coverage, 4)
             row["face_gate"] = "pass" if coverage >= args.min_coverage else "fail"
         except cv.Skip as reason:

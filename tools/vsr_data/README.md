@@ -248,7 +248,7 @@ Proof run 2026-12-24: 8 `gov.house.*`/House-hearing items, 8 clips of 13-15 s ea
 uv run tools/vsr_data/peertube_fetch.py instances.txt WORK_DIR --max-videos 20 --lang en
 ```
 
-The manifest rows are the `crop_video.py` shape but with `transcript: ""` and `label_source: "pending-asr"` — PeerTube has no transcripts, so `pseudo_label.py` must run next. It transcribes each whole video with the parakeet ASR (same `transcribe-cli` + model as `asr_validate.py`), picks speech windows with `windows_from_cues`, cuts sections, re-transcribes each section so the transcript matches the clip, and writes `manifest.pseudo.jsonl` (crop-ready rows marked `caption_kind: "auto"`, `label_source: "asr-pseudo"`), `pseudo_labels.csv` (the transcript ledger) and `pseudo_report.jsonl` (yield + timing, resumable via `--resume`). `--face-gate` probes `crop_video`'s detector for coverage without writing crops; `--delete-sources` removes whole-video intermediates after sectioning.
+The manifest rows are the `crop_video.py` shape but with `transcript: ""` and `label_source: "pending-asr"` — PeerTube has no transcripts, so `pseudo_label.py` must run next. Parakeet returns one segment per file, so the speech-localisation pass splits each video's wav into 10 s chunks (`--chunk-s`), batch-transcribes them with the same `transcribe-cli` + parakeet model as `asr_validate.py`, and feeds speech-bearing chunks to `windows_from_cues`. Each chosen window is cut to `sections/` (audio kept — `crop_video.py` derives the SSL wav from it) and re-transcribed alone so the transcript matches the clip. It writes `manifest.pseudo.jsonl` (crop-ready rows marked `caption_kind: "auto"`, `label_source: "asr-pseudo"`), `pseudo_labels.csv` (the transcript ledger) and `pseudo_report.jsonl` (yield + timing, resumable via `--resume`). `--face-gate` probes `crop_video`'s detector for coverage without writing crops; `--delete-sources` removes whole-video intermediates after sectioning.
 
 ```bash
 uv run tools/vsr_data/pseudo_label.py WORK_DIR \
@@ -258,7 +258,7 @@ uv run tools/vsr_data/pseudo_label.py WORK_DIR \
 uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.pseudo.jsonl OUT_DIR
 ```
 
-Pseudo-labels are training data, never references: `caption_kind: "auto"` keeps them out of the M3.5 held-out suite, and the `PeerTube` register row stays `candidate` until per-instance review, so `crop_video.py` refuses the batch until promotion — the intended gate. WER implications of ASR pseudo-labels vs manual captions are in `docs/research/2026-12-24-vsr-scaling-plan.md` §1c (auto_avsr: teacher choice mattered less than volume).
+Pseudo-labels are training data, never references: `caption_kind: "auto"` keeps them out of the M3.5 held-out suite, and the `PeerTube` register row stays `candidate` until per-instance review, so `crop_video.py` refuses the batch until promotion — the intended gate. Every accepted clip gets the same-stem 16 kHz mono wav beside its crop mp4 (aligned to the first cropped frame), the layout `ops/vsr_train/ssl_prepare.py` consumes for SSL pretraining. WER implications of ASR pseudo-labels vs manual captions are in `docs/research/2026-12-24-vsr-scaling-plan.md` §1c (auto_avsr: teacher choice mattered less than volume).
 
 ## Checking transcripts against the audio
 
