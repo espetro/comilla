@@ -153,6 +153,8 @@ coordinate enqueue --cwd "$PWD" --repo comilla --max-runtime 3h --shell -- \
   "uv run tools/vsr_data/crop_video.py '$ROOT/work/manifest.jsonl' '$DATA/bulk-s0'"
 ```
 
+A section covers its own cues and nothing else. Auto captions roll (a line stays on screen while the next one is spoken), so each cue ends where the next one starts, and the 0.3 s lead and trailing pad only use silence between cues. Sections fetched before this change carry about 7 words of the following line that are missing from the transcript; see `docs/research/2026-12-24-asr-validation.md`.
+
 The default fetch settings used by both waves are one longest-caption window per video, 5.0-14.0 s captions plus 0.3 s lead padding, format `b[height<=480]/b`, 4-8 s jittered sleeps, English with strict original/transcription language equality, and no retries for failed video IDs. No `--spm-model/--units` was passed to either crop command. `work/fetch_report.jsonl` was used to construct `ranked-s0-b.jsonl`: filter `ranked-s0.jsonl` to video IDs not present in that report and keep the first 400. This reproduces the same candidate IDs, endpoints `61zzE0QF6uE` through `ULovojf56LE`; any difference in an old JSONL copy is limited to JSON spelling.
 
 ```bash
