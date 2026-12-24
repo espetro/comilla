@@ -32,6 +32,7 @@ import candidate_filter as cf
 import crop_video as cv
 import dataset_manifest as dm
 import export_history
+import trim_overhang as to
 import youtube_fetch as yf
 
 REGISTER = """## Corpora
@@ -664,6 +665,118 @@ class HistoryExport(unittest.TestCase):
         for name in ("manifest.json", "entries.jsonl", "labels/train.csv"):
             self.assertEqual((out / name).stat().st_mode & 0o777, 0o600)
         self.assertEqual(export_history.main(["--history", str(history), "--out", str(out)]), 1)
+
+
+class TrimOverhangTest(unittest.TestCase):
+    """Rolling-caption clips fetched before the window fix carry the next line's
+    speech at the tail and possibly the previous line's at the head."""
+
+    def event(self, start, end, text):
+        return {"tStartMs": round(start * 1000), "dDurationMs": round((end - start) * 1000),
+                "segs": [{"utf8": text}]}
+
+    def cues(self, previous=True):
+        # Clamped ends: the middle cue ends at 18.0 (next start), the last at 25.0.
+        events = [self.event(10.0, 16.5, "one two"), self.event(14.0, 21.0, "three four"),
+                  self.event(18.0, 25.0, "five six")]
+        if previous:
+            events.insert(0, self.event(5.0, 9.9, "zero"))
+        return yf._end_at_next_start(sorted(yf.parse_json3(json.dumps({"events": events})),
+                                           key=lambda c: c.start))
+
+    def row(self, **overrides):
+        row = {"clip_id": "c1", "video_id": "vid1", "transcript": "one two three four",
+               "section": [9.7, 21.3], "frames": 290}
+        row.update(overrides)
+        return row
+
+    def test_plan_trims_tail_and_head(self):
+        cues = {"vid1": self.cues()}
+        plan = to.plan_trim(self.row(), cues, 290)
+        # New window ends at the next line's start + 0.05 = 18.05, starts at the
+        # previous cue's clamped end 9.9 instead of the padded 9.7.
+        self.assertEqual(plan["status"], "trimmed")
+        self.assertEqual((plan["new_start"], plan["new_end"]), (9.9, 18.05))
+        self.assertEqual((plan["drop_head_frames"], plan["keep_end_frame"]), (5, 209))
+        self.assertEqual(plan["frames_after"], 204)
+
+    def test_plan_unchanged_when_window_is_already_right(self):
+        # No previous cue: the 0.3 s lead pad is all silence, so [9.7, 18.05]
+        # is already the corrected window.
+        cues = {"vid1": self.cues(previous=False)}
+        row = self.row(section=[9.7, 18.05], frames=209)
+        self.assertEqual(to.plan_trim(row, cues, 209)["status"], "unchanged")
+        # With a previous line whose tail runs to 9.9, the same section still
+        # loses its head pad.
+        plan = to.plan_trim(row, {"vid1": self.cues()}, 209)
+        self.assertEqual(plan["status"], "trimmed")
+        self.assertEqual(plan["frames_after"], 204)
+
+    def test_plan_skips_unverifiable_clips(self):
+        cues = {"vid1": self.cues()}
+        self.assertEqual(to.plan_trim(self.row(video_id="other"), cues, 290)["status"],
+                         "no_captions")
+        self.assertEqual(to.plan_trim(self.row(transcript="no such words"), cues, 290)["status"],
+                         "unmatched")
+        # Only 200 frames for an 11.6 s section: frame 0 is not the section start.
+        self.assertEqual(to.plan_trim(self.row(frames=200), cues, 200)["status"],
+                         "offset_unknown")
+        # A trim that would leave under 5 s is refused: "one two" ends at 14.05,
+        # so the corrected clip is about 4.2 s.
+        short = self.row(transcript="one two", section=[9.7, 16.8], frames=178)
+        self.assertEqual(to.plan_trim(short, cues, 178)["status"], "too_short")
+        self.assertEqual(to.plan_trim(self.row(), cues, None)["status"], "no_frames")
+
+    def test_load_cues_reads_caption_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "captions").mkdir()
+            events = {"events": [self.event(1.0, 3.0, "hello world")]}
+            (work / "captions" / "vid1.en.json3").write_text(json.dumps(events))
+            (work / "captions" / "vid2.en.vtt").write_text(
+                "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nhi there\n")
+            cues = to.load_cues(to.caption_dirs([work]), {"vid1", "vid2"})
+            self.assertEqual(cues["vid1"][0].text, "hello world")
+            self.assertEqual(cues["vid2"][0].text, "hi there")
+            self.assertEqual(to.load_cues([work], {"vid9"}), {})
+
+    def test_trim_video_drops_head_and_tail_frames(self):
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not on PATH")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y",
+                            "-f", "lavfi", "-i", "testsrc2=size=96x96:rate=25:duration=4",
+                            "-pix_fmt", "gray", "-c:v", "libx264", "-qp", "0", str(src)],
+                           check=True)
+            dst = Path(tmp) / "out.mp4"
+            to.trim_video(src, dst, 10, 60)
+            self.assertEqual(to.count_frames(dst), 50)
+            self.assertIsNone(to.count_frames(Path(tmp) / "missing.mp4"))
+
+    def test_update_labels_rewrites_only_trimmed_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            labels = Path(tmp)
+            csv_path = labels / "train.csv"
+            csv_path.write_text(
+                "youtube-commons,youtube-commons_video_seg16s/a-1.mp4,360,1 2 3\n"
+                "youtube-commons,youtube-commons_video_seg16s/b-2.mp4,200,4 5\n")
+            written = to.update_labels(labels, {"a-1": 204})
+            self.assertEqual(written, [str(csv_path)])
+            self.assertEqual(csv_path.read_text().splitlines()[0].split(",")[2], "204")
+            self.assertEqual(csv_path.read_text().splitlines()[1].split(",")[2], "200")
+
+    def test_batch_dry_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            batch = Path(tmp)
+            (batch / "crop.mp4").write_text("x")
+            row = {**self.row(), "crop_path": "crop.mp4", "transcript": "one two three four"}
+            (batch / "manifest.jsonl").write_text(json.dumps(row) + "\n")
+            cues = {"vid1": self.cues()}
+            result = to.run_batch(batch, cues, True, batch / "report.jsonl")
+            self.assertEqual(result["counts"], {"trimmed": 1})
+            self.assertFalse((batch / "report.jsonl").exists())
+            self.assertEqual(json.loads((batch / "manifest.jsonl").read_text())["frames"], 290)
 
 
 class AsrValidateTest(unittest.TestCase):

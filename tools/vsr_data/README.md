@@ -188,6 +188,19 @@ coordinate enqueue --cwd "$PWD" --repo comilla --lane batch --slot youtube:fetch
 
 The runner intentionally has no persistent disk-wait loop: on a low-disk exit, free space or retry later rather than leaving an unwatched process. A coordinator that owns the queue must arrange completion mail; for Orca, use a wrapper that sends `--to bot:<owner> --type question --chat new --body-file <report>` on every exit. Do not delete crop outputs to reclaim space. Section intermediates under the completed work directories are safe to delete after their ledgers and crop outputs have been checked.
 
+### Trimming pre-fix caption windows
+
+Crops made before the window fix carry the next caption line's speech at the tail (median ~2 s) and up to 0.3 s of the previous line at the head. `trim_overhang.py` recomputes each row's correct window from the saved caption files (no network), cuts the head and tail frames with lossless ffmpeg, and updates `frames`, `section` and `labels/*.csv` to match. Pass a copy of a live batch; the tool marks clips it cannot verify (`offset_unknown`, `too_short`, `no_captions`, `unmatched`) instead of touching them.
+
+```bash
+CAPTIONS="/Volumes/Sandisk/agents/tmp/comilla-yt-bulk/work /Volumes/Sandisk/agents/tmp/comilla-yt-bulk/work-b ..."
+uv run tools/vsr_data/trim_overhang.py --captions $CAPTIONS --batch OUT_DIR --dry-run
+uv run tools/vsr_data/trim_overhang.py --captions $CAPTIONS --batch OUT_DIR
+# a converted auto_avsr tree needs the crop manifests it was built from:
+cat bulk-s0/manifest.jsonl bulk-s1/manifest.jsonl ... > reference.jsonl
+uv run tools/vsr_data/trim_overhang.py --captions $CAPTIONS --tree TREE_DIR --reference reference.jsonl
+```
+
 ### Merging accepted crops into auto_avsr
 
 `dataset_manifest.py` scans crop batches, checks the provenance register and assigns stable speaker-disjoint splits. It does not fill or run eval suites here. `kaggle_export.py` combines batches without copying media on the same APFS volume and writes tokenized export CSVs; `to_auto_avsr.py` converts and verifies the training tree. Start from the accepted `bulk-s0` and `bulk-s1` crops, not the 46-clip initial `comilla-vsr-autoavsr` tree.
