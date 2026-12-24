@@ -25,6 +25,7 @@ import numpy as np
 import sentencepiece
 
 sys.path.insert(0, str(Path(__file__).parent))
+import archive_fetch as af
 import bulk_wave as bw
 import candidate_filter as cf
 import crop_video as cv
@@ -277,6 +278,56 @@ second cue
         self.assertEqual(yf.pick_caption_track({"automatic_captions": info["automatic_captions"]}, "en"),
                          ("auto", "json3"))
         self.assertIsNone(yf.pick_caption_track(info, "es"))
+
+
+class ArchiveFetch(unittest.TestCase):
+    SRT = """1
+00:00:01,000 --> 00:00:03,500
+first line of the hearing
+
+2
+00:00:04,000 --> 00:00:08,000
+second cue continues the sentence
+"""
+
+    def test_permissive_license_gate(self):
+        self.assertTrue(af.permissive_license("http://creativecommons.org/licenses/publicdomain/"))
+        self.assertTrue(af.permissive_license("https://creativecommons.org/publicdomain/zero/1.0/"))
+        self.assertTrue(af.permissive_license("http://creativecommons.org/publicdomain/mark/1.0/"))
+        self.assertTrue(af.permissive_license("https://creativecommons.org/licenses/by/4.0/"))
+        self.assertTrue(af.permissive_license("https://creativecommons.org/licenses/by/3.0/"))
+        for bad in ("https://creativecommons.org/licenses/by-nc/4.0/",
+                    "https://creativecommons.org/licenses/by-sa/4.0/",
+                    "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+                    "https://creativecommons.org/licenses/by-nd/4.0/", "", None):
+            self.assertFalse(af.permissive_license(bad))
+
+    def test_parse_vtt_reads_srt(self):
+        cues = yf.parse_vtt(self.SRT)
+        self.assertEqual([(c.start, c.end, c.text) for c in cues],
+                         [(1.0, 3.5, "first line of the hearing"),
+                          (4.0, 8.0, "second cue continues the sentence")])
+
+    def test_pick_video_prefers_ogv_then_smallest(self):
+        files = [{"name": "a.mp4", "size": "900000000"},
+                 {"name": "a.ogv", "size": "130000000"},
+                 {"name": "a_files.xml", "size": "10"}]
+        self.assertEqual(af.pick_video(files)["name"], "a.ogv")
+        self.assertEqual(af.pick_video([{"name": "b.mp4", "size": "500"},
+                                        {"name": "c.mp4", "size": "900"}])["name"], "b.mp4")
+        self.assertIsNone(af.pick_video([{"name": "a.txt", "size": "1"}]))
+
+    def test_pick_subtitle_prefers_uploaded_over_asr(self):
+        files = [{"name": "x.asr.srt", "size": "100"},
+                 {"name": "x.en.srt", "size": "300"},
+                 {"name": "x.mp4", "size": "999"}]
+        self.assertEqual(af.pick_subtitle(files)["name"], "x.en.srt")
+        self.assertEqual(af.pick_subtitle([files[0]])["name"], "x.asr.srt")
+        self.assertIsNone(af.pick_subtitle([files[2]]))
+
+    def test_caption_kind_marks_asr(self):
+        self.assertEqual(af.caption_kind("gov.house.x.asr.srt"), "auto")
+        self.assertEqual(af.caption_kind("gov.house.x.en.srt"), "subs")
 
 
 class CandidateFilter(unittest.TestCase):

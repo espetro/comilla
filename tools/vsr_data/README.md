@@ -206,6 +206,21 @@ uv run tools/vsr_data/to_auto_avsr.py verify /Volumes/Sandisk/agents/tmp/comilla
 
 For a new export, also copy `labels/unigram5000.model` and `labels/unigram5000_units.txt` into the auto_avsr tree, as the prior tree does. New token IDs invalidate old label-token compatibility; regenerate all labels together and keep the model/units beside them. Add more `--batch` arguments in deterministic order as waves complete, then rerun the manifest/export/convert/verify sequence into fresh output directories. `dataset-manifest.json` is the count and hours ledger for the accepted crop batches; the auto_avsr CSV frame counts provide the equivalent totals for the converted tree.
 
+## Internet Archive fetch (2026-12-24)
+
+`archive_fetch.py` is the same pilot shape for archive.org items: candidates JSONL in, SubRip-captioned section videos plus `manifest.jsonl` out. It exists because `format:"SubRip"` items with permissive `licenseurl` values number in the tens of thousands, and the `gov.*` film collections (`gov.house.*` hearings, `usgovfilms`, `fedflix`) are US federal works — public domain under 17 U.S.C. 105. Source survey and license analysis: `docs/research/2026-12-24-permissive-video-sources.md`.
+
+```bash
+# candidates.jsonl: one archive.org row per line (identifier, licenseurl, title)
+# licenseurl must be CC0 / public-domain / CC BY; NC/SA/ND rows are skipped
+uv run tools/vsr_data/archive_fetch.py candidates.jsonl WORK_DIR --max-items 8
+uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.jsonl OUT_DIR
+```
+
+Per item it reads `archive.org/metadata/<id>`, picks the smallest playable video (prefers `.ogv`), picks a SubRip/VTT caption (prefers non-`asr` files), parses cues with the YouTube fetcher's parser, and cuts the window with `ffmpeg -ss/-t` over HTTP range requests — no full-file download. Manifest rows carry `video_id`, `section`, `caption_kind` (`subs` for uploaded captions, `auto` for `*.asr.srt` machine captions) and `source_file`; `provenance_id` is `Internet Archive gov.us film collections` for `gov.*`/congress items and `Internet Archive permissive uploads` otherwise. Both register rows are `candidate`, so `crop_video.py` refuses the manifest until a row is promoted — that gate is intentional; the gov.* subset needs the third-party-content legal read recorded in the research doc first.
+
+Proof run 2026-12-24: 8 `gov.house.*`/House-hearing items, 8 clips of 13-15 s each, all `caption_kind: "auto"` (archive.org captions are ASR-generated; none of the sampled items had official captions).
+
 ## Accepted-dataset manifest and the M3.5 suite
 
 `dataset_manifest.py` turns cropped clips plus the provenance register into `dataset-manifest.json`, and fills the held-out eval suite from it. Both are generated; do not edit them by hand. It needs only the standard library, plus `ffmpeg` once the suite has enough clips to be written.
