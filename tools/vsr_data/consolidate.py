@@ -1,0 +1,305 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["sentencepiece", "numpy>=2,<3"]
+# ///
+"""Consolidate every accepted crop batch into one trimmed, validated auto_avsr tree.
+
+    python3 tools/vsr_data/consolidate.py DATA_ROOT OUT_PREFIX \\
+        --captions WORK_DIR [WORK_DIR...]
+        [--extend TREE] [--exclude-batch NAME...]
+
+Writes OUT_PREFIX-snapshot (hardlinked copy of the batches, trimmed), -export, -spm
+and -autoavsr. The live batches are only read: every trim replaces a file in the
+snapshot, which breaks the hardlink. A clip that fails validation or whose caption
+window cannot be verified is left out and listed, never repaired.
+
+--extend updates an existing tree in place instead of building -export, -spm and
+-autoavsr: it keeps the tree's SentencePiece model and units, so token ids stay
+comparable, and pieces the units never saw become <unk>. --exclude-batch leaves
+out batches a fetch job is still writing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import wave
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dataset_manifest  # noqa: E402
+import trim_overhang as trim  # noqa: E402
+from auto_avsr import MAX_SEGMENT_FRAMES  # noqa: E402
+from crop_video import normalise  # noqa: E402
+
+TOOLS = Path(__file__).resolve().parent
+FPS = 25
+
+
+def jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def link(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.link(src, dst)
+
+
+def wav_seconds(path: Path) -> float | None:
+    """Duration of a 16 kHz mono 16-bit wav, or None when it is anything else."""
+    try:
+        with wave.open(str(path), "rb") as w:
+            if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (16000, 1, 2):
+                return None
+            return w.getnframes() / 16000 or None
+    except (wave.Error, EOFError, OSError):
+        return None
+
+
+def prepare_clip(row: dict, batch: Path, snap: Path, cues: dict) -> str | None:
+    """Link one clip into the snapshot, trim it and check it. Returns why it failed."""
+    rel = Path(str(row["crop_path"]))
+    src, dst = batch / rel, snap / rel
+    text = src.parent.parent / f"{src.parent.parent.name}_text" / f"{src.stem}.txt"
+    if not src.is_file() or not text.is_file():
+        return "missing_media"
+    link(src, dst)
+    link(text, snap / text.relative_to(batch))
+    if src.with_suffix(".wav").is_file():
+        link(src.with_suffix(".wav"), dst.with_suffix(".wav"))
+    frames = trim.count_frames(dst)
+    if frames is None or frames != row.get("frames"):
+        return "frame_count_mismatch"
+    drop_head = 0
+    # Only YouTube rows carry caption windows that the old fetcher overran.
+    if row.get("provenance_id") == "YouTube-Commons" and "trim" not in row:
+        plan = trim.plan_trim(row, cues, frames)
+        if plan["status"] == "trimmed":
+            drop_head = int(plan["drop_head_frames"])
+            trim.trim_video(dst, dst, drop_head, int(plan["keep_end_frame"]))
+            frames = trim.count_frames(dst)
+            if frames != plan["frames_after"]:
+                return "trim_frame_mismatch"
+            row["section"] = [plan["new_start"], plan["new_end"]]
+            row["trim"] = {"head_s": plan["head_s"], "tail_s": plan["tail_s"],
+                           "frames_before": plan["frames_before"]}
+            row["frames"] = frames
+        elif plan["status"] != "unchanged":
+            return f"trim_{plan['status']}"
+    if frames > MAX_SEGMENT_FRAMES:
+        return "over_16s"
+    wav = dst.with_suffix(".wav")
+    if wav.is_file():
+        if wav_seconds(wav) is None:
+            return "bad_wav"
+        if drop_head or wav_seconds(wav) > frames / FPS + 0.001:
+            trim.trim_audio(dst, drop_head, frames)
+        if wav_seconds(wav) is None:
+            return "bad_wav"
+    row["audio"] = "wav" if wav.is_file() else "none"
+    return None
+
+
+def drop(snap: Path, rel: str) -> None:
+    for path in (snap / rel, (snap / rel).with_suffix(".wav")):
+        path.unlink(missing_ok=True)
+
+
+def snapshot(data: Path, snap: Path, cues: dict,
+             skip: set[str] = frozenset()) -> tuple[list[dict], Counter]:
+    """Returns (excluded clips, accepted rows per batch)."""
+    excluded, seen, per_batch = [], set(), Counter()
+    for manifest in sorted(data.glob("*/manifest.jsonl")):
+        batch, out = manifest.parent, snap / manifest.parent.name
+        if batch.name in skip:
+            continue
+        kept = []
+        for row in jsonl(manifest):
+            if "crop_path" not in row:
+                continue
+            per_batch[batch.name] += 1
+            clip = row["clip_id"]
+            if clip in seen:
+                reason = "duplicate_clip_id"
+            else:
+                seen.add(clip)
+                try:
+                    reason = prepare_clip(row, batch, out, cues)
+                except (OSError, subprocess.CalledProcessError) as error:
+                    reason = f"error: {error}"
+            if reason:
+                if reason != "duplicate_clip_id":
+                    drop(out, row["crop_path"])
+                excluded.append({"batch": batch.name, "clip_id": clip, "reason": reason})
+            else:
+                kept.append(row)
+        trim.atomic_jsonl(out / "manifest.jsonl", kept)
+    return excluded, per_batch
+
+
+def replace_link(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    os.link(src, tmp)
+    os.replace(tmp, dst)
+
+
+def extend_tree(snap: Path, dataset: dict, tree: Path) -> dict:
+    """Make `tree` hold exactly the snapshot's usable clips, with its own tokenizer."""
+    import sentencepiece
+
+    labels_dir = tree / "labels"
+    processor = sentencepiece.SentencePieceProcessor(
+        model_file=str(labels_dir / "unigram5000.model"))
+    units = dict(line.rsplit(" ", 1) for line in
+                 (labels_dir / "unigram5000_units.txt").read_text(encoding="utf-8").splitlines())
+    before = {p.stem for p in tree.glob("*/*_video_seg16s/*.mp4")}
+    labels: dict[tuple[str, str], list[str]] = {}
+    kept, over, pieces_total, unknown = set(), [], 0, 0
+    for clip in dataset["clips"]:
+        source = snap / clip["path"]
+        stem, name = source.stem, source.parent.parent.name
+        if clip["frames"] > MAX_SEGMENT_FRAMES:
+            over.append(stem)
+            continue
+        kept.add(stem)
+        video = tree / name / f"{name}_video_seg16s" / f"{stem}.mp4"
+        replace_link(source, video)
+        if source.with_suffix(".wav").is_file():
+            replace_link(source.with_suffix(".wav"), video.with_suffix(".wav"))
+        else:
+            video.with_suffix(".wav").unlink(missing_ok=True)
+        text = source.parent.parent / f"{name}_text" / f"{stem}.txt"
+        replace_link(text, tree / name / f"{name}_text_seg16s" / f"{stem}.txt")
+        pieces = processor.EncodeAsPieces(normalise(text.read_text(encoding="utf-8")))
+        pieces_total += len(pieces)
+        unknown += sum(piece not in units for piece in pieces)
+        ids = " ".join(units.get(piece, units["<unk>"]) for piece in pieces)
+        labels.setdefault((name, clip["split"]), []).append(
+            f"{name},{name}_video_seg16s/{stem}.mp4,{clip['frames']},{ids}")
+    for path in tree.glob("*/*_seg16s/*"):
+        if path.stem not in kept:
+            path.unlink()
+    for path in labels_dir.glob("*_transcript_lengths_seg16s.csv"):
+        path.unlink()
+    for (name, split), lines in labels.items():
+        target = labels_dir / f"{name}_{split}_transcript_lengths_seg16s.csv"
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"added": len(kept - before), "removed": sorted(before - kept), "over_16s": over,
+            "tokens": pieces_total, "unknown_tokens": unknown}
+
+
+def tool(script: str, *args: str) -> str:
+    done = subprocess.run(["uv", "run", str(TOOLS / script), *args], check=True,
+                          text=True, stdout=subprocess.PIPE)
+    print(done.stdout, file=sys.stderr)
+    return done.stdout
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("data_root", type=Path)
+    parser.add_argument("out_prefix", type=Path)
+    parser.add_argument("--captions", type=Path, nargs="+", required=True)
+    parser.add_argument("--extend", type=Path, help="existing tree to update in place")
+    parser.add_argument("--exclude-batch", nargs="+", default=[], metavar="NAME")
+    args = parser.parse_args(argv)
+    snap, export, spm, tree = (Path(f"{args.out_prefix}-{name}")
+                               for name in ("snapshot", "export", "spm", "autoavsr"))
+    if args.extend:
+        tree = args.extend
+    for path in (snap,) if args.extend else (snap, export, spm, tree):
+        if path.exists():
+            raise SystemExit(f"refusing to overwrite {path}")
+
+    wanted = {str(row.get("video_id", "")) for manifest in args.data_root.glob("*/manifest.jsonl")
+              for row in jsonl(manifest)}
+    cues = trim.load_cues(trim.caption_dirs(args.captions), wanted)
+    excluded, per_batch = snapshot(args.data_root, snap, cues, set(args.exclude_batch))
+
+    # The register and content-hash checks; clips it refuses leave the snapshot too.
+    dataset = dataset_manifest.build(snap)
+    refused = {item["clip_id"]: item["reason"] for item in dataset["excluded"] if item["clip_id"]}
+    for manifest in sorted(snap.glob("*/manifest.jsonl")):
+        kept = []
+        for row in jsonl(manifest):
+            if row["clip_id"] in refused:
+                drop(manifest.parent, row["crop_path"])
+                excluded.append({"batch": manifest.parent.name, "clip_id": row["clip_id"],
+                                 "reason": refused[row["clip_id"]]})
+            else:
+                kept.append(row)
+        trim.atomic_jsonl(manifest, kept)
+    dataset = dataset_manifest.build(snap)
+    splits = snap / "dataset-manifest.json"
+    splits.write_text(json.dumps(dataset, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    extended = None
+    if args.extend:
+        extended = extend_tree(snap, dataset, tree)
+        excluded += [{"batch": "", "clip_id": c, "reason": "over_16s"}
+                     for c in extended.pop("over_16s")]
+    else:
+        batches = [arg for m in sorted(snap.glob("*/manifest.jsonl")) if m.stat().st_size
+                   for arg in ("--batch", str(m.parent))]
+        tool("kaggle_export.py", *batches, "--splits", str(splits),
+             "--export-dir", str(export), "--spm-dir", str(spm))
+        tool("to_auto_avsr.py", "convert", str(export), str(tree))
+        for name in ("unigram5000.model", "unigram5000_units.txt"):
+            shutil.copy2(spm / name, tree / "labels" / name)
+    verify = json.loads(tool("to_auto_avsr.py", "verify", str(tree)))
+
+    by_id = {clip["id"].split("/", 1)[1]: clip for clip in dataset["clips"]}
+    clips = []
+    for label in sorted((tree / "labels").glob("*_transcript_lengths_seg16s.csv")):
+        for line in label.read_text(encoding="utf-8").splitlines():
+            name, rel, frames, _ = line.split(",", 3)
+            path = tree / name / rel
+            source = by_id[path.stem]
+            clips.append({"split": source["split"], "dataset": name, "rel_path": rel,
+                          "frames": int(frames), "audio": path.with_suffix(".wav").is_file(),
+                          "speaker_id": source["speaker_id"], "bytes": path.stat().st_size,
+                          "sha256": dataset_manifest.sha256(path)})
+
+    def hours(items: list[dict]) -> float:
+        return round(sum(c["frames"] for c in items) / FPS / 3600, 6)
+
+    with_audio = [c for c in clips if c["audio"]]
+    summary = {
+        "clips": len(clips), "frames": sum(c["frames"] for c in clips), "hours": hours(clips),
+        "splits": dict(sorted(Counter(c["split"] for c in clips).items())),
+        "hours_by_split": {s: hours([c for c in clips if c["split"] == s])
+                           for s in sorted({c["split"] for c in clips})},
+        "with_audio": len(with_audio), "without_audio": len(clips) - len(with_audio),
+        "audio_hours": hours(with_audio),
+    }
+    manifest = {
+        "schema_version": 1, "dataset": tree.name, "format": "auto_avsr seg16s with 16 kHz wav",
+        "source": str(args.data_root), "source_dataset_version": dataset["version"],
+        "source_accepted_clips": sum(per_batch.values()),
+        "source_batches": dict(sorted(per_batch.items())), "totals": summary,
+        "excluded_counts": dict(sorted(Counter(e["reason"] for e in excluded).items())),
+        "excluded": excluded,
+        "tokenizer": {"model": "labels/unigram5000.model",
+                      "units": "labels/unigram5000_units.txt",
+                      "note": "Token IDs are not compatible with earlier exports."},
+        "excluded_batches": sorted(args.exclude_batch), "extended": extended,
+        "verification": verify, "clips": clips,
+    }
+    (tree / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(json.dumps({**summary, "tree": str(tree), "version": dataset["version"],
+                      "excluded_counts": manifest["excluded_counts"],
+                      "extended": extended}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

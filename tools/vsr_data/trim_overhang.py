@@ -16,7 +16,7 @@ row still maps back to its cues in the saved caption files, so the correct windo
 is recomputed here with no network. The tail is cut to the frame count
 round((new_end - section_start) * 25) and up to 0.3 s is cut from the head where the
 lead pad reached into the previous line; input_length in labels/*.csv and `frames`
-in manifest.jsonl are updated to match.
+in manifest.jsonl are updated to match, and a same-stem .wav is cut the same way.
 
 --batch trims the crops of one crop_video.py output dir (manifest.jsonl plus
 crop_path files, labels/ optional) in place; pass a copy when the batch is live.
@@ -120,6 +120,34 @@ def match_window(row: dict, cues: list[yf.Cue]) -> tuple[float, float] | None:
     return None
 
 
+def is_fixed_window(row: dict, cues: list[yf.Cue]) -> bool:
+    """Whether the section is already what the fixed windows_from_cues emits for this
+    transcript. Its start is clamped to the previous line, so it is not always one
+    lead pad before the first cue and match_window would not find it."""
+    section = row.get("section")
+    transcript = yf.clean_text(str(row.get("transcript", "")))
+    if not section or not transcript:
+        return False
+    lead = yf.DEFAULT_LEAD_S
+    for i, first in enumerate(cues):
+        start = first.start - lead
+        if i:
+            start = max(start, min(first.start, cues[i - 1].end))
+        if abs(max(0.0, start) - float(section[0])) > 0.02:
+            continue
+        for j in range(i, len(cues)):
+            text = yf.clean_text(" ".join(x.text for x in cues[i:j + 1]))
+            if text == transcript:
+                end = cues[j].end + lead
+                if j + 1 < len(cues):
+                    end = min(end, max(cues[j].end, cues[j + 1].start + yf.TAIL_OVERLAP_S))
+                if abs(end - float(section[1])) <= 0.02:
+                    return True
+            if len(text) > len(transcript):
+                break
+    return False
+
+
 def plan_trim(row: dict, cues: dict[str, list[yf.Cue]], frames: int | None) -> dict:
     """The trim decision for one clip. `frames` is the crop's current 25 fps count."""
     plan = {"clip_id": row.get("clip_id"), "status": "unmatched", "head_s": 0.0,
@@ -131,7 +159,10 @@ def plan_trim(row: dict, cues: dict[str, list[yf.Cue]], frames: int | None) -> d
     if frames is None:
         plan["status"] = "no_frames"
         return plan
-    matched = match_window(row, cues[vid])
+    if is_fixed_window(row, cues[vid]):
+        matched = (float(row["section"][0]), float(row["section"][1]))
+    else:
+        matched = match_window(row, cues[vid])
     if matched is None:
         return plan
     new_start, new_end = matched
@@ -172,6 +203,25 @@ def trim_video(src: Path, dst: Path, drop_head: int, keep_end: int) -> None:
     try:
         subprocess.run(cmd, check=True)
         tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def trim_audio(video: Path, drop_head: int, frames: int) -> None:
+    """Cut the same-stem wav to match a trimmed crop. No wav, nothing to do.
+
+    A wav starts at the crop's first frame and may run past its end, so this drops
+    the same head as the video and caps the length at `frames` / 25 s."""
+    wav = video.with_suffix(".wav")
+    if not wav.is_file():
+        return
+    tmp = wav.with_name(f".{wav.stem}.{os.getpid()}.tmp.wav")
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(wav),
+           "-ss", f"{drop_head / FPS:.3f}", "-t", f"{frames / FPS:.3f}",
+           "-c:a", "pcm_s16le", str(tmp)]
+    try:
+        subprocess.run(cmd, check=True)
+        tmp.replace(wav)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -267,6 +317,7 @@ def run_batch(batch: Path, cues: dict[str, list[yf.Cue]], dry_run: bool,
             if actual != plan["frames_after"]:
                 raise SystemExit(f"{crop}: trim produced {actual} frames, "
                                  f"expected {plan['frames_after']}; manifest left unchanged")
+            trim_audio(crop, int(plan["drop_head_frames"]), actual)
             updates[clip] = int(plan["frames_after"])
             row["frames"] = plan["frames_after"]
             row["section"] = [plan["new_start"], plan["new_end"]]
@@ -327,6 +378,7 @@ def run_tree(tree: Path, reference: list[dict], cues: dict[str, list[yf.Cue]],
         if actual != plan["frames_after"]:
             raise SystemExit(f"{mp4}: trim produced {actual} frames, "
                              f"expected {plan['frames_after']}; tree left half-trimmed")
+        trim_audio(mp4, int(plan["drop_head_frames"]), actual)
     update_labels(tree / "labels", updates)
     atomic_jsonl(report_path, plans)
     update_tree_manifest(tree)
