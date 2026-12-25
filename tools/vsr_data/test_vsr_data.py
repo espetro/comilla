@@ -11,6 +11,7 @@ tokenizer. The first run downloads the pinned face model. The Swift parity test 
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib.util
 import json
 import shutil
@@ -33,6 +34,7 @@ import archive_wave as aw
 import backfill_audio as ba
 import bulk_wave as bw
 import candidate_filter as cf
+import consolidate
 import crop_video as cv
 import dataset_manifest as dm
 import export_history
@@ -675,6 +677,20 @@ class BulkWave(unittest.TestCase):
                 self.assertEqual(bw.crop_pending(work, root / "data", "batch", 0), 0)
             self.assertFalse((videos / "one.mp4").exists())
             self.assertTrue((videos / "unlisted.mp4").exists())
+
+
+class ConsolidateLink(unittest.TestCase):
+    def test_replace_link_copies_across_volumes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp, "src"), Path(tmp, "tree", "dst")
+            src.write_text("new", encoding="utf-8")
+            dst.parent.mkdir()
+            dst.write_text("old", encoding="utf-8")
+            exdev = OSError(errno.EXDEV, "Cross-device link")
+            with unittest.mock.patch.object(consolidate.os, "link", side_effect=exdev):
+                consolidate.replace_link(src, dst)
+            self.assertEqual(dst.read_text(encoding="utf-8"), "new")
+            self.assertEqual([p.name for p in dst.parent.iterdir()], ["dst"])
 
 
 class DatasetManifest(unittest.TestCase):
