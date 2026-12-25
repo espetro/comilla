@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -39,11 +41,14 @@ GOV_COLLECTIONS = {"us_congress", "usgovfilms", "usgov", "fedflix", "nasa"}
 IA_DOWNLOAD = "https://archive.org/download"
 IA_METADATA = "https://archive.org/metadata"
 USER_AGENT = "comilla-vsr-data/0.1 (provenance research; contact via repo)"
+DEFAULT_SLEEP = (0.5, 1.5)  # jittered seconds between archive.org items
 
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 VIDEO_EXT = (".ogv", ".mp4", ".mkv", ".avi")
 SUB_EXT = (".srt", ".vtt")
-ASR_MARK = re.compile(r"\.asr\.|_asr|auto-?caption", re.IGNORECASE)
+# *.auto.srt is the yt-dlp-style name for machine captions; *.en.srt on gov.* items
+# is the committee's unofficial (human) transcript and stays "subs".
+ASR_MARK = re.compile(r"\.asr\.|_asr|\.auto\.|auto-?caption", re.IGNORECASE)
 # permissive_license: CC0, public-domain marks, CC BY any version. Everything else,
 # including CC BY-SA and every NC/ND variant, fails.
 PERMISSIVE_LICENSE = re.compile(
@@ -157,6 +162,9 @@ def fetch_item(row: dict, work: Path, args) -> dict:
         report.update(status="failed", reason=f"caption fetch/parse: {exc}"[:200])
         return report
     windows = windows_from_cues(cues, min_s=args.min_s, max_s=args.max_s)
+    # gov.* ASR captions sometimes emit one cue per minute; such a window would
+    # download minutes of video and still fail crop_video's frame cap. Drop it.
+    windows = [w for w in windows if w.end - w.start <= args.max_window_s]
     if not windows:
         report.update(status="skipped", reason="no usable caption window")
         return report
@@ -212,6 +220,18 @@ def load_candidates(path: Path, limit: int | None) -> list[dict]:
     return rows
 
 
+def load_report_statuses(path: Path) -> dict[str, str]:
+    """identifier -> status from an existing fetch_report.jsonl (resume support)."""
+    statuses: dict[str, str] = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                if row.get("identifier"):
+                    statuses[str(row["identifier"])] = str(row.get("status", ""))
+    return statuses
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -222,7 +242,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--windows-per-item", type=int, default=1)
     parser.add_argument("--min-s", type=float, default=5.0)
     parser.add_argument("--max-s", type=float, default=14.0)
+    parser.add_argument("--max-window-s", type=float, default=20.0,
+                        help="drop caption windows longer than this; they cannot crop")
     parser.add_argument("--split", default="train", choices=["train", "val", "test"])
+    parser.add_argument("--sleep", type=float, nargs=2, default=list(DEFAULT_SLEEP),
+                        metavar=("MIN", "MAX"), help="jittered sleep range between items")
+    parser.add_argument("--resume", action="store_true",
+                        help="continue an interrupted run: skip identifiers already in "
+                             "WORK_DIR/fetch_report.jsonl and append to its outputs")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="with --resume, reprocess items whose last status was failed")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate rows and report what would be fetched; no network")
     args = parser.parse_args(argv)
@@ -230,23 +259,44 @@ def main(argv: list[str] | None = None) -> int:
     rows = load_candidates(args.candidates, None)
     if not rows:
         raise SystemExit("no candidate rows")
+    work = args.work
+    manifest_path = work / "manifest.jsonl"
+    report_path = work / "fetch_report.jsonl"
+    has_output = manifest_path.exists() or report_path.exists()
+    if has_output and not args.resume:
+        raise SystemExit(f"{work} already has fetch output; pick a fresh work dir or pass --resume")
     if args.dry_run:
+        done = load_report_statuses(report_path) if args.resume else {}
+        skip = {i for i, st in done.items()
+                if st in ("done", "skipped") or (st == "failed" and not args.retry_failed)}
         for row in rows[: args.max_items]:
-            print(json.dumps({"identifier": row.get("identifier"),
+            ident = str(row.get("identifier", ""))
+            if ident in skip:
+                continue
+            print(json.dumps({"identifier": ident, "resumed": ident in done,
                               "licenseurl_ok": permissive_license(str(row.get("licenseurl", "")))}))
         return 0
     if not shutil.which("ffmpeg"):
         raise SystemExit("ffmpeg not on PATH")
-    work = args.work
-    manifest_path = work / "manifest.jsonl"
-    report_path = work / "fetch_report.jsonl"
-    if (manifest_path.exists() or report_path.exists()) and any(work.iterdir()):
-        raise SystemExit(f"{work} already has fetch output; pick a fresh work dir")
+    done = load_report_statuses(report_path) if args.resume else {}
+    skip = {i for i, st in done.items()
+            if st in ("done", "skipped") or (st == "failed" and not args.retry_failed)}
+    pending = [r for r in rows
+               if str(r.get("identifier", "")) not in skip][: args.max_items]
+    if not pending:
+        print("nothing to fetch: every candidate already has a report row", file=sys.stderr)
+        return 0
     work.mkdir(parents=True, exist_ok=True)
+    rng = random.Random()
     new_rows = 0
+    # Reports and manifest rows are appended per item so an interrupted or
+    # killed run loses at most the in-flight item; --resume picks up from
+    # fetch_report.jsonl.
     with report_path.open("a", encoding="utf-8") as report_file, \
             manifest_path.open("a", encoding="utf-8") as manifest_file:
-        for row in rows[: args.max_items]:
+        for row in pending:
+            if args.sleep[1] > 0:
+                time.sleep(rng.uniform(*args.sleep))
             report = fetch_item(row, work, args)
             manifest_rows = report.pop("manifest", [])
             report_file.write(json.dumps(report, ensure_ascii=False) + "\n")
@@ -258,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({k: report[k] for k in ("identifier", "status", "clips")
                               if k in report}), file=sys.stderr)
     total = sum(1 for _ in manifest_path.open(encoding="utf-8"))
-    print(f"{new_rows} new manifest rows ({total} total), {min(len(rows), args.max_items)} items -> {work}")
+    print(f"{new_rows} new manifest rows ({total} total), {len(pending)} items -> {work}")
     return 0 if total else 1
 
 

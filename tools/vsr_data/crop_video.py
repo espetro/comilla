@@ -503,12 +503,15 @@ def main() -> int:
     parser.add_argument("--min-coverage", type=float, default=0.9, help="share of frames with one face")
     parser.add_argument("--max-frames", type=int, default=600, help="longest clip at 25 fps")
     parser.add_argument("--model-cache", type=Path, default=Path.home() / ".cache" / "comilla")
+    parser.add_argument("--register", type=Path, default=REGISTER,
+                        help="provenance register to gate against (default: the repo's)")
     args = parser.parse_args()
     if bool(args.spm_model) != bool(args.units):
         parser.error("--spm-model and --units go together")
     tokenizer = Tokenizer(args.spm_model, args.units) if args.units else None
     done, skipped = convert(args.manifest, args.out, landmarks=Landmarks(model_path(args.model_cache)),
-                            tokenizer=tokenizer, min_coverage=args.min_coverage, max_frames=args.max_frames)
+                            tokenizer=tokenizer, register=args.register,
+                            min_coverage=args.min_coverage, max_frames=args.max_frames)
     print(f"{done} clips written to {args.out}, {skipped} skipped")
     return 0 if done else 1
 

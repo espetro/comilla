@@ -125,9 +125,19 @@ def extract_wav(video: Path, wav: Path) -> bool:
 
 
 def refetch(row: dict, dest: Path, args, rng: random.Random) -> Path | None:
-    """The same yt-dlp section request the fetcher made."""
+    """The same section request the fetcher made: yt-dlp for YouTube rows,
+    an archive.org HTTP range cut for rows carrying source_file."""
     section, vid = row.get("section"), str(row.get("video_id", ""))
     if not section or not yf.SAFE_ID.fullmatch(vid):
+        return None
+    if row.get("source_file"):
+        import archive_fetch as af  # noqa: PLC0415
+        dest.mkdir(parents=True, exist_ok=True)
+        out = dest / f"{row['clip_id']}.mp4"
+        url = f"{af.IA_DOWNLOAD}/{vid}/{row['source_file']}"
+        if af.cut_section(url, section[0], section[1], out):
+            return out
+        out.unlink(missing_ok=True)
         return None
     yf.sleep_between(rng, args.sleep)
     try:
