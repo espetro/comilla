@@ -46,6 +46,11 @@ PILOT_MAX_EPOCHS = 1
 PILOT_MAX_FRAMES = 400
 PILOT_LR = 0.0002
 PILOT_SPM_VOCAB = 500
+# SSL handoff. "" trains from scratch; "auto" takes the one ssl_encoder.pth under
+# /kaggle/input (attach the vsr-ssl-pretrain output); anything else is a path.
+# A pushed kernel gets no env vars or flags, so edit this line before pushing.
+PRETRAINED_ENCODER = os.environ.get("PRETRAINED_ENCODER", "")
+INPUT_ROOT = Path("/kaggle/input")
 KAGGLE_QUOTA = (
     "10 GPU h/week comilla share of the Kaggle account (shared with tiny-tts); "
     "one batch session at a time; T4 via machine_shape NvidiaTeslaT4. "
@@ -92,7 +97,33 @@ def _driver():
     raise SystemExit("ops/vsr_train/driver.py not found; the comilla clone is missing")
 
 
-def venue_config(data_root: Path, exp_dir: Path, labels: dict, max_frames: int, smoke: bool = False):
+def resolve_input(spec: str, name: str, root: Path | None = None) -> Path | None:
+    """Resolve "" (off), "auto" (the one ``name`` under the inputs) or a path.
+
+    A requested file that is missing or ambiguous stops the run: training from
+    scratch instead would waste quota and look like a pretrained result.
+    """
+    if not spec:
+        return None
+    if spec != "auto":
+        if not Path(spec).is_file():
+            raise SystemExit(f"{name}: {spec} is not a file")
+        return Path(spec)
+    root = root or INPUT_ROOT
+    found = sorted(root.rglob(name)) if root.is_dir() else []
+    if len(found) != 1:
+        raise SystemExit(f"{name}: expected exactly one under {root}, found {[str(p) for p in found]}")
+    return found[0]
+
+
+def venue_config(
+    data_root: Path,
+    exp_dir: Path,
+    labels: dict,
+    max_frames: int,
+    smoke: bool = False,
+    pretrained: Path | None = None,
+):
     """The T4 Kaggle TrainConfig; ``ops/mps/train_local.py`` renders the MPS one."""
     drv = _driver()
     config = drv.TrainConfig(
@@ -117,6 +148,7 @@ def venue_config(data_root: Path, exp_dir: Path, labels: dict, max_frames: int, 
         exp_name=EXP_NAME,
         exp_dir=exp_dir,
         root_dir=data_root,
+        pretrained_encoder_path=pretrained,
         train_file=labels.get("train") or "comilla_train_transcript_lengths_seg16s.csv",
         val_file=labels.get("val"),
         test_file=labels.get("test"),
@@ -280,8 +312,9 @@ def train_argv(
     exp_dir: Path,
     labels: dict[str, str | None],
     max_frames: int,
+    pretrained: Path | None = None,
 ) -> list[str]:
-    config = venue_config(data_root, exp_dir, labels, max_frames)
+    config = venue_config(data_root, exp_dir, labels, max_frames, pretrained=pretrained)
     return _driver().build_argv(config, python)
 
 
@@ -557,6 +590,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--local-smoke", action="store_true")
     parser.add_argument("--push", action="store_true", help="request HF upload; still dry-run without a token")
+    parser.add_argument(
+        "--pretrained-encoder",
+        default=PRETRAINED_ENCODER,
+        help='ssl_encoder.pth path, or "auto" to find it under /kaggle/input',
+    )
     args, _unknown = parser.parse_known_args(argv)
     if not ON_KAGGLE and not args.local_smoke and not args.dry_run:
         args.dry_run = True
@@ -570,7 +608,8 @@ def build_plan(args: argparse.Namespace, data_root: Path, comilla: Path) -> dict
     exp_dir = WORKING / "exp"
     bound_root = WORKING / "data_root"
     train_root = bound_root if ON_KAGGLE else data_root
-    config = venue_config(train_root, exp_dir, labels, max_frames)
+    pretrained = resolve_input(args.pretrained_encoder, "ssl_encoder.pth")
+    config = venue_config(train_root, exp_dir, labels, max_frames, pretrained=pretrained)
     argv = drv.build_argv(config, sys.executable)
     smoke = drv.smoke_config(config)
     push_plan = hf_push_plan(WORKING, push=args.push)
@@ -583,6 +622,7 @@ def build_plan(args: argparse.Namespace, data_root: Path, comilla: Path) -> dict
         "auto_avsr_pin": AUTO_AVSR_PIN,
         "python": "3.11 via uv if present, else kernel python",
         "labels": labels,
+        "pretrained_encoder": str(pretrained) if pretrained else None,
         "max_frames": max_frames,
         "tokenizer": tokenizer_plan(data_root),
         "venue_patches": drv.patch_names(config),
@@ -662,6 +702,9 @@ def main(argv: list[str] | None = None) -> int:
     full_config = None
     if ON_KAGGLE:
         check_gpu()
+        # Fail on a missing encoder before the installs and clones.
+        pretrained = resolve_input(args.pretrained_encoder, "ssl_encoder.pth")
+        mark("pretrained_encoder", path=str(pretrained) if pretrained else None)
         fork, comilla = bootstrap_env(comilla)
         if not data_root.is_dir():
             mark("data_missing_try_download", path=str(data_root))
@@ -702,6 +745,7 @@ def main(argv: list[str] | None = None) -> int:
             WORKING / "exp",
             train_labels,
             longest_clip_frames(train_root, train_labels.get("train")),
+            pretrained=pretrained,
         )
         pilot_cmd = plan["pilot"] + ["--data-root", str(train_root)]
         if train_labels.get("train"):

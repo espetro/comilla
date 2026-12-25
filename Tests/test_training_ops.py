@@ -413,6 +413,140 @@ class VsrTrainRecipeTests(unittest.TestCase):
         self.assertNotIn("--pretrained-model-path", joined)
 
 
+class SslKernelTests(unittest.TestCase):
+    PATH = ROOT / "ops/kaggle/vsr-ssl-pretrain/kernel.py"
+
+    def setUp(self):
+        self.kernel = _load(self.PATH, "vsr_ssl_kernel")
+        self.base = self.kernel.load_base()
+        self.driver = self.base._driver()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def _run(self, *extra):
+        result = subprocess.run(
+            [sys.executable, str(self.PATH), *extra],
+            cwd=self.tmp, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_metadata_is_private_t4_with_the_pairs_dataset(self):
+        meta = json.loads((self.PATH.parent / "kernel-metadata.json").read_text())
+        self.assertEqual(meta["id"], "joqsocjoq/comilla-vsr-ssl-pretrain")
+        self.assertEqual(meta["machine_shape"], "NvidiaTeslaT4")
+        self.assertTrue(meta["is_private"])
+        self.assertEqual(meta["dataset_sources"], ["joqsocjoq/comilla-vsr-ssl"])
+
+    def test_source_never_calls_the_kaggle_cli(self):
+        source = self.PATH.read_text()
+        self.assertNotIn('["kaggle"', source)
+        self.assertNotIn("kernels.push", source)
+
+    def test_dry_run_is_the_default_and_uses_pilot_settings(self):
+        plan = json.loads(self._run())
+        argv = plan["train_argv"]
+        flag = lambda name: argv[argv.index(name) + 1]
+        self.assertEqual(flag("--max-epochs"), "20")
+        self.assertEqual(flag("--warmup-epochs"), "1")
+        self.assertEqual(flag("--max-frames"), "400")
+        self.assertEqual(flag("--lr"), "0.0002")
+        self.assertNotIn("--ckpt-path", argv)
+        self.assertEqual(plan["ssl_config"]["target_norm"], "instance")
+        self.assertEqual(plan["ssl_config"]["accumulate"], 1)
+        self.assertEqual(plan["ssl_config"]["ema_momentum"], 0.999)
+        self.assertEqual(plan["precision"], "16-mixed")
+        self.assertFalse(plan["kaggle_submission"]["executed"])
+
+    def test_local_smoke_writes_pairs_and_summary(self):
+        self._run("--local-smoke")
+        summary = json.loads((self.tmp / "pilot_out/kaggle-working/ssl_smoke/run_summary.json").read_text())
+        self.assertEqual(summary["returncode"], 0)
+        self.assertEqual(summary["data"]["clips"], 4)
+
+    def test_check_pairs_drops_long_clips_and_rejects_missing_wav(self):
+        self.kernel.write_smoke_pairs(self.tmp, clips=2, frames=8)
+        label = self.tmp / "labels" / "ssl_train.csv"
+        label.write_text(label.read_text() + "youtube-commons,long.mp4,401,\n")
+        rows, stats = self.kernel.check_pairs(self.tmp, 400)
+        self.assertEqual((len(rows), stats["dropped_over_max_frames"]), (2, 1))
+        next(self.tmp.rglob("*.wav")).unlink()
+        with self.assertRaises(SystemExit):
+            self.kernel.check_pairs(self.tmp, 400)
+
+    def test_data_root_is_found_at_any_mount_depth(self):
+        nested = self.tmp / "datasets" / "owner" / "comilla-vsr-ssl"
+        self.kernel.write_smoke_pairs(nested, clips=1)
+        self.assertEqual(self.kernel.find_data_root(self.tmp), nested)
+        with self.assertRaises(SystemExit):
+            self.kernel.find_data_root(self.tmp / "absent")
+
+    def test_resume_and_smoke_configs(self):
+        config = self.kernel.ssl_venue_config(
+            self.driver, self.tmp, self.tmp, 300, resume=Path("/in/last.ckpt"))
+        argv = self.driver.build_argv(config, "python")
+        self.assertEqual(argv[-2:], ["--ckpt-path", "/in/last.ckpt"])
+        smoke = self.kernel.smoke_of(self.driver, config)
+        self.assertNotIn("--ckpt-path", self.driver.build_argv(smoke, "python"))
+        self.assertIsNone(smoke.max_time_minutes)
+        checkpoint = {"callbacks": {"Timer": {"time_elapsed": {"train": 6000.0}}}}
+        self.assertEqual(self.kernel.elapsed_minutes(checkpoint), 100)
+        self.assertEqual(self.kernel.elapsed_minutes({}), 0)
+
+    def test_stop_rule(self):
+        def rows(epoch, margin, gap, spread):
+            return [{"epoch": str(epoch), "loss_minus_bound": str(margin),
+                     "shuffle_gap": str(gap), "teacher_spread": str(spread)}]
+
+        verdict = lambda r: self.kernel.stop_rule(r)["verdict"]
+        self.assertEqual(verdict(rows(0, 0.0, 0.0, 0.028)), "too_early")
+        self.assertEqual(verdict(rows(1, -0.5, 0.6, 0.025)), "continue")
+        self.assertEqual(verdict(rows(1, -0.1, 0.6, 0.025)), "stop")
+        self.assertEqual(verdict(rows(0, -0.5, 0.6, 0.013)), "stop")
+
+    def test_export_moves_encoder_checkpoint_and_metrics(self):
+        exp, working = self.tmp / "exp", self.tmp / "working"
+        (exp / "version_0").mkdir(parents=True)
+        (exp / "version_0" / "metrics.csv").write_text("epoch,loss\n0,1\n")
+        (exp / "ssl_encoder.pth").write_bytes(b"e")
+        (exp / "last.ckpt").write_bytes(b"c")
+        summary = self.kernel.export_outputs(exp, working, {"returncode": 0})
+        self.assertEqual(summary["copied"], ["ssl_encoder.pth", "last.ckpt", "metrics_version_0.csv"])
+        self.assertTrue((working / "run_summary.json").is_file())
+
+
+class EncoderHandoffTests(unittest.TestCase):
+    PATH = ROOT / "ops/kaggle/vsr-train/kernel.py"
+
+    def setUp(self):
+        self.kernel = _load(self.PATH, "vsr_train_kernel")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def test_auto_needs_exactly_one_encoder(self):
+        with self.assertRaises(SystemExit):
+            self.kernel.resolve_input("auto", "ssl_encoder.pth", self.tmp)
+        (self.tmp / "a").mkdir()
+        (self.tmp / "a" / "ssl_encoder.pth").write_bytes(b"x")
+        found = self.kernel.resolve_input("auto", "ssl_encoder.pth", self.tmp)
+        self.assertEqual(found, self.tmp / "a" / "ssl_encoder.pth")
+        self.assertIsNone(self.kernel.resolve_input("", "ssl_encoder.pth", self.tmp))
+
+    def test_dry_run_passes_the_encoder_to_train_py(self):
+        encoder = self.tmp / "ssl_encoder.pth"
+        encoder.write_bytes(b"x")
+        result = subprocess.run(
+            [sys.executable, str(self.PATH), "--dry-run", "--pretrained-encoder", str(encoder)],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        for argv in (plan["train_argv"], plan["train_smoke"]["argv"]):
+            self.assertEqual(argv[-3:], ["--pretrained-model-path", str(encoder), "--transfer-encoder"])
+
+
 class PilotProcessTests(unittest.TestCase):
     def _run(self, extra: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
         merged = os.environ.copy()
