@@ -306,8 +306,23 @@ class DriverEnvTests(unittest.TestCase):
             self.assertNotIn("ssl_runtime", text)
             self.assertEqual(driver.ssl_env(driver.TrainConfig()), {})
 
+    def test_ssl_accumulation_renders_and_reverts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fork = _write_fork(Path(tmp))
+            ssl = driver.TrainConfig(objective="ssl-raven", ssl_accumulate=4)
+            driver.apply_patches(fork, ssl)
+            text = (fork / "train.py").read_text(encoding="utf-8")
+            self.assertIn("accumulate_grad_batches=4,", text)
+            env = json.loads(driver.ssl_env(ssl)[driver.SSL_CONFIG_ENV])
+            self.assertEqual((env["accumulate"], env["target_norm"]), (4, "instance"))
+
+            driver.apply_patches(fork, driver.TrainConfig())
+            self.assertNotIn("accumulate_grad_batches", (fork / "train.py").read_text(encoding="utf-8"))
+
     def test_ssl_config_is_validated(self):
         for bad in ({"objective": "mae"},
+                    {"objective": "ssl-raven", "ssl_target_norm": "layer"},
+                    {"objective": "ssl-raven", "ssl_accumulate": 0},
                     {"objective": "ssl-raven", "ssl_mask_prob": 0.0},
                     {"objective": "ssl-raven", "qat_schedule": "final-fraction"}):
             with self.assertRaises(ValueError, msg=bad):

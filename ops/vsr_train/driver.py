@@ -27,6 +27,7 @@ QAT_SCHEDULES = ("none", "final-fraction")
 SSL_RUNTIME_NAME = "ssl_runtime.py"
 SSL_CONFIG_ENV = "COMILLA_SSL_CONFIG"
 OBJECTIVES = ("supervised", "ssl-raven")
+SSL_TARGET_NORMS = ("instance", "none")
 
 
 def _qat_runtime_path() -> Path:
@@ -90,6 +91,11 @@ class TrainConfig:
     ssl_predictor_blocks: int = 2
     ssl_encoder_blocks: int = 12  # fewer only for mechanics checks
     ssl_weight_decay: float = 0.04
+    # "instance" normalises each teacher channel over the clip (BRAVEn); "none"
+    # is the setup that partially collapsed on the v4 calibration run.
+    ssl_target_norm: str = "instance"
+    # Clips per optimizer step. No extra memory, unlike a larger batch.
+    ssl_accumulate: int = 1
     env: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -116,6 +122,10 @@ class TrainConfig:
                 raise ValueError("ssl_mask_prob must be in (0,1) and ssl_mask_length >= 1")
             if not 0.0 < self.ssl_ema_momentum <= 1.0:
                 raise ValueError(f"ssl_ema_momentum must be in (0,1], got {self.ssl_ema_momentum}")
+            if self.ssl_target_norm not in SSL_TARGET_NORMS:
+                raise ValueError(f"ssl_target_norm must be one of {SSL_TARGET_NORMS}, got {self.ssl_target_norm!r}")
+            if self.ssl_accumulate < 1:
+                raise ValueError(f"ssl_accumulate must be >= 1, got {self.ssl_accumulate}")
 
 
 @dataclass(frozen=True)
@@ -152,6 +162,8 @@ def _trainer_block(config: TrainConfig) -> str:
         block += f"        limit_val_batches={config.limit_val_batches},\n"
     if config.max_time_minutes is not None:
         block += f'        max_time={{"minutes": {config.max_time_minutes}}},\n'
+    if config.objective == "ssl-raven" and config.ssl_accumulate > 1:
+        block += f"        accumulate_grad_batches={config.ssl_accumulate},\n"
     return block
 
 
@@ -162,7 +174,7 @@ _TRAINER_BLOCK_PATTERN = (
     r"        devices=[^\n]*,\n"
     r'        accelerator="[^"]*",\n'
     r"        strategy=[^\n]*,\n"
-    r"(?:        (?:log_every_n_steps|limit_train_batches|limit_val_batches|max_time)=[^\n]*,\n)*"
+    r"(?:        (?:log_every_n_steps|limit_train_batches|limit_val_batches|max_time|accumulate_grad_batches)=[^\n]*,\n)*"
 )
 
 _TRAIN_PY_TRAINER_OLD = (
@@ -253,6 +265,8 @@ def ssl_env(config: TrainConfig) -> dict[str, str]:
         "predictor_blocks": config.ssl_predictor_blocks,
         "encoder_blocks": config.ssl_encoder_blocks,
         "weight_decay": config.ssl_weight_decay,
+        "target_norm": config.ssl_target_norm,
+        "accumulate": config.ssl_accumulate,
         "num_workers": config.num_workers,
     })}
 

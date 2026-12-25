@@ -65,6 +65,8 @@ def mps_config(args: argparse.Namespace, data_root: Path, labels: dict, max_fram
     return driver.TrainConfig(
         objective=args.objective,
         ssl_encoder_blocks=args.ssl_encoder_blocks,
+        ssl_target_norm=args.ssl_target_norm,
+        ssl_accumulate=args.ssl_accumulate,
         accelerator="mps",
         precision="bf16-mixed" if args.precision == "bf16-mixed" else None,
         strategy="auto",
@@ -122,6 +124,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="ssl-raven pretrains on ops/vsr_train/ssl_prepare.py output; no transcripts needed",
     )
     parser.add_argument("--ssl-encoder-blocks", type=int, default=12, help="fewer only for mechanics checks")
+    parser.add_argument("--ssl-target-norm", choices=driver.SSL_TARGET_NORMS, default="instance")
+    parser.add_argument("--ssl-accumulate", type=int, default=1, help="clips per optimizer step (ssl-raven)")
     parser.add_argument("--max-epochs", type=int, default=1)
     parser.add_argument("--warmup-epochs", type=int, default=1)
     parser.add_argument("--max-frames", type=int, default=400)
