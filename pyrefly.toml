@@ -1,0 +1,15 @@
+# Static type gate for the VSR training-data tooling. Run it with:
+#   Scripts/typecheck.sh
+# Opt more trees in by adding them to project-includes once they pass.
+project-includes = ["tools/vsr_data/**/*.py", "ops/vsr_train/**/*.py"]
+# Tests pass wrong types on purpose (license_ok(None), fake frames) and run in CI anyway.
+project-excludes = ["**/test_*.py"]
+# The tools run as scripts and import their siblings by bare name.
+search-path = ["tools/vsr_data", "eval", "."]
+# Not installed in the gate: torch and friends are large, and the rest only exist
+# inside the auto_avsr clone. Anything imported from them is typed as Any.
+ignore-missing-imports = [
+    "torch", "torch.*", "torchvision", "torchvision.*", "lightning", "lightning.*",
+    "pytorch_lightning", "pytorch_lightning.*", "datamodule.*", "espnet.*", "cosine",
+    "pyarrow", "pyarrow.*", "huggingface_hub",
+]

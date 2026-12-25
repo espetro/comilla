@@ -30,6 +30,7 @@ import json
 import math
 import os
 import time
+from typing import Any
 
 import torch
 import torchvision
@@ -311,9 +312,9 @@ def collate(items):
 class SSLDataModule(LightningDataModule):
     """Train split only: there is nothing to validate a pretext loss against."""
 
-    def __init__(self, args=None, train_num_buckets=50, num_workers=None):
+    def __init__(self, args: Any = None, train_num_buckets=50, num_workers=None):
         super().__init__()
-        self.args = args
+        self.args: Any = args
         self.train_num_buckets = train_num_buckets
         self.num_workers = ssl_config()["num_workers"] if num_workers is None else num_workers
 

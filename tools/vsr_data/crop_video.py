@@ -72,7 +72,7 @@ def atomic_jsonl(path: Path, rows: list[dict]) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def resume_records(out: Path) -> tuple[list[dict], dict[str, dict]]:
+def resume_records(out: Path) -> tuple[list[dict], dict[tuple[str, str], dict]]:
     """Load prior successful crop rows without requiring their section videos.
 
     Failed clips are retried: a transient unreadable download must not be made
@@ -81,7 +81,7 @@ def resume_records(out: Path) -> tuple[list[dict], dict[str, dict]]:
     manifest = out / "manifest.jsonl"
     done = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()
             if line.strip()] if manifest.exists() else []
-    seen: dict[str, dict] = {}
+    seen: dict[tuple[str, str], dict] = {}
     for row in done:
         key = (dataset_name(row["provenance_id"]), row["clip_id"])
         if key in seen:

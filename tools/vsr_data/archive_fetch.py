@@ -31,6 +31,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from youtube_fetch import parse_vtt, windows_from_cues  # noqa: E402
@@ -210,7 +211,7 @@ def slug(text: str) -> str:
 
 
 def fetch_item(row: dict, work: Path, args) -> dict:
-    report = {"identifier": row.get("identifier"), "title": row.get("title"),
+    report: dict[str, Any] = {"identifier": row.get("identifier"), "title": row.get("title"),
               "clips": 0, "status": "pending"}
     ident = str(row.get("identifier", ""))
     if not SAFE_ID.fullmatch(ident):

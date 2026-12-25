@@ -30,6 +30,7 @@ import sys
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
 REGISTER = REPO / "docs" / "provenance-register.md"
@@ -270,7 +271,7 @@ def slug(text: str) -> str:
 
 def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
     """One corpus row -> manifest rows + downloaded section videos. Returns a report."""
-    report = {"video_id": row.get("video_id"), "title": row.get("title"),
+    report: dict[str, Any] = {"video_id": row.get("video_id"), "title": row.get("title"),
               "channel": row.get("channel"), "clips": 0, "status": "pending"}
     vid = str(row.get("video_id", ""))
     if not vid or not SAFE_ID.fullmatch(vid):

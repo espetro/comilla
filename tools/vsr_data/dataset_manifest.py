@@ -79,6 +79,7 @@ def scan(root: Path, statuses: dict[str, str]) -> tuple[list[dict], list[dict], 
                 continue
             crop = (manifest.parent / str(row["crop_path"])).resolve()
             listed.add(crop)
+            clip_id = digest = ""
             reason = refusal(row, statuses)
             if reason is None and not (crop.is_relative_to(root) and crop.is_file()):
                 reason = "crop file not found under the data root"

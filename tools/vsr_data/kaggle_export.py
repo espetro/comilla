@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         for row in collect_clips(batch):
             clips.setdefault(row["clip_id"], (row, batch))
 
-    labels: dict[str, list[str]] = {}
+    labels: dict[str, list[tuple[str, str, int, str]]] = {}
     texts: list[str] = []
     clip_texts: dict[str, str] = {}
     problems: list[str] = []
