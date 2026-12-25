@@ -60,6 +60,8 @@ class TrainConfig:
     max_time_minutes: int | None = None
     # Encoder-only init (frontend, proj_encoder, encoder), e.g. ssl_encoder.pth.
     pretrained_encoder_path: Path | None = None
+    # Full Lightning checkpoint to resume from (train.py --ckpt-path).
+    ckpt_path: Path | None = None
     exp_name: str = "vsr-pilot"
     exp_dir: Path = Path("exp")
     root_dir: Path = Path(".")
@@ -509,6 +511,8 @@ def build_argv(config: TrainConfig, python: str) -> list[str]:
     ]
     if config.pretrained_encoder_path is not None:
         argv += ["--pretrained-model-path", str(config.pretrained_encoder_path), "--transfer-encoder"]
+    if config.ckpt_path is not None:
+        argv += ["--ckpt-path", str(config.ckpt_path)]
     return argv
 
 
