@@ -271,6 +271,21 @@ uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.pseudo.jsonl OUT_DIR
 
 Pseudo-labels are training data, never references: `caption_kind: "auto"` keeps them out of the M3.5 held-out suite, and the `PeerTube` register row stays `candidate` until per-instance review, so `crop_video.py` refuses the batch until promotion — the intended gate. Every accepted clip gets the same-stem 16 kHz mono wav beside its crop mp4 (aligned to the first cropped frame), the layout `ops/vsr_train/ssl_prepare.py` consumes for SSL pretraining. WER implications of ASR pseudo-labels vs manual captions are in `docs/research/2026-12-24-vsr-scaling-plan.md` §1c (auto_avsr: teacher choice mattered less than volume).
 
+## Unlabeled SSL pool
+
+SSL pretraining needs video and audio only, so `ssl_pool.py` ignores captions. It probes a whole video every 0.5 s, keeps spans where exactly one face with an eye distance of 20 px or more is on screen, ends a span when the face goes or the shot changes, cuts spans into parts of at most 16 s and drops those under 2 s. Each part then goes through the same crop and wav extraction as the labeled chain. A part where the face is lost between two probes fails the crop check and is counted under `rejected`.
+
+```bash
+uv run tools/vsr_data/ssl_pool.py sources DATA_ROOT BULK_DIR sources.jsonl --max-duration 1200
+uv run tools/vsr_data/ssl_pool.py candidates ranked.jsonl BULK_DIR new.jsonl --limit 8
+uv run tools/vsr_data/ssl_pool.py mine sources.jsonl /Volumes/Sandisk/agents/tmp/comilla-ssl-pool --max-videos 20
+uv run ops/vsr_train/ssl_prepare.py OUT_DIR /Volumes/Sandisk/agents/tmp/comilla-ssl-pool/pool_manifest.jsonl --limit 1000000
+```
+
+`sources` lists videos that already gave labeled clips, with those sections, so the report can say how much time is new. `candidates` turns unfetched CC, English rows into the same shape. `mine` takes any JSONL rows with `video_id`, `speaker_id`, `license` and `provenance_id` (plus `video_path` for a local file), applies the register and CC licence gates, downloads one video at a time, deletes it after cropping and stops under 5 GiB free. Run it as a coordinate job. It resumes: finished videos are listed in `videos.jsonl`.
+
+The pool is unlabeled only. Its rows carry `unlabeled: true` and live in `pool_manifest.jsonl`; never add them to a labeled, eval or fine-tuning set. Keep its CC BY attribution (`license`, `video_id`, `speaker_id` in each row) with anything trained on it.
+
 ## Checking transcripts against the audio
 
 `asr_validate.py` transcribes each section video with a local ASR and marks the clip `pass`, `flag`, `reject` or `no_media`. Run it on a fetch work directory before cropping, while the section videos still exist (`--refetch` downloads them again if not). The ASR text only goes into the verdict file. Method, thresholds, build steps and results are in `docs/research/2026-12-24-asr-validation.md`.

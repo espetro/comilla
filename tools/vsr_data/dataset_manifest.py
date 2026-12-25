@@ -41,6 +41,8 @@ def sha256(path: Path) -> str:
 
 
 def refusal(row: dict, statuses: dict[str, str]) -> str | None:
+    if row.get("unlabeled"):  # ssl_pool.py output is for pretraining only
+        return "unlabeled SSL pool clip"
     bad = [f for f in REQUIRED if not isinstance(row.get(f), str) or not row[f].strip()]
     if bad:
         return f"missing {', '.join(bad)}"

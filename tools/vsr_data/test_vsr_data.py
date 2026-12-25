@@ -40,6 +40,7 @@ import dataset_manifest as dm
 import export_history
 import kaggle_export as ke
 import refetch_audio as ra
+import ssl_pool as sp_
 import peertube_fetch as pf
 import pseudo_label as pl
 import trim_overhang as to
@@ -677,6 +678,91 @@ class BulkWave(unittest.TestCase):
                 self.assertEqual(bw.crop_pending(work, root / "data", "batch", 0), 0)
             self.assertFalse((videos / "one.mp4").exists())
             self.assertTrue((videos / "unlisted.mp4").exists())
+
+
+class SslPoolSegments(unittest.TestCase):
+    """Caption-free segmentation: face presence, shot changes, cap and minimum."""
+
+    @staticmethod
+    def probes(pattern: str) -> list:
+        """One probe per 0.5 s: f = face, c = face after a shot change, . = no face."""
+        return [sp_.Probe(i * 0.5, c != ".", c == "c") for i, c in enumerate(pattern)]
+
+    def test_face_loss_ends_a_segment_at_the_last_face_seen(self):
+        self.assertEqual(sp_.segments(self.probes("..ffffff..fffff")),
+                         [(1.0, 3.5), (5.0, 7.0)])
+
+    def test_shot_change_splits_without_reaching_across_the_cut(self):
+        self.assertEqual(sp_.segments(self.probes("fffffcffff")), [(0.0, 2.0), (2.5, 4.5)])
+
+    def test_short_spans_are_dropped(self):
+        self.assertEqual(sp_.segments(self.probes("ffff.ff")), [])
+
+    def test_long_spans_are_cut_into_equal_parts_under_the_cap(self):
+        out = sp_.segments(self.probes("f" * 67))  # 33 s
+        self.assertEqual(len(out), 3)
+        self.assertEqual(out[0][0], 0.0)
+        self.assertAlmostEqual(out[-1][1], 33.0)
+        for (start, end), (following, _) in zip(out, out[1:]):
+            self.assertAlmostEqual(end, following)
+            self.assertLessEqual(end - start, sp_.MAX_SEGMENT_S)
+
+    def test_overlap_counts_each_second_once(self):
+        self.assertAlmostEqual(
+            sp_.overlap_seconds([(0, 10), (20, 30)], [(5, 8), (7, 22), (29, 40)]), 8.0)
+
+    def test_face_jump_is_a_cut(self):
+        face = np.array([[100.0, 100.0], [150.0, 100.0], [125.0, 160.0]])
+        self.assertFalse(sp_.jumped(face, face + 10))
+        self.assertTrue(sp_.jumped(face, face + 200))
+        self.assertTrue(sp_.jumped(face, face * 2))
+
+    def test_provenance_and_license_gate(self):
+        row = {"video_id": "abc", "speaker_id": "s", "license": "Creative Commons Attribution",
+               "provenance_id": "YouTube-Commons"}
+        statuses = {"YouTube-Commons": "accepted", "Maybe": "candidate"}
+        self.assertIsNone(sp_.usable(row, statuses))
+        self.assertIsNotNone(sp_.usable({**row, "license": "Standard YouTube License"}, statuses))
+        self.assertIsNotNone(sp_.usable({**row, "provenance_id": "Maybe"}, statuses))
+        self.assertIsNotNone(sp_.usable({**row, "speaker_id": "../x"}, statuses))
+
+
+    def test_new_candidates_skip_used_and_non_cc_videos(self):
+        row = {"video_id": "a", "channel_id": "ch", "license": "Creative Commons Attribution",
+               "transcription_language": "en", "original_language": "en"}
+        out = sp_.new_sources([row, {**row, "video_id": "-b"}, {**row, "video_id": "c"},
+                               {**row, "video_id": "d", "license": "Standard"}], {"c"}, 10)
+        self.assertEqual([r["video_id"] for r in out], ["a", "-b"])
+        self.assertEqual(out[0]["speaker_id"], "ch")
+
+
+    def test_the_labeled_manifest_refuses_pool_rows(self):
+        self.assertEqual(dm.refusal({"unlabeled": True}, {}), "unlabeled SSL pool clip")
+
+
+class SslPoolMine(unittest.TestCase):
+    """A local video goes through the real crop chain; the face model is faked."""
+
+    def test_rows_are_unlabeled_pairs_the_ssl_reader_takes(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        encode(folder / "silent.mp4", [drawn_face(0, 6) for _ in range(100)], 25)
+        source = folder / "full.mp4"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(folder / "silent.mp4"),
+                        "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "copy", "-shortest",
+                        str(source)], check=True)
+        face = np.array([[100.0, 100.0], [150.0, 100.0], [125.0, 160.0]])
+        row = {"video_id": "vid", "speaker_id": "spk", "license": "CC", "labeled": [[0, 1]],
+               "provenance_id": "Fixture"}
+        rows, report = sp_.mine_video(row, source, folder / "pool", lambda rgb: face)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["unlabeled"])
+        self.assertNotIn("transcript", rows[0])
+        crop = folder / "pool" / rows[0]["video_path"]
+        self.assertTrue(cv.is_pre_cropped(crop))
+        self.assertAlmostEqual(cv.media_duration(crop.with_suffix(".wav")), rows[0]["frames"] / 25, 1)
+        self.assertAlmostEqual(report["overlap_s"], 1.0, 1)
+        self.assertEqual(sp_.MANIFEST, "pool_manifest.jsonl")  # labeled tools glob manifest.jsonl
 
 
 class ConsolidateLink(unittest.TestCase):
