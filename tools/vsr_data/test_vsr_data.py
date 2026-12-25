@@ -725,6 +725,15 @@ class SslPoolSegments(unittest.TestCase):
         self.assertIsNotNone(sp_.usable({**row, "speaker_id": "../x"}, statuses))
 
 
+    def test_new_candidates_skip_used_and_non_cc_videos(self):
+        row = {"video_id": "a", "channel_id": "ch", "license": "Creative Commons Attribution",
+               "transcription_language": "en", "original_language": "en"}
+        out = sp_.new_sources([row, {**row, "video_id": "-b"}, {**row, "video_id": "c"},
+                               {**row, "video_id": "d", "license": "Standard"}], {"c"}, 10)
+        self.assertEqual([r["video_id"] for r in out], ["a", "-b"])
+        self.assertEqual(out[0]["speaker_id"], "ch")
+
+
 class SslPoolMine(unittest.TestCase):
     """A local video goes through the real crop chain; the face model is faked."""
 

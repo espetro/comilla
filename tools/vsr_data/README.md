@@ -277,11 +277,12 @@ SSL pretraining needs video and audio only, so `ssl_pool.py` ignores captions. I
 
 ```bash
 uv run tools/vsr_data/ssl_pool.py sources DATA_ROOT BULK_DIR sources.jsonl --max-duration 1200
+uv run tools/vsr_data/ssl_pool.py candidates ranked.jsonl BULK_DIR new.jsonl --limit 8
 uv run tools/vsr_data/ssl_pool.py mine sources.jsonl /Volumes/Sandisk/agents/tmp/comilla-ssl-pool --max-videos 20
 uv run ops/vsr_train/ssl_prepare.py OUT_DIR /Volumes/Sandisk/agents/tmp/comilla-ssl-pool/pool_manifest.jsonl --limit 1000000
 ```
 
-`sources` lists videos that already gave labeled clips, with those sections, so the report can say how much time is new. `mine` takes any JSONL rows with `video_id`, `speaker_id`, `license` and `provenance_id` (plus `video_path` for a local file), applies the register and CC licence gates, downloads one video at a time, deletes it after cropping and stops under 5 GiB free. Run it as a coordinate job. It resumes: finished videos are listed in `videos.jsonl`.
+`sources` lists videos that already gave labeled clips, with those sections, so the report can say how much time is new. `candidates` turns unfetched CC, English rows into the same shape. `mine` takes any JSONL rows with `video_id`, `speaker_id`, `license` and `provenance_id` (plus `video_path` for a local file), applies the register and CC licence gates, downloads one video at a time, deletes it after cropping and stops under 5 GiB free. Run it as a coordinate job. It resumes: finished videos are listed in `videos.jsonl`.
 
 The pool is unlabeled only. Its rows carry `unlabeled: true` and live in `pool_manifest.jsonl`; never add them to a labeled, eval or fine-tuning set. Keep its CC BY attribution (`license`, `video_id`, `speaker_id` in each row) with anything trained on it.
 

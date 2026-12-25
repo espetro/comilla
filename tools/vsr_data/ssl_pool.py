@@ -5,6 +5,7 @@
 """Caption-free harvesting of unlabeled (mouth video, audio) pairs for SSL pretraining.
 
     uv run tools/vsr_data/ssl_pool.py sources DATA_ROOT BULK_DIR sources.jsonl
+    uv run tools/vsr_data/ssl_pool.py candidates ranked.jsonl BULK_DIR new.jsonl
     uv run tools/vsr_data/ssl_pool.py mine sources.jsonl POOL_DIR
 
 A video is cut wherever one large enough face is continuously on screen, probed at a
@@ -324,6 +325,31 @@ def sources(args: argparse.Namespace) -> int:
     return 0 if rows else 1
 
 
+def new_sources(candidates: list[dict], used: set[str], limit: int) -> list[dict]:
+    """Source rows for CC, English candidates that no fetch run has touched."""
+    rows = []
+    for row in candidates:
+        video = str(row.get("video_id", ""))
+        if len(rows) >= limit:
+            break
+        if (not yf.SAFE_ID.fullmatch(video) and not video.startswith(("-", "_"))) or video in used \
+                or not yf.license_ok(row) or not yf.language_ok(row, "en"):
+            continue
+        used.add(video)
+        rows.append({"video_id": video,
+                     "speaker_id": yf.slug(row.get("channel_id") or row.get("channel") or video),
+                     "license": row["license"], "provenance_id": yf.PROVENANCE_ID, "labeled": []})
+    return rows
+
+
+def candidates(args: argparse.Namespace) -> int:
+    used = {r["video_id"] for report in args.bulk.glob("*/fetch_report.jsonl") for r in jsonl(report)}
+    rows = new_sources(jsonl(args.candidates), used, args.limit)
+    cv.atomic_jsonl(args.out, rows)
+    print(f"{len(rows)} new candidates -> {args.out}")
+    return 0 if rows else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -334,6 +360,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-duration", type=float, default=1200.0)
     p.add_argument("--seed", type=int, default=0)
     p.set_defaults(run=sources)
+    p = commands.add_parser("candidates", help="list candidates no fetch run has touched")
+    p.add_argument("candidates", type=Path, help="JSONL of YouTube-Commons rows")
+    p.add_argument("bulk", type=Path, help="fetch work dirs whose videos are excluded")
+    p.add_argument("out", type=Path)
+    p.add_argument("--limit", type=int, default=10)
+    p.set_defaults(run=candidates)
     p = commands.add_parser("mine", help="segment videos into the unlabeled pool")
     p.add_argument("sources", type=Path, help="JSONL; rows with video_path are not downloaded")
     p.add_argument("pool", type=Path)
