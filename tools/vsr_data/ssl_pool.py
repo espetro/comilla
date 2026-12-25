@@ -152,14 +152,17 @@ def cut_segment(source: Path, target: Path, start: float, end: float) -> None:
                     "-crf", "12", "-c:a", "pcm_s16le", str(target)], check=True)
 
 
-def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: float = 0.9) -> tuple[list[dict], dict]:
+def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: float = 0.9,
+               work: Path | None = None) -> tuple[list[dict], dict]:
     """Segments one full video into the pool. Returns (manifest rows, report)."""
     dataset = dataset_name(row["provenance_id"])
     folder = pool / dataset / f"{dataset}_ssl_video"
     spans = segments(probe_video(source, landmarks))
     rows, kept, rejected = [], [], {}
     pool.mkdir(parents=True, exist_ok=True)
-    temp = pool / f".segment-{row['video_id']}.mkv"
+    scratch = work or pool
+    scratch.mkdir(parents=True, exist_ok=True)
+    temp = scratch / f".segment-{row['video_id']}.mkv"
     try:
         for index, (start, end) in enumerate(spans, 1):
             clip_id = f"{row['speaker_id']}-{row['video_id']}-ssl{index:04d}"
@@ -264,7 +267,7 @@ def shard(text: str) -> tuple[int, int]:
 def mine(args: argparse.Namespace) -> int:
     pool = args.pool.resolve()
     pool.mkdir(parents=True, exist_ok=True)
-    work = pool / "downloads"
+    work = (args.work or pool / "downloads").resolve()
     statuses = corpus_statuses(args.register)
     landmarks = cv.Landmarks(cv.model_path(args.model_cache))
     with locked(pool):
@@ -296,7 +299,7 @@ def mine(args: argparse.Namespace) -> int:
         new = []
         try:
             if source is not None and source.is_file():
-                new, report = mine_video(row, source, pool, landmarks)
+                new, report = mine_video(row, source, pool, landmarks, work=work)
         except (cv.Skip, subprocess.CalledProcessError) as error:
             report["reason"] = str(error)[:200]
         finally:
@@ -405,6 +408,8 @@ def main(argv: list[str] | None = None) -> int:
     p = commands.add_parser("mine", help="segment videos into the unlabeled pool")
     p.add_argument("sources", type=Path, help="JSONL; rows with video_path are not downloaded")
     p.add_argument("pool", type=Path, nargs="?", default=DEFAULT_POOL)
+    p.add_argument("--work", type=Path,
+                   help="downloads and temporary sections; default POOL_DIR/downloads")
     p.add_argument("--shard", type=shard, default=(0, 1),
                    help="I/N: mine every N-th source from I, so N miners can share a pool")
     p.add_argument("--max-videos", type=int, default=10)
