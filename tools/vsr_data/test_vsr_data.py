@@ -515,9 +515,11 @@ second cue continues the sentence
                  {"name": "dir/a.mp4", "size": "10"},
                  {"name": "a_files.xml", "size": "10"}]
         self.assertEqual(af.pick_video(files)["name"], "a.mp4")
-        # no mp4 -> smallest ogv; no ogv -> smallest remaining video
+        # no mp4 -> smallest remaining video
         self.assertEqual(af.pick_video([files[3], files[4].copy(),
-                                        {"name": "b.mkv", "size": "700"}])["name"], "a.ogv")
+                                        {"name": "b.mkv", "size": "700000000"}])["name"], "a.ogv")
+        self.assertEqual(af.pick_video([files[3], {"name": "b.mkv", "size": "700"}])["name"],
+                         "b.mkv")
         self.assertEqual(af.pick_video([{"name": "b.mp4", "size": "500"},
                                         {"name": "c.mp4", "size": "900"}])["name"], "b.mp4")
         self.assertIsNone(af.pick_video([{"name": "a.txt", "size": "1"}]))
