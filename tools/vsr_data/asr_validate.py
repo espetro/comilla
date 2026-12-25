@@ -179,6 +179,10 @@ def process(chunk: list[tuple[Path, dict]], args, scratch: Path, rng: random.Ran
     for clip_dir, row in chunk:
         clip_id = row["clip_id"]
         video = clip_dir / row["video_path"]
+        if not video.is_file() and row.get("crop_path"):
+            # archive_wave crops keep video_path pointing at the work dir;
+            # the clip that shipped is crop_path inside the data dir.
+            video = clip_dir / row["crop_path"]
         fetched = None
         if not video.is_file() and args.refetch:
             video = fetched = refetch(row, scratch / "media", args, rng)
