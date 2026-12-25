@@ -49,6 +49,15 @@ kaggle kernels output joqsocjoq/comilla-vsr-train -p /tmp/comilla-vsr-train-out
 
 Stdout is only a JSONL `.log` stream, so every measurement is a file. Coarse `VSR-KERNEL {...}` markers are the greppable progress line.
 
-## Dataset
+## vsr-ssl-pretrain
 
-`kernel-metadata.json` names `joqsocjoq/comilla-vsr` as the input dataset. That dataset does not exist yet. Create it from accepted crops+transcripts after M3.1/M3.2; until then leave `dataset_sources` as the contract and do not push the kernel.
+`vsr-ssl-pretrain/` pretrains the video encoder with `ssl-raven` on unlabeled (video, audio) pairs, in capped sessions that resume. The runbook (data upload, cost, push, monitor, fetch, resume) is `ops/kaggle/vsr-ssl-pretrain/README.md`. Order for the SSL pilot:
+
+1. `gpu-probe`, which has no recorded run.
+1. Prepare about 10 h of pairs with `ssl_prepare.py` and upload them as `joqsocjoq/comilla-vsr-ssl`.
+1. One 2 hour gate session, then resume if the stop rule says `continue`. About 15 to 17 T4-hours in total (estimated), over two quota weeks.
+1. `vsr-train` from scratch and again from `ssl_encoder.pth`.
+
+## Datasets
+
+`joqsocjoq/comilla-vsr` (labeled crops, for `vsr-train`) was uploaded on 2026-12-22 (`docs/decisions.md`, M3.4b). `joqsocjoq/comilla-vsr-ssl` (prepared pairs, for `vsr-ssl-pretrain`) has not been created.

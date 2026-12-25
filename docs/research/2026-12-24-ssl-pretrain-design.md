@@ -161,4 +161,4 @@ For a T4: accumulation adds no memory, while a true batch of more than one clip 
 
 Expect a small effect or none. AV-HuBERT at 30 h labeled goes from 84.1 to 77.8 WER with 100 h of unlabeled data (their Table 3), and this pilot is a tenth of that with less labeled data. A gap in the validation curves would justify scaling up. No gap at 10 h would not prove the method fails, so decide in advance whether a null result is worth about a week of quota.
 
-Before step 2 on a T4: wire `ssl_raven.py` into the Kaggle kernel upload, and turn `save_last` on so a 12 h session can resume.
+Step 2 on a T4 is packaged in `ops/kaggle/vsr-ssl-pretrain/` (runbook in its README), with `save_last` on so sessions can resume.

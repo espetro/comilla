@@ -14,7 +14,7 @@ Pin: `mpc001/auto_avsr@182b62837773ab01052d4ac21ef1d2203ea7d267` (Apache-2.0). R
 1. Tokenizer step (see below). Refuse the LRS3 `unigram5000` that ships in the clone.
 1. `python -m training.pilot --steps 100 --kill-resume-drill` against that tree.
 1. Venue smoke: the same `ops/vsr_train/driver.py` config with `limit_train_batches=4` / `limit_val_batches=2`, 1 epoch, logged to `train_smoke.log`. A non-zero exit marks `train_smoke_failed` and the full train never runs.
-1. `python train.py` at 1 epoch, 1 GPU, `max-frames` at least 400, `lr=0.0002`, no pretrained weights, logged to `train.log`.
+1. `python train.py` at 1 epoch, 1 GPU, `max-frames` at least 400, `lr=0.0002`, from scratch unless a pretrained encoder is set (below), logged to `train.log`.
 1. Copy pilot artifacts plus `last.ckpt` / `train-exp/` to `/kaggle/working`.
 1. Print the HF upload command. Do not run it.
 
@@ -24,6 +24,18 @@ Off Kaggle, `--dry-run` prints the plan (default). `--local-smoke` runs the CPU 
 python ops/kaggle/vsr-train/kernel.py --dry-run
 python ops/kaggle/vsr-train/kernel.py --local-smoke
 ```
+
+## Pretrained encoder
+
+To start from the `vsr-ssl-pretrain` encoder instead of from scratch:
+
+1. Add `"joqsocjoq/comilla-vsr-ssl-pretrain"` to `kernel_sources` in `kernel-metadata.json`. Its latest output is then mounted under `/kaggle/input`.
+1. In `kernel.py`, change the `PRETRAINED_ENCODER` default from `""` to `"auto"` (a pushed kernel gets no env vars or flags).
+1. Push as usual.
+
+The kernel then passes `--pretrained-model-path <path>/ssl_encoder.pth --transfer-encoder` to both the smoke and the full `train.py`, and prints a `pretrained_encoder` marker with the path. It exits before installing anything if there is no `ssl_encoder.pth` or more than one. The decoder and CTC head still start fresh. For the comparison, run it once with each setting, keep the same labeled dataset and seed, and fetch the first run's output before pushing the second. The current schedule is 1 epoch, which is unlikely to separate the two; settle the epoch count before spending quota on it.
+
+Off Kaggle: `python ops/kaggle/vsr-train/kernel.py --dry-run --pretrained-encoder path/to/ssl_encoder.pth`.
 
 ## Vocab / lexicon
 
@@ -63,7 +75,7 @@ kaggle kernels status joqsocjoq/comilla-vsr-train
 kaggle kernels output joqsocjoq/comilla-vsr-train -p /tmp/comilla-vsr-train-out
 ```
 
-Load credentials from `.env` yourself. Do not paste keys into the shell history. Do not push until `joqsocjoq/comilla-vsr` exists and holds accepted-provenance crops.
+Load credentials from `.env` yourself. Do not paste keys into the shell history. Push only while `joqsocjoq/comilla-vsr` holds accepted-provenance crops.
 
 ## What only a real Kaggle run can verify
 
