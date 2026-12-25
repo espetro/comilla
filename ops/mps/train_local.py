@@ -3,9 +3,9 @@
 Thin wrapper over ``ops/vsr_train/driver.py``: same clone pin, same data
 contract, same SPM ``install_shipped`` tokenizer path as the Kaggle kernel,
 but renders an MPS ``TrainConfig`` (single device, ``strategy="auto"``,
-bf16-mixed or fp32, CSVLogger, torchcodec decode, per-step MPS memory metrics)
-instead of the T4 one. Proof-scale only: the Kaggle kernel remains the venue
-path for real runs.
+bf16-mixed, 16-mixed or fp32, CSVLogger, torchcodec decode, per-step MPS
+memory metrics) instead of the T4 one. Proof-scale only: the Kaggle kernel
+remains the venue path for real runs.
 
 Usage:
 
@@ -68,7 +68,7 @@ def mps_config(args: argparse.Namespace, data_root: Path, labels: dict, max_fram
         ssl_target_norm=args.ssl_target_norm,
         ssl_accumulate=args.ssl_accumulate,
         accelerator="mps",
-        precision="bf16-mixed" if args.precision == "bf16-mixed" else None,
+        precision=None if args.precision == "fp32" else args.precision,
         strategy="auto",
         num_workers=args.workers,
         devices=1,
@@ -133,9 +133,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=0.0002)
     parser.add_argument(
         "--precision",
-        choices=["bf16-mixed", "fp32"],
+        choices=["bf16-mixed", "16-mixed", "fp32"],
         default="bf16-mixed",
-        help="bf16-mixed maps to Lightning bf16 autocast on MPS; fp32 omits the precision line",
+        help="bf16-mixed maps to Lightning bf16 autocast on MPS; 16-mixed uses fp16 autocast plus GradScaler; fp32 omits the precision line",
     )
     parser.add_argument(
         "--workers",
@@ -147,7 +147,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--save-top-k",
         type=int,
         default=10,
-        help="ModelCheckpoint save_top_k; lower it on small external volumes (~2.9 GB per .ckpt)",
+        help="ModelCheckpoint save_top_k; 0 skips checkpoints, lower it on small external volumes (~2.9 GB per .ckpt)",
     )
     parser.add_argument(
         "--no-save-last",
@@ -213,7 +213,7 @@ def summarize(exp_dir: Path, exp_name: str, wall_s: float) -> dict:
         rows = list(csv.DictReader(metrics_files[-1].open()))
 
         # prefer a per-step column (loss_step or train/loss); fall back to loss_epoch
-        step_loss = next((n for n in (rows[0].keys() if rows else []) if n in ("train/loss", "loss_step")), None)
+        step_loss = next((n for n in (rows[0].keys() if rows else []) if n in ("train/loss", "loss_step", "loss")), None)
         epoch_loss = next((n for n in (rows[0].keys() if rows else []) if n == "loss_epoch"), None)
         loss_col = step_loss or epoch_loss
         driver_col = next((n for n in (rows[0].keys() if rows else []) if "mps_driver" in n), None)
