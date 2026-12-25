@@ -67,13 +67,25 @@ Notes:
 
 `ops/vsr_train/qat.py` already implements weight-only per-channel symmetric int8 fake-quant (STE) for `nn.Linear` and 1x1 `Conv1d`, encoder-only by default, matching the ORT dynamic-int8 export. The bench shows that path is slower on MPS, not faster, because MPS has no int8 linear/conv kernel to dispatch to; the fake-quant math runs in fp32/bf16 around an unchanged GEMM. Its value is quality parity with the shipped int8 graph, not training speed. fp8 has no training integration path at all on MPS today (no autocast dtype, no `linear`/`conv`/`sdpa` kernels, only tensor-wise `scaled_mm`).
 
+## Owner guidance and the tiny-tts stack
+
+The owner pointed at prior art on this machine: tiny-tts ran int4 QAT-from-scratch on MPS with a pure-PyTorch fake-quant (`~/Documents/prjcts/_own/tiny-tts/docs/research/2026-12-24-qat-from-scratch-spike-results.md`, `training/qat_spike.py`, `training/quant.py`, and the `qat-spike` skill). Its measured findings: no fp warmup phase is needed for int4 QAT-from-scratch; the keep-list is the load-bearing decision (input projection, output head and the modulation path stay in full precision, and quantizing the modulation path cost ~58% more held-out loss); and Muon beat AdamW under int4. The guidance routes, ranked for comilla:
+
+- (b) PyTorch MPS fp16/bf16 plus gradient checkpointing/accumulation/optimizer tricks is the practical path, and it is what the probes above measured. This stays the recommendation.
+- (d) A custom `autograd.Function`/straight-through-estimator fake-quant in pure Python is the cheap mechanics route (days, low complexity). Both `ops/vsr_train/qat.py` and tiny-tts already do exactly this; no new quantization kernel is needed for research.
+- (a) MLX is a Metal-native framework worth considering for unified-memory inference fits, but adopting it for the pinned auto_avsr Lightning recipe is a training-loop rewrite, not a dtype fix.
+- (c) Community MPS ports of bitsandbytes-like APIs are experimental and solve a problem comilla does not have: there is no int8 kernel on MPS to accelerate, which is what the capability probe showed.
+- Custom Metal shader interop is weeks-to-months and Mojo/MAX is a clean route for a single kernel on CUDA and Metal, but neither replaces the training loop. Avoid both for this question.
+
+The build-vs-port answer: comilla already has the deployment-matched fake-quant (`qat.py`, per-channel symmetric int8 STE matching ORT dynamic int8). tiny-tts contributes the methodology, not a missing primitive: a canonical quantizer shared by fake-quant and packer, keep-list scope sweeps, toggleable quantizers, and arm-parity assertions. If a lower-bit experiment is ever justified, port those pieces; do not write new quantization code or custom kernels. Note the deployment mismatch: tiny-tts targets packed int4 bytes, while comilla ships ORT dynamic int8, so int4 QAT would need a new export path that does not exist today.
+
 ## Recommendation
 
 - Keep `bf16-mixed` as the default local MPS precision. It is the fastest of the three measured end-to-end, numerically stable on MPS (no GradScaler), and showed the best loss trajectory in the smoke probe.
 - Use `fp32` only for debugging/numerical forensics, accepting ~1.4x wall cost.
 - Do not switch local training to `16-mixed`: no speed benefit on M4 and it adds GradScaler complexity. Keep `16-mixed` semantics for the Kaggle T4 path where bf16 is unavailable; that is a venue constraint, not an MPS one.
 - Do not pursue fp8/int8 for MPS training now. fp8 lacks the ops, int8 lacks the kernels, and the only int8 path (fake-quant STE) is slower. Revisit if upstream lands fp8 `linear`/`conv` or a real int8 GEMM-conv path; `scaled_mm` alone covers one op and showed no throughput win.
-- Keep QAT (`qat.py`) for its actual purpose: making the trained weights robust to the int8 ORT export, evaluated through the eval harness, not as a speed lever.
+- Keep QAT (`qat.py`) for its actual purpose: making the trained weights robust to the int8 ORT export, evaluated through the eval harness, not as a speed lever. If a lower-bit QAT experiment is ever run, reuse tiny-tts's keep-list scope sweep and arm-parity checks (`qat-spike` skill) instead of inventing a new quantizer.
 
 ## Caveats
 
