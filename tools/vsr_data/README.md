@@ -16,6 +16,8 @@ uv run tools/vsr_data/test_vsr_data.py
 
 The converter needs `ffmpeg` with libx264 on `PATH` and runs on CPU. On first use it downloads the MediaPipe `face_landmarker.task` model (3.8 MB, hash pinned) to `~/.cache/comilla`; `--model-cache` moves it. Video never leaves the machine.
 
+Validated dataset trees (consolidated auto_avsr trees, SentencePiece models, trimmed snapshots worth keeping) live on the internal disk at `~/comilla-datasets/<name>`; harvest intermediates (bulk batches, section videos, raw downloads) stay on the external volume under `/Volumes/<name>/agents/tmp/` as regenerable. Point consolidate/export outputs at `~/comilla-datasets/` by default.
+
 ## Input manifest
 
 One JSON object per line. All fields are required strings unless noted.
