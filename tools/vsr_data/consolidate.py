@@ -50,7 +50,12 @@ def jsonl(path: Path) -> list[dict]:
 
 def link(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    os.link(src, dst)
+    try:
+        os.link(src, dst)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        shutil.copy2(src, dst)  # batch and snapshot live on different volumes
 
 
 def wav_seconds(path: Path) -> float | None:
