@@ -55,7 +55,7 @@ def link(src: Path, dst: Path) -> None:
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
-        shutil.copy2(src, dst)  # batch and snapshot live on different volumes
+        shutil.copy2(src, dst)  # the batch lives on another volume than the snapshot
 
 
 def wav_seconds(path: Path) -> float | None:
