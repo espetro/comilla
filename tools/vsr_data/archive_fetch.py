@@ -125,6 +125,9 @@ def cut_section(video_url: str, start: float, end: float, out: Path) -> bool:
     done = subprocess.run(
         ["ffmpeg", "-loglevel", "error", "-y",
          "-ss", f"{start:.2f}", "-t", f"{duration:.2f}", "-i", video_url,
+         # gov.* encodes can carry a bogus 1000 fps timebase with duplicated
+         # frames; crop_video rejects fps > 240 and would decode 33x too many.
+         "-vf", "fps=25",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
          "-c:a", "aac", "-movflags", "+faststart", str(out)],
         capture_output=True, text=True, timeout=600)
