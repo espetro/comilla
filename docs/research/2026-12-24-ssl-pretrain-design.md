@@ -115,14 +115,47 @@ Loss values are means over the last 20 steps of each epoch. Seconds are summed s
 
 The sustained rate is about 75 frames/s, not the 118 the spike measured over 80 s. At that rate one epoch takes about 17 h on 50 h of video and 33 h on 100 h. Keeping the table's assumed T4 to M4 ratio gives roughly 290 to 340 frames/s on a T4 instead of 450, so 30 epochs on 50 h is about 110 to 130 T4-hours instead of 83, and the 20 epoch pilot on 10 h is about 15 to 17. The T4 rate is still not measured.
 
-`teacher_spread` fell from 0.027 to 0.013 in the first two epochs and then stayed there. It did not reach 0, but 0.013 is about a third of the value for evenly spread targets. As a rough bound, a predictor that always outputs the mean target would score about -2.8 at this spread, and the run reached -2.92. Most of the fall in the loss is therefore explained by the targets becoming alike, and the pilot should treat this as a partial collapse risk. Candidate causes are batch statistics from a single clip and the missing BatchNorm before the predictors' targets noted above. Neither was tested.
+`teacher_spread` fell from 0.027 to 0.013 in the first two epochs and then stayed there. It did not reach 0, but 0.013 is about a third of the value for evenly spread targets. As a rough bound, a predictor that always outputs the mean target would score about -2.8 at this spread, and the run reached -2.92. Most of the fall in the loss is therefore explained by the targets becoming alike, and the pilot should treat this as a partial collapse risk. The cause is worked out in the next section.
 
 The handoff works with the trained file. `check_handoff.py` found all 604 encoder tensors present, equal after loading into the fine-tuning model, finite, and different from a fresh initialisation. A 36 step supervised run started from it with `train_local.py --pretrained-encoder` on the labeled v4 split, with finite losses. It was too short to show any trend.
+
+## Collapse diagnosis
+
+Run on 2026-12-25 against the RAVEn and BRAVEn papers and the AV-HuBERT paper (arXiv 2201.02184). One correction first: AV-HuBERT predicts discrete cluster assignments, so it has no EMA teacher and no target normalisation to copy.
+
+Mismatches, ranked by how likely they were to cause the collapse:
+
+| Rank | Setting | Ours before | Papers | Status |
+| --- | --- | --- | --- | --- |
+| 1 | Target normalisation | only the Conformer's final affine LayerNorm, applied per frame | BRAVEn instance-normalises targets to prevent collapse and says RAVEn's final LayerNorm plays a similar role; RAVEn also has BatchNorm before each encoder MLP | fixed, `ssl_target_norm` |
+| 2 | Batch | 1 clip, about 300 frames | up to 96 s (RAVEn) or 2,400 frames (BRAVEn) per GPU, many GPUs | `ssl_accumulate` added, mechanics checked only |
+| 3 | BatchNorm before encoder MLPs | LayerNorm | BatchNorm, 32.9 against 39.0 VSR WER with LayerNorm (RAVEn Table 10b) | not done: changes the encoder we fine-tune and export |
+| 4 | Targets and predictors | last block, 2-block predictors, audio mask 0.2 | BRAVEn: mean of all blocks, 1-block video predictor, audio mask 0.4 | not done, aimed at quality |
+| 5 | Learning rate and warmup | 2e-4, 1 epoch of 5 | 3e-3, 40 epochs of 150 | unchanged |
+| 6 | Gradient clip, drop path | 10, none | 5, 0.05 | unchanged |
+
+EMA schedule, video mask probability and span, and which frames each loss scores already match. RAVEn sums each loss over frames and we average it, which weights the masked-only audio term about twice as much, the weight BRAVEn chose.
+
+Rank 1 is a problem because the loss is a cosine: a component shared by every frame's target can be predicted without looking at the input. The runtime now logs the exact size of that shortcut for each step (`constant_bound`, the best loss for one output per clip), `loss_minus_bound`, and `shuffle_gap`, how much better a prediction matches its own frame than a random frame of the same clip. Loss values are not comparable across target norms. `loss_minus_bound` is.
+
+| Run | Steps | Loss | `constant_bound` | `loss_minus_bound` | `shuffle_gap` | `teacher_spread` |
+| --- | --- | --- | --- | --- | --- | --- |
+| old targets | 150-174 | -2.01 | -2.06 | +0.04 | 0.004 | 0.026 |
+| instance norm | 100-200 | -0.07 | -0.08 | 0.00 | 0.07 | 0.028 |
+| instance norm | 400-500 | -0.67 | -0.14 | -0.52 | 0.60 | 0.025 |
+| instance norm | 800-900 | -1.46 | -0.45 | -1.01 | 1.22 | 0.023 |
+| instance norm | 1,300-1,350 | -1.81 | -0.61 | -1.21 | 1.50 | 0.023 |
+
+`teacher_spread` is measured on the raw teacher output, before target normalisation, so it compares with the calibration run, which was at 0.018 by step 460 and 0.013 from step 900. `constant_bound` grows during the run even with instance norm, so watch the margin and not the loss.
+
+The old-target run died at step 175 with an MPS out-of-memory error. The runtime now empties the MPS cache after every step. The fixed run then completed 1,350 steps (405,000 frames, 65 minutes) with peak driver memory 14.1 GB, against 19.2 GB in the calibration run, at about 104 frames/s against 75. The machine's other load was not controlled, so do not read the speed difference as measured.
+
+For a T4: accumulation adds no memory, while a true batch of more than one clip does not look feasible at 400 frames. T4 memory is still unmeasured. If it runs out, lower `max_frames` in both `ssl_prepare.py` and the training config. With accumulation the teacher also updates once per optimizer step, so a fixed EMA momentum of 0.999 makes it move more slowly per clip.
 
 ## Smallest pilot that gives a signal
 
 1. Re-fetch about 10 h of YouTube-Commons sections with audio and run `ssl_prepare.py` over them.
-2. Pretrain for 20 epochs. That is 18M frames: about 11 T4-hours, or 42 MPS hours at the optimistic rate. Stop early if `teacher_spread` heads to zero.
+2. Pretrain for 20 epochs. That is 18M frames: about 11 T4-hours, or 42 MPS hours at the optimistic rate. Use the settings and stop rule in the 2026-12-25 entry of `docs/decisions.md`.
 3. Fine-tune twice on the same labeled split with the same seed and schedule, once from scratch and once from `ssl_encoder.pth`.
 4. Compare validation loss and decoder accuracy on held-out speakers. Any recognition claim goes through `eval/run.py`.
 
