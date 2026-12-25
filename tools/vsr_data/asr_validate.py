@@ -30,6 +30,7 @@ import tempfile
 import time
 import unicodedata
 from pathlib import Path
+from typing import Any, Iterator
 
 import youtube_fetch as yf
 
@@ -40,9 +41,9 @@ MIN_SPEECH_WORDS = 3
 
 ANNOTATION = re.compile(r"\[[^\]]*\]|\([^)]*\)|♪[^♪]*♪|[♪♫]|>>+")
 FILLERS = {"uh", "um", "uhm", "erm", "hmm", "mm", "mhm"}
-_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
-         "fourteen fifteen sixteen seventeen eighteen nineteen").split()
-_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_ONES = list(map(str, ("zero one two three four five six seven eight nine ten eleven twelve "
+                       "thirteen fourteen fifteen sixteen seventeen eighteen nineteen").split()))
+_TENS = list(map(str, "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()))
 
 
 def number_words(n: int) -> list[str]:
@@ -175,7 +176,8 @@ def load_rows(dirs: list[Path]) -> list[tuple[Path, dict]]:
     return rows
 
 
-def process(chunk: list[tuple[Path, dict]], args, scratch: Path, rng: random.Random):
+def process(chunk: list[tuple[Path, dict]], args, scratch: Path,
+            rng: random.Random) -> Iterator[dict[str, Any]]:
     wavs: dict[str, Path] = {}
     for clip_dir, row in chunk:
         clip_id = row["clip_id"]

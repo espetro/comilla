@@ -32,6 +32,7 @@ import sys
 import wave
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dataset_manifest  # noqa: E402
@@ -85,9 +86,10 @@ def prepare_clip(row: dict, batch: Path, snap: Path, cues: dict) -> str | None:
         if plan["status"] == "trimmed":
             drop_head = int(plan["drop_head_frames"])
             trim.trim_video(dst, dst, drop_head, int(plan["keep_end_frame"]))
-            frames = trim.count_frames(dst)
-            if frames != plan["frames_after"]:
+            trimmed = trim.count_frames(dst)
+            if trimmed is None or trimmed != plan["frames_after"]:
                 return "trim_frame_mismatch"
+            frames = trimmed
             row["section"] = [plan["new_start"], plan["new_end"]]
             row["trim"] = {"head_s": plan["head_s"], "tail_s": plan["tail_s"],
                            "frames_before": plan["frames_before"]}
@@ -100,7 +102,8 @@ def prepare_clip(row: dict, batch: Path, snap: Path, cues: dict) -> str | None:
     if wav.is_file():
         if wav_seconds(wav) is None:
             return "bad_wav"
-        if drop_head or wav_seconds(wav) > frames / FPS + 0.001:
+        seconds = wav_seconds(wav)
+        if drop_head or seconds is None or seconds > frames / FPS + 0.001:
             trim.trim_audio(dst, drop_head, frames)
         if wav_seconds(wav) is None:
             return "bad_wav"
@@ -114,7 +117,7 @@ def drop(snap: Path, rel: str) -> None:
 
 
 def snapshot(data: Path, snap: Path, cues: dict,
-             skip: set[str] = frozenset()) -> tuple[list[dict], Counter]:
+             skip: set[str] | frozenset[str] = frozenset()) -> tuple[list[dict], Counter]:
     """Returns (excluded clips, accepted rows per batch)."""
     excluded, seen, per_batch = [], set(), Counter()
     for manifest in sorted(data.glob("*/manifest.jsonl")):
@@ -264,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
     verify = json.loads(tool("to_auto_avsr.py", "verify", str(tree)))
 
     by_id = {clip["id"].split("/", 1)[1]: clip for clip in dataset["clips"]}
-    clips = []
+    clips: list[dict[str, Any]] = []
     for label in sorted((tree / "labels").glob("*_transcript_lengths_seg16s.csv")):
         for line in label.read_text(encoding="utf-8").splitlines():
             name, rel, frames, _ = line.split(",", 3)

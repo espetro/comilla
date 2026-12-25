@@ -46,6 +46,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import asr_validate as av  # noqa: E402
@@ -178,7 +179,7 @@ def label_one(row: dict, work: Path, args, scratch: Path,
               cues: list[yf.Cue]) -> dict:
     """Window + section + re-transcribe for one video, given its speech cues."""
     clip_id = str(row.get("clip_id") or row.get("video_id") or "unknown")
-    report = {"clip_id": clip_id, "video_id": row.get("video_id"),
+    report: dict[str, Any] = {"clip_id": clip_id, "video_id": row.get("video_id"),
               "instance": row.get("instance"), "status": "pending"}
     source = Path(row.get("video_path", ""))
     if not source.is_absolute():

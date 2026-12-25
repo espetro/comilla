@@ -314,7 +314,7 @@ def run_batch(batch: Path, cues: dict[str, list[yf.Cue]], dry_run: bool,
             trim_video(crop, crop, int(plan["drop_head_frames"]),
                        int(plan["keep_end_frame"]))
             actual = count_frames(crop)
-            if actual != plan["frames_after"]:
+            if actual is None or actual != plan["frames_after"]:
                 raise SystemExit(f"{crop}: trim produced {actual} frames, "
                                  f"expected {plan['frames_after']}; manifest left unchanged")
             trim_audio(crop, int(plan["drop_head_frames"]), actual)
@@ -375,7 +375,7 @@ def run_tree(tree: Path, reference: list[dict], cues: dict[str, list[yf.Cue]],
         mp4 = video_dir / f"{plan['clip_id']}.mp4"
         trim_video(mp4, mp4, int(plan["drop_head_frames"]), int(plan["keep_end_frame"]))
         actual = count_frames(mp4)
-        if actual != plan["frames_after"]:
+        if actual is None or actual != plan["frames_after"]:
             raise SystemExit(f"{mp4}: trim produced {actual} frames, "
                              f"expected {plan['frames_after']}; tree left half-trimmed")
         trim_audio(mp4, int(plan["drop_head_frames"]), actual)
@@ -446,7 +446,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.reference and not args.tree:
         parser.error("--reference only applies to --tree")
 
-    reference = None
+    reference: list[dict] = []
     wanted = None
     if args.tree:
         reference = [json.loads(line) for line in

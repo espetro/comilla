@@ -45,6 +45,7 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import candidate_filter as cf  # noqa: E402
@@ -216,10 +217,10 @@ def download(url: str, dest: Path, timeout: int = 900) -> int:
     return written
 
 
-def fetch_video(video: dict, detail: dict, instance: str, work: Path, args) -> dict:
+def fetch_video(video: dict, detail: dict, instance: str, work: Path, args) -> dict[str, Any]:
     """Download one license-passing candidate and emit its manifest row."""
     uuid = str(video.get("uuid") or video.get("shortUUID") or video.get("id"))
-    report = {"video_id": uuid, "instance": instance, "title": video.get("name"),
+    report: dict[str, Any] = {"video_id": uuid, "instance": instance, "title": video.get("name"),
               "status": "pending"}
     if not SAFE_ID.fullmatch(uuid):
         report.update(status="skipped", reason="unsafe uuid")
@@ -460,9 +461,9 @@ def main(argv: list[str] | None = None) -> int:
                                   "score" if scored[0] < args.min_score else
                                   "language" if args.lang != "any" and lang != args.lang
                                   else "duration")
-                        report = {"video_id": uuid, "instance": instance,
-                                  "title": video.get("name"), "status": "skipped",
-                                  "reason": f"pre-filter: {reason}"}
+                        report: dict[str, Any] = {"video_id": uuid, "instance": instance,
+                                                  "title": video.get("name"), "status": "skipped",
+                                                  "reason": f"pre-filter: {reason}"}
                         report_file.write(json.dumps(report, ensure_ascii=False) + "\n")
                         report_file.flush()
                         skip.add(key)
