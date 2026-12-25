@@ -516,6 +516,37 @@ class SslKernelTests(unittest.TestCase):
         self.assertTrue((working / "run_summary.json").is_file())
 
 
+class EncoderHandoffTests(unittest.TestCase):
+    PATH = ROOT / "ops/kaggle/vsr-train/kernel.py"
+
+    def setUp(self):
+        self.kernel = _load(self.PATH, "vsr_train_kernel")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def test_auto_needs_exactly_one_encoder(self):
+        with self.assertRaises(SystemExit):
+            self.kernel.resolve_input("auto", "ssl_encoder.pth", self.tmp)
+        (self.tmp / "a").mkdir()
+        (self.tmp / "a" / "ssl_encoder.pth").write_bytes(b"x")
+        found = self.kernel.resolve_input("auto", "ssl_encoder.pth", self.tmp)
+        self.assertEqual(found, self.tmp / "a" / "ssl_encoder.pth")
+        self.assertIsNone(self.kernel.resolve_input("", "ssl_encoder.pth", self.tmp))
+
+    def test_dry_run_passes_the_encoder_to_train_py(self):
+        encoder = self.tmp / "ssl_encoder.pth"
+        encoder.write_bytes(b"x")
+        result = subprocess.run(
+            [sys.executable, str(self.PATH), "--dry-run", "--pretrained-encoder", str(encoder)],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        for argv in (plan["train_argv"], plan["train_smoke"]["argv"]):
+            self.assertEqual(argv[-3:], ["--pretrained-model-path", str(encoder), "--transfer-encoder"])
+
+
 class PilotProcessTests(unittest.TestCase):
     def _run(self, extra: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
         merged = os.environ.copy()
