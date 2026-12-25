@@ -147,7 +147,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--save-top-k",
         type=int,
         default=10,
-        help="ModelCheckpoint save_top_k; lower it on small external volumes (~2.9 GB per .ckpt)",
+        help="ModelCheckpoint save_top_k; 0 skips checkpoints, lower it on small external volumes (~2.9 GB per .ckpt)",
     )
     parser.add_argument(
         "--no-save-last",
