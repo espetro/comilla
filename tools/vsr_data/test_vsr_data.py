@@ -507,11 +507,17 @@ second cue continues the sentence
                          [(1.0, 3.5, "first line of the hearing"),
                           (4.0, 8.0, "second cue continues the sentence")])
 
-    def test_pick_video_prefers_ogv_then_smallest(self):
-        files = [{"name": "a.mp4", "size": "900000000"},
+    def test_pick_video_prefers_main_mp4_over_derivatives(self):
+        files = [{"name": "a.asf.mp4", "size": "90000000"},
+                 {"name": "a_512kb.mp4", "size": "50000000"},
+                 {"name": "a.mp4", "size": "800000000"},
                  {"name": "a.ogv", "size": "130000000"},
+                 {"name": "dir/a.mp4", "size": "10"},
                  {"name": "a_files.xml", "size": "10"}]
-        self.assertEqual(af.pick_video(files)["name"], "a.ogv")
+        self.assertEqual(af.pick_video(files)["name"], "a.mp4")
+        # no mp4 -> smallest ogv; no ogv -> smallest remaining video
+        self.assertEqual(af.pick_video([files[3], files[4].copy(),
+                                        {"name": "b.mkv", "size": "700"}])["name"], "a.ogv")
         self.assertEqual(af.pick_video([{"name": "b.mp4", "size": "500"},
                                         {"name": "c.mp4", "size": "900"}])["name"], "b.mp4")
         self.assertIsNone(af.pick_video([{"name": "a.txt", "size": "1"}]))

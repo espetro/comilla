@@ -69,17 +69,26 @@ def item_files(metadata: dict) -> list[dict]:
     return [f for f in metadata.get("files", []) if isinstance(f, dict)]
 
 
+DERIVATIVE_MARK = re.compile(r"\.asf\.|_512kb|\.ff[_.]|_small|-small", re.IGNORECASE)
+
+
 def pick_video(files: list[dict]) -> dict | None:
-    """Smallest playable file wins: section cuts only fetch a range, but a smaller
-    source means less bisection noise. .ogv first because ogg seeks cleanly over HTTP."""
+    """Main encode wins: h264 .mp4 first, then .ogv, smallest within a class.
+
+    gov.* items ship several encodes of the same hearing; .asf.* and _512kb
+    files are low-quality derivatives, and their ogv Theora track was found
+    corrupt (2 frames over a 2 h programme) while the h264 mp4 is healthy.
+    """
     videos = []
     for f in files:
         name = str(f.get("name", ""))
-        if name.lower().endswith(VIDEO_EXT) and f.get("size"):
-            videos.append((name.lower().endswith(".ogv"), int(f["size"]), f))
+        lower = name.lower()
+        if lower.endswith(VIDEO_EXT) and f.get("size") \
+                and "/" not in name and not DERIVATIVE_MARK.search(name):
+            videos.append((0 if lower.endswith(".mp4") else 1, int(f["size"]), f))
     if not videos:
         return None
-    videos.sort(key=lambda t: (not t[0], t[1]))
+    videos.sort(key=lambda t: (t[0], t[1]))
     return videos[0][2]
 
 
