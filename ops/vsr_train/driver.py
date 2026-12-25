@@ -211,7 +211,9 @@ _MPS_METRICS_PATCH = Patch(
     "                on_step=True,\n"
     "                on_epoch=False,\n"
     "                prog_bar=False,\n"
-    "            )\n\n"
+    "            )\n"
+    "            # Clip lengths vary, so cached buffers pile up over a long run.\n"
+    "            torch.mps.empty_cache()\n\n"
     "    def on_test_epoch_start(self):\n",
     "per-step MPS memory metrics",
 )

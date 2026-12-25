@@ -49,6 +49,8 @@ ENCODER_NAME = "ssl_encoder.pth"
 SESSION_MINUTES = int(os.environ.get("SSL_SESSION_MINUTES", "120"))
 # "" starts fresh; "auto" resumes the one last.ckpt under /kaggle/input.
 RESUME = os.environ.get("SSL_RESUME", "")
+# Session 0 of the staged runbook: stop after the 4 batch smoke.
+SMOKE_ONLY = os.environ.get("SSL_SMOKE_ONLY", "0") == "1"
 # T4 memory is unmeasured. On OOM lower MAX_FRAMES (longer clips are dropped).
 # Accumulation costs no memory and saves none; the pilot setting is 1.
 MAX_FRAMES = int(os.environ.get("SSL_MAX_FRAMES", "400"))
@@ -294,6 +296,7 @@ def build_plan(driver, data_root: Path) -> dict:
         "ssl_config": json.loads(driver.ssl_env(config)[driver.SSL_CONFIG_ENV]),
         "precision": config.precision,
         "session_minutes": SESSION_MINUTES,
+        "smoke_only": SMOKE_ONLY,
         "resume": RESUME or None,
         "smoke_argv": driver.build_argv(smoke, sys.executable),
         "stop_rule": {"loss_minus_bound_below": STOP_MARGIN, "shuffle_gap_above": STOP_GAP,
@@ -339,6 +342,9 @@ def run_kaggle(base) -> int:
         return rc
     base.mark("train_smoke_done")
     shutil.rmtree(SCRATCH / "exp" / smoke.exp_name, ignore_errors=True)
+    if SMOKE_ONLY:
+        base.mark("smoke_only_done")
+        return 0
 
     driver.apply_patches(fork, config)
     base.mark("train_cmd", argv=driver.build_argv(config, sys.executable))
