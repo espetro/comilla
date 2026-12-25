@@ -12,6 +12,7 @@ clang++ -std=c++20 -IEngine Tests/BeamTests.cpp -o .build/beam-tests && .build/b
 clang++ -std=c++20 -IEngine Tests/ProtocolTests.cpp -o .build/protocol-tests && .build/protocol-tests
 uv run --no-project --python 3.12 python -m unittest discover -s Tests -p 'test_*.py'
 uv run tools/vsr_data/test_vsr_data.py   # training-data tools; needs ffmpeg
+Scripts/typecheck.sh        # pyrefly gate for tools/vsr_data and ops/vsr_train
 uv run --no-project --python 3.12 python eval/run.py list     # eval suites
 uv run --no-project --python 3.12 python eval/run.py run --suite fixture-smoke --dry-run
 python -m training.pilot --dry-run

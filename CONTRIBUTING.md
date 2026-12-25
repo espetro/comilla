@@ -12,9 +12,10 @@ clang++ -std=c++20 -IEngine Tests/ProtocolTests.cpp -o .build/protocol-tests
 .build/protocol-tests
 uv run --no-project --python 3.12 python -m unittest discover -s Tests -p 'test_*.py'
 uv run --no-project --python 3.12 python eval/run.py run --suite fixture-smoke --dry-run
+Scripts/typecheck.sh
 ```
 
-The Swift suite skips clips that are absent and integrations you did not enable. The C++ test exercises the beam decoder. The Python tests use local data to check model reuse, download errors and integrity checks.
+The Swift suite skips clips that are absent and integrations you did not enable. The C++ test exercises the beam decoder. The Python tests use local data to check model reuse, download errors and integrity checks. `Scripts/typecheck.sh` type-checks the training-data and training tools with [Pyrefly](https://pyrefly.org); its scope is set in `pyrefly.toml`.
 
 ## Build the app
 
