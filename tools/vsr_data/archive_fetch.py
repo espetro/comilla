@@ -122,9 +122,69 @@ def cut_section(video_url: str, start: float, end: float, out: Path) -> bool:
     return done.returncode == 0 and out.is_file() and out.stat().st_size > 0
 
 
-def download_source(url: str, dest: Path, timeout: int = 3600) -> bool:
-    """curl -L -C - so an interrupted item resumes its partial download."""
+def download_source(url: str, dest: Path, timeout: int = 3600,
+                   parts: int = 6) -> bool:
+    """Download url to dest. archive.org throttles each connection to a few
+    hundred KB/s but allows ~6 MB/s aggregate, so the file is split into
+    parallel HTTP range parts and concatenated. Falls back to one stream when
+    the server will not honour ranges."""
     dest.parent.mkdir(parents=True, exist_ok=True)
+    head = subprocess.run(
+        ["curl", "-sfIL", "-A", USER_AGENT, url], capture_output=True, text=True,
+        timeout=120)
+    final_url = url
+    length = 0
+    for line in head.stdout.splitlines():
+        if line.lower().startswith("location:"):
+            final_url = line.split(":", 1)[1].strip()
+        elif line.lower().startswith("content-length:"):
+            try:
+                length = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                length = 0
+    if head.returncode != 0 or not length:
+        return _download_single(final_url, dest, timeout)
+    if parts <= 1 or length < 8 * 1024 * 1024:
+        return _download_single(final_url, dest, timeout)
+    chunk = (length + parts - 1) // parts
+    part_paths = [dest.with_name(f".{dest.name}.part{i}") for i in range(parts)]
+    procs = []
+    try:
+        for index, part in enumerate(part_paths):
+            start = index * chunk
+            end = min(length, start + chunk) - 1
+            if start > end:
+                part.touch()
+                continue
+            procs.append(subprocess.Popen(
+                ["curl", "-sfL", "-A", USER_AGENT, "-r", f"{start}-{end}",
+                 "-o", str(part), final_url],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        deadline = time.monotonic() + timeout
+        for proc in procs:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or proc.wait(timeout=remaining) != 0:
+                for other in procs:
+                    other.kill()
+                return False
+        with dest.open("wb") as out:
+            for part in part_paths:
+                if not part.is_file():
+                    return False
+                with part.open("rb") as chunk_file:
+                    shutil.copyfileobj(chunk_file, out, length=1024 * 1024)
+                part.unlink()
+        return dest.stat().st_size == length
+    except (subprocess.TimeoutExpired, OSError):
+        for proc in procs:
+            proc.kill()
+        return False
+    finally:
+        for part in part_paths:
+            part.unlink(missing_ok=True)
+
+
+def _download_single(url: str, dest: Path, timeout: int) -> bool:
     done = subprocess.run(
         ["curl", "-fL", "-C", "-", "--retry", "3", "--retry-delay", "5",
          "-A", USER_AGENT, "-o", str(dest), url],
