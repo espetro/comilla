@@ -23,6 +23,7 @@ import argparse
 import json
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -187,7 +188,13 @@ def process(chunk: list[tuple[Path, dict]], args, scratch: Path, rng: random.Ran
         if not video.is_file() and args.refetch:
             video = fetched = refetch(row, scratch / "media", args, rng)
         wav = scratch / f"{clip_id}.wav"
-        if video and video.is_file() and extract_wav(video, wav):
+        # crop_video.py writes audio as a sibling .wav next to a video-only mp4;
+        # use it directly instead of re-extracting (and never delete the source).
+        sibling = video.with_suffix(".wav") if video and video.is_file() else None
+        if sibling is not None and sibling.is_file():
+            shutil.copyfile(sibling, wav)
+            wavs[clip_id] = wav
+        elif video and video.is_file() and extract_wav(video, wav):
             wavs[clip_id] = wav
         if fetched:
             fetched.unlink(missing_ok=True)
