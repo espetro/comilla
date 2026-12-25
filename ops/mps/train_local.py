@@ -213,7 +213,7 @@ def summarize(exp_dir: Path, exp_name: str, wall_s: float) -> dict:
         rows = list(csv.DictReader(metrics_files[-1].open()))
 
         # prefer a per-step column (loss_step or train/loss); fall back to loss_epoch
-        step_loss = next((n for n in (rows[0].keys() if rows else []) if n in ("train/loss", "loss_step")), None)
+        step_loss = next((n for n in (rows[0].keys() if rows else []) if n in ("train/loss", "loss_step", "loss")), None)
         epoch_loss = next((n for n in (rows[0].keys() if rows else []) if n == "loss_epoch"), None)
         loss_col = step_loss or epoch_loss
         driver_col = next((n for n in (rows[0].keys() if rows else []) if "mps_driver" in n), None)
