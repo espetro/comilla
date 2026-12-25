@@ -15,13 +15,15 @@ window cannot be verified is left out and listed, never repaired.
 
 --extend updates an existing tree in place instead of building -export, -spm and
 -autoavsr: it keeps the tree's SentencePiece model and units, so token ids stay
-comparable, and pieces the units never saw become <unk>. --exclude-batch leaves
+comparable, and pieces the units never saw become <unk>. A tree on another volume
+than OUT_PREFIX gets copies instead of hardlinks. --exclude-batch leaves
 out batches a fetch job is still writing.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import shutil
@@ -146,7 +148,12 @@ def snapshot(data: Path, snap: Path, cues: dict,
 def replace_link(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
-    os.link(src, tmp)
+    try:
+        os.link(src, tmp)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        shutil.copy2(src, tmp)  # the tree lives on another volume than the snapshot
     os.replace(tmp, dst)
 
 
