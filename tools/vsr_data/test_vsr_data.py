@@ -736,6 +736,22 @@ class SslPoolSegments(unittest.TestCase):
         self.assertEqual(out[0]["speaker_id"], "ch")
 
 
+    def test_preferred_channels_come_first(self):
+        row = {"license": "Creative Commons Attribution",
+               "transcription_language": "en", "original_language": "en"}
+        rows = [{**row, "video_id": v, "channel_id": v.upper()} for v in ("a", "b", "c")]
+        out = sp_.new_sources(rows, set(), 2, frozenset({"C"}))
+        self.assertEqual([r["video_id"] for r in out], ["c", "a"])
+
+    def test_record_keeps_other_miners_rows_and_replaces_its_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp)
+            sp_.record(pool, [{"video_id": "a", "n": 1}], {"video_id": "a"})
+            sp_.record(pool, [{"video_id": "b", "n": 2}], {"video_id": "b"})
+            reports = sp_.record(pool, [{"video_id": "a", "n": 3}], {"video_id": "a"})
+            self.assertEqual([r["n"] for r in sp_.jsonl(pool / sp_.MANIFEST)], [2, 3])
+            self.assertEqual([r["video_id"] for r in reports], ["a", "b", "a"])
+
     def test_the_labeled_manifest_refuses_pool_rows(self):
         self.assertEqual(dm.refusal({"unlabeled": True}, {}), "unlabeled SSL pool clip")
 
