@@ -185,6 +185,14 @@ _TRAIN_PY_TRAINER_OLD = (
     "        strategy=DDPStrategy(find_unused_parameters=False),\n"
 )
 
+# The logger line and the precision line it may carry are one rendered unit:
+# matching them together lets a clone move between fp32 and mixed precision
+# without a manual reset.
+_LOGGER_PRECISION_PATTERN = (
+    r"        logger=(?:WandbLogger\([^\n]*\)|False|CSVLogger\([^\n]*\)),\n"
+    r"(?:        precision=\"[^\"]*\",\n)?"
+)
+
 _MPS_METRICS_PATCH = Patch(
     "lightning.py",
     "    def on_test_epoch_start(self):\n",
@@ -203,7 +211,9 @@ _MPS_METRICS_PATCH = Patch(
     "                on_step=True,\n"
     "                on_epoch=False,\n"
     "                prog_bar=False,\n"
-    "            )\n\n"
+    "            )\n"
+    "            # Clip lengths vary, so cached buffers pile up over a long run.\n"
+    "            torch.mps.empty_cache()\n\n"
     "    def on_test_epoch_start(self):\n",
     "per-step MPS memory metrics",
 )
@@ -320,6 +330,7 @@ def build_patches(config: TrainConfig) -> list[Patch]:
             '        logger=WandbLogger(name=args.exp_name, project="auto_avsr_lipreader", group=args.group_name),\n',
             _logger_line(config),
             "logger and precision for venue",
+            pattern=_LOGGER_PRECISION_PATTERN,
         ),
         Patch(
             "train.py",
