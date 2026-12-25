@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -39,11 +41,14 @@ GOV_COLLECTIONS = {"us_congress", "usgovfilms", "usgov", "fedflix", "nasa"}
 IA_DOWNLOAD = "https://archive.org/download"
 IA_METADATA = "https://archive.org/metadata"
 USER_AGENT = "comilla-vsr-data/0.1 (provenance research; contact via repo)"
+DEFAULT_SLEEP = (0.5, 1.5)  # jittered seconds between archive.org items
 
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 VIDEO_EXT = (".ogv", ".mp4", ".mkv", ".avi")
 SUB_EXT = (".srt", ".vtt")
-ASR_MARK = re.compile(r"\.asr\.|_asr|auto-?caption", re.IGNORECASE)
+# *.auto.srt is the yt-dlp-style name for machine captions; *.en.srt on gov.* items
+# is the committee's unofficial (human) transcript and stays "subs".
+ASR_MARK = re.compile(r"\.asr\.|_asr|\.auto\.|auto-?caption", re.IGNORECASE)
 # permissive_license: CC0, public-domain marks, CC BY any version. Everything else,
 # including CC BY-SA and every NC/ND variant, fails.
 PERMISSIVE_LICENSE = re.compile(
@@ -64,17 +69,26 @@ def item_files(metadata: dict) -> list[dict]:
     return [f for f in metadata.get("files", []) if isinstance(f, dict)]
 
 
+DERIVATIVE_MARK = re.compile(r"\.asf\.|_512kb|\.ff[_.]|_small|-small", re.IGNORECASE)
+
+
 def pick_video(files: list[dict]) -> dict | None:
-    """Smallest playable file wins: section cuts only fetch a range, but a smaller
-    source means less bisection noise. .ogv first because ogg seeks cleanly over HTTP."""
+    """Main encode wins: h264 .mp4 first, then .ogv, smallest within a class.
+
+    gov.* items ship several encodes of the same hearing; .asf.* and _512kb
+    files are low-quality derivatives, and their ogv Theora track was found
+    corrupt (2 frames over a 2 h programme) while the h264 mp4 is healthy.
+    """
     videos = []
     for f in files:
         name = str(f.get("name", ""))
-        if name.lower().endswith(VIDEO_EXT) and f.get("size"):
-            videos.append((name.lower().endswith(".ogv"), int(f["size"]), f))
+        lower = name.lower()
+        if lower.endswith(VIDEO_EXT) and f.get("size") \
+                and "/" not in name and not DERIVATIVE_MARK.search(name):
+            videos.append((0 if lower.endswith(".mp4") else 1, int(f["size"]), f))
     if not videos:
         return None
-    videos.sort(key=lambda t: (not t[0], t[1]))
+    videos.sort(key=lambda t: (t[0], t[1]))
     return videos[0][2]
 
 
@@ -103,15 +117,91 @@ def fetch_text(url: str) -> str:
 
 
 def cut_section(video_url: str, start: float, end: float, out: Path) -> bool:
-    """ffmpeg range-fetches only the needed pages for ogg/mp4 over HTTP."""
+    """ffmpeg range-fetches only the needed pages for ogg/mp4 over HTTP, or cuts
+    a local file when video_url is a path. Ogg has no seek index, so HTTP cuts
+    degenerate to a from-start scan; prefer --whole-file for anything but huge
+    sources."""
     duration = max(0.5, end - start)
     done = subprocess.run(
         ["ffmpeg", "-loglevel", "error", "-y",
          "-ss", f"{start:.2f}", "-t", f"{duration:.2f}", "-i", video_url,
+         # gov.* encodes can carry a bogus 1000 fps timebase with duplicated
+         # frames; crop_video rejects fps > 240 and would decode 33x too many.
+         "-vf", "fps=25",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
          "-c:a", "aac", "-movflags", "+faststart", str(out)],
         capture_output=True, text=True, timeout=600)
     return done.returncode == 0 and out.is_file() and out.stat().st_size > 0
+
+
+def download_source(url: str, dest: Path, timeout: int = 3600,
+                   parts: int = 6) -> bool:
+    """Download url to dest. archive.org throttles each connection to a few
+    hundred KB/s but allows ~6 MB/s aggregate, so the file is split into
+    parallel HTTP range parts and concatenated. Falls back to one stream when
+    the server will not honour ranges."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    head = subprocess.run(
+        ["curl", "-sfIL", "-A", USER_AGENT, url], capture_output=True, text=True,
+        timeout=120)
+    final_url = url
+    length = 0
+    for line in head.stdout.splitlines():
+        if line.lower().startswith("location:"):
+            final_url = line.split(":", 1)[1].strip()
+        elif line.lower().startswith("content-length:"):
+            try:
+                length = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                length = 0
+    if head.returncode != 0 or not length:
+        return _download_single(final_url, dest, timeout)
+    if parts <= 1 or length < 8 * 1024 * 1024:
+        return _download_single(final_url, dest, timeout)
+    chunk = (length + parts - 1) // parts
+    part_paths = [dest.with_name(f".{dest.name}.part{i}") for i in range(parts)]
+    procs = []
+    try:
+        for index, part in enumerate(part_paths):
+            start = index * chunk
+            end = min(length, start + chunk) - 1
+            if start > end:
+                part.touch()
+                continue
+            procs.append(subprocess.Popen(
+                ["curl", "-sfL", "-A", USER_AGENT, "-r", f"{start}-{end}",
+                 "-o", str(part), final_url],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        deadline = time.monotonic() + timeout
+        for proc in procs:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or proc.wait(timeout=remaining) != 0:
+                for other in procs:
+                    other.kill()
+                return False
+        with dest.open("wb") as out:
+            for part in part_paths:
+                if not part.is_file():
+                    return False
+                with part.open("rb") as chunk_file:
+                    shutil.copyfileobj(chunk_file, out, length=1024 * 1024)
+                part.unlink()
+        return dest.stat().st_size == length
+    except (subprocess.TimeoutExpired, OSError):
+        for proc in procs:
+            proc.kill()
+        return False
+    finally:
+        for part in part_paths:
+            part.unlink(missing_ok=True)
+
+
+def _download_single(url: str, dest: Path, timeout: int) -> bool:
+    done = subprocess.run(
+        ["curl", "-fL", "-C", "-", "--retry", "3", "--retry-delay", "5",
+         "-A", USER_AGENT, "-o", str(dest), url],
+        capture_output=True, text=True, timeout=timeout)
+    return done.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
 
 
 def slug(text: str) -> str:
@@ -157,6 +247,9 @@ def fetch_item(row: dict, work: Path, args) -> dict:
         report.update(status="failed", reason=f"caption fetch/parse: {exc}"[:200])
         return report
     windows = windows_from_cues(cues, min_s=args.min_s, max_s=args.max_s)
+    # gov.* ASR captions sometimes emit one cue per minute; such a window would
+    # download minutes of video and still fail crop_video's frame cap. Drop it.
+    windows = [w for w in windows if w.end - w.start <= args.max_window_s]
     if not windows:
         report.update(status="skipped", reason="no usable caption window")
         return report
@@ -171,29 +264,55 @@ def fetch_item(row: dict, work: Path, args) -> dict:
     video_url = f"{IA_DOWNLOAD}/{ident}/{video['name']}"
     video_dir = work / "videos"
     video_dir.mkdir(parents=True, exist_ok=True)
-    for index, window in enumerate(windows[: args.windows_per_item], 1):
-        clip_id = f"{speaker}-{ident}-{index}"
-        out = video_dir / f"{clip_id}.mp4"
-        if not cut_section(video_url, window.start, window.end, out):
-            report.setdefault("failed_sections", []).append(
-                {"start": round(window.start, 2), "end": round(window.end, 2)})
-            continue
-        manifest_row = {
-            "video_path": f"videos/{out.name}",
-            "transcript": window.text,
-            "language": args.lang,
-            "speaker_id": speaker,
-            "license": meta_license,
-            "provenance_id": provenance,
-            "split": args.split,
-            "clip_id": clip_id,
-            "video_id": ident,
-            "section": [round(window.start, 2), round(window.end, 2)],
-            "caption_kind": report["caption_kind"],
-            "source_file": video["name"],
-        }
-        report["clips"] += 1
-        report.setdefault("manifest", []).append(manifest_row)
+    source_bytes = int(video.get("size") or 0)
+    whole = (args.whole_file and source_bytes
+             and source_bytes <= args.max_source_mb * 1024 * 1024)
+    local_source = None
+    if whole:
+        suffix = Path(str(video["name"])).suffix or ".bin"
+        local_source = work / "downloads" / f"{ident}{suffix}"
+        if not (local_source.is_file()
+                and local_source.stat().st_size == source_bytes):
+            if not download_source(video_url, local_source):
+                report.update(status="failed",
+                              reason="whole-file source download failed")
+                local_source = None
+        if local_source is not None:
+            report["source_download"] = "whole"
+            cut_base = str(local_source)
+        else:
+            report["source_download"] = "range"
+            cut_base = video_url
+    else:
+        report["source_download"] = "range"
+        cut_base = video_url
+    try:
+        for index, window in enumerate(windows[: args.windows_per_item], 1):
+            clip_id = f"{speaker}-{ident}-{index}"
+            out = video_dir / f"{clip_id}.mp4"
+            if not cut_section(cut_base, window.start, window.end, out):
+                report.setdefault("failed_sections", []).append(
+                    {"start": round(window.start, 2), "end": round(window.end, 2)})
+                continue
+            manifest_row = {
+                "video_path": f"videos/{out.name}",
+                "transcript": window.text,
+                "language": args.lang,
+                "speaker_id": speaker,
+                "license": meta_license,
+                "provenance_id": provenance,
+                "split": args.split,
+                "clip_id": clip_id,
+                "video_id": ident,
+                "section": [round(window.start, 2), round(window.end, 2)],
+                "caption_kind": report["caption_kind"],
+                "source_file": video["name"],
+            }
+            report["clips"] += 1
+            report.setdefault("manifest", []).append(manifest_row)
+    finally:
+        if local_source is not None:
+            local_source.unlink(missing_ok=True)
     report["status"] = "done" if report["clips"] else "failed"
     if report["status"] == "failed":
         report["reason"] = "all section downloads failed"
@@ -212,6 +331,18 @@ def load_candidates(path: Path, limit: int | None) -> list[dict]:
     return rows
 
 
+def load_report_statuses(path: Path) -> dict[str, str]:
+    """identifier -> status from an existing fetch_report.jsonl (resume support)."""
+    statuses: dict[str, str] = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                if row.get("identifier"):
+                    statuses[str(row["identifier"])] = str(row.get("status", ""))
+    return statuses
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -222,7 +353,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--windows-per-item", type=int, default=1)
     parser.add_argument("--min-s", type=float, default=5.0)
     parser.add_argument("--max-s", type=float, default=14.0)
+    parser.add_argument("--max-window-s", type=float, default=20.0,
+                        help="drop caption windows longer than this; they cannot crop")
+    parser.add_argument("--whole-file", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="download the whole source video and cut sections locally "
+                             "(default); HTTP range cuts degenerate to a from-start "
+                             "scan on ogg and crawl on mp4")
+    parser.add_argument("--max-source-mb", type=float, default=1536.0,
+                        help="whole-file downloads above this many MiB fall back to "
+                             "per-section HTTP range cuts")
     parser.add_argument("--split", default="train", choices=["train", "val", "test"])
+    parser.add_argument("--sleep", type=float, nargs=2, default=list(DEFAULT_SLEEP),
+                        metavar=("MIN", "MAX"), help="jittered sleep range between items")
+    parser.add_argument("--resume", action="store_true",
+                        help="continue an interrupted run: skip identifiers already in "
+                             "WORK_DIR/fetch_report.jsonl and append to its outputs")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="with --resume, reprocess items whose last status was failed")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate rows and report what would be fetched; no network")
     args = parser.parse_args(argv)
@@ -230,23 +378,44 @@ def main(argv: list[str] | None = None) -> int:
     rows = load_candidates(args.candidates, None)
     if not rows:
         raise SystemExit("no candidate rows")
+    work = args.work
+    manifest_path = work / "manifest.jsonl"
+    report_path = work / "fetch_report.jsonl"
+    has_output = manifest_path.exists() or report_path.exists()
+    if has_output and not args.resume:
+        raise SystemExit(f"{work} already has fetch output; pick a fresh work dir or pass --resume")
     if args.dry_run:
+        done = load_report_statuses(report_path) if args.resume else {}
+        skip = {i for i, st in done.items()
+                if st in ("done", "skipped") or (st == "failed" and not args.retry_failed)}
         for row in rows[: args.max_items]:
-            print(json.dumps({"identifier": row.get("identifier"),
+            ident = str(row.get("identifier", ""))
+            if ident in skip:
+                continue
+            print(json.dumps({"identifier": ident, "resumed": ident in done,
                               "licenseurl_ok": permissive_license(str(row.get("licenseurl", "")))}))
         return 0
     if not shutil.which("ffmpeg"):
         raise SystemExit("ffmpeg not on PATH")
-    work = args.work
-    manifest_path = work / "manifest.jsonl"
-    report_path = work / "fetch_report.jsonl"
-    if (manifest_path.exists() or report_path.exists()) and any(work.iterdir()):
-        raise SystemExit(f"{work} already has fetch output; pick a fresh work dir")
+    done = load_report_statuses(report_path) if args.resume else {}
+    skip = {i for i, st in done.items()
+            if st in ("done", "skipped") or (st == "failed" and not args.retry_failed)}
+    pending = [r for r in rows
+               if str(r.get("identifier", "")) not in skip][: args.max_items]
+    if not pending:
+        print("nothing to fetch: every candidate already has a report row", file=sys.stderr)
+        return 0
     work.mkdir(parents=True, exist_ok=True)
+    rng = random.Random()
     new_rows = 0
+    # Reports and manifest rows are appended per item so an interrupted or
+    # killed run loses at most the in-flight item; --resume picks up from
+    # fetch_report.jsonl.
     with report_path.open("a", encoding="utf-8") as report_file, \
             manifest_path.open("a", encoding="utf-8") as manifest_file:
-        for row in rows[: args.max_items]:
+        for row in pending:
+            if args.sleep[1] > 0:
+                time.sleep(rng.uniform(*args.sleep))
             report = fetch_item(row, work, args)
             manifest_rows = report.pop("manifest", [])
             report_file.write(json.dumps(report, ensure_ascii=False) + "\n")
@@ -258,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({k: report[k] for k in ("identifier", "status", "clips")
                               if k in report}), file=sys.stderr)
     total = sum(1 for _ in manifest_path.open(encoding="utf-8"))
-    print(f"{new_rows} new manifest rows ({total} total), {min(len(rows), args.max_items)} items -> {work}")
+    print(f"{new_rows} new manifest rows ({total} total), {len(pending)} items -> {work}")
     return 0 if total else 1
 
 

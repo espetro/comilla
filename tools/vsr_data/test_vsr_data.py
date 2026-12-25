@@ -29,6 +29,7 @@ import sentencepiece
 sys.path.insert(0, str(Path(__file__).parent))
 import asr_validate as av
 import archive_fetch as af
+import archive_wave as aw
 import backfill_audio as ba
 import bulk_wave as bw
 import candidate_filter as cf
@@ -506,11 +507,19 @@ second cue continues the sentence
                          [(1.0, 3.5, "first line of the hearing"),
                           (4.0, 8.0, "second cue continues the sentence")])
 
-    def test_pick_video_prefers_ogv_then_smallest(self):
-        files = [{"name": "a.mp4", "size": "900000000"},
+    def test_pick_video_prefers_main_mp4_over_derivatives(self):
+        files = [{"name": "a.asf.mp4", "size": "90000000"},
+                 {"name": "a_512kb.mp4", "size": "50000000"},
+                 {"name": "a.mp4", "size": "800000000"},
                  {"name": "a.ogv", "size": "130000000"},
+                 {"name": "dir/a.mp4", "size": "10"},
                  {"name": "a_files.xml", "size": "10"}]
-        self.assertEqual(af.pick_video(files)["name"], "a.ogv")
+        self.assertEqual(af.pick_video(files)["name"], "a.mp4")
+        # no mp4 -> smallest remaining video
+        self.assertEqual(af.pick_video([files[3], files[4].copy(),
+                                        {"name": "b.mkv", "size": "700000000"}])["name"], "a.ogv")
+        self.assertEqual(af.pick_video([files[3], {"name": "b.mkv", "size": "700"}])["name"],
+                         "b.mkv")
         self.assertEqual(af.pick_video([{"name": "b.mp4", "size": "500"},
                                         {"name": "c.mp4", "size": "900"}])["name"], "b.mp4")
         self.assertIsNone(af.pick_video([{"name": "a.txt", "size": "1"}]))
@@ -525,7 +534,43 @@ second cue continues the sentence
 
     def test_caption_kind_marks_asr(self):
         self.assertEqual(af.caption_kind("gov.house.x.asr.srt"), "auto")
+        self.assertEqual(af.caption_kind("gov.house.x.auto.srt"), "auto")
         self.assertEqual(af.caption_kind("gov.house.x.en.srt"), "subs")
+
+    def test_pick_subtitle_treats_dot_auto_as_machine(self):
+        files = [{"name": "x.auto.srt", "size": "100"},
+                 {"name": "x.en.srt", "size": "300"}]
+        self.assertEqual(af.pick_subtitle(files)["name"], "x.en.srt")
+        self.assertEqual(af.caption_kind(af.pick_subtitle(files)["name"]), "subs")
+
+    def test_load_report_statuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fetch_report.jsonl"
+            path.write_text(
+                '{"identifier": "a", "status": "done"}\n'
+                '{"identifier": "b", "status": "failed"}\n'
+                '{"identifier": "c", "status": "skipped"}\n', encoding="utf-8")
+            self.assertEqual(af.load_report_statuses(path),
+                             {"a": "done", "b": "failed", "c": "skipped"})
+            self.assertEqual(af.load_report_statuses(Path(tmp) / "none.jsonl"), {})
+
+
+class ArchiveWave(unittest.TestCase):
+    def test_staging_register_promotes_only_the_gov_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = aw.staging_register(Path(tmp))
+            statuses = cv.corpus_statuses(out)
+            self.assertTrue(cv.is_accepted(statuses[aw.GOV_ROW]))
+            self.assertIn("staging", statuses[aw.GOV_ROW])
+            self.assertEqual(statuses["Internet Archive permissive uploads"], "candidate")
+            self.assertEqual(cv.corpus_statuses(cv.REGISTER)[aw.GOV_ROW], "candidate")
+
+    def test_staging_register_is_stable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            first = aw.staging_register(work)
+            second = aw.staging_register(work)
+            self.assertEqual(first, second)
 
 
 class CandidateFilter(unittest.TestCase):

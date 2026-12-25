@@ -23,6 +23,7 @@ import argparse
 import json
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -125,9 +126,19 @@ def extract_wav(video: Path, wav: Path) -> bool:
 
 
 def refetch(row: dict, dest: Path, args, rng: random.Random) -> Path | None:
-    """The same yt-dlp section request the fetcher made."""
+    """The same section request the fetcher made: yt-dlp for YouTube rows,
+    an archive.org HTTP range cut for rows carrying source_file."""
     section, vid = row.get("section"), str(row.get("video_id", ""))
     if not section or not yf.SAFE_ID.fullmatch(vid):
+        return None
+    if row.get("source_file"):
+        import archive_fetch as af  # noqa: PLC0415
+        dest.mkdir(parents=True, exist_ok=True)
+        out = dest / f"{row['clip_id']}.mp4"
+        url = f"{af.IA_DOWNLOAD}/{vid}/{row['source_file']}"
+        if af.cut_section(url, section[0], section[1], out):
+            return out
+        out.unlink(missing_ok=True)
         return None
     yf.sleep_between(rng, args.sleep)
     try:
@@ -169,11 +180,21 @@ def process(chunk: list[tuple[Path, dict]], args, scratch: Path, rng: random.Ran
     for clip_dir, row in chunk:
         clip_id = row["clip_id"]
         video = clip_dir / row["video_path"]
+        if not video.is_file() and row.get("crop_path"):
+            # archive_wave crops keep video_path pointing at the work dir;
+            # the clip that shipped is crop_path inside the data dir.
+            video = clip_dir / row["crop_path"]
         fetched = None
         if not video.is_file() and args.refetch:
             video = fetched = refetch(row, scratch / "media", args, rng)
         wav = scratch / f"{clip_id}.wav"
-        if video and video.is_file() and extract_wav(video, wav):
+        # crop_video.py writes audio as a sibling .wav next to a video-only mp4;
+        # use it directly instead of re-extracting (and never delete the source).
+        sibling = video.with_suffix(".wav") if video and video.is_file() else None
+        if sibling is not None and sibling.is_file():
+            shutil.copyfile(sibling, wav)
+            wavs[clip_id] = wav
+        elif video and video.is_file() and extract_wav(video, wav):
             wavs[clip_id] = wav
         if fetched:
             fetched.unlink(missing_ok=True)
