@@ -6,7 +6,7 @@
 
     uv run tools/vsr_data/ssl_pool.py sources DATA_ROOT BULK_DIR sources.jsonl
     uv run tools/vsr_data/ssl_pool.py candidates ranked.jsonl BULK_DIR new.jsonl
-    uv run tools/vsr_data/ssl_pool.py mine sources.jsonl POOL_DIR
+    uv run tools/vsr_data/ssl_pool.py mine sources.jsonl [POOL_DIR] [--shard 0/3]
 
 A video is cut wherever one large enough face is continuously on screen, probed at a
 fixed interval, at most 16 s per segment. Segments go through crop_video.py's 96x96 crop
@@ -17,6 +17,8 @@ in pool_manifest.jsonl, a name the labeled tools never read. Contract: README.md
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import math
 import random
@@ -34,6 +36,8 @@ import youtube_fetch as yf  # noqa: E402
 from bulk_wave import free_gib, jsonl  # noqa: E402
 from register import REGISTER, corpus_statuses, dataset_name, is_accepted  # noqa: E402
 
+# Internal disk: the pool is kept data and outgrows the external volume.
+DEFAULT_POOL = Path.home() / "comilla-datasets" / "comilla-ssl-pool"
 MANIFEST = "pool_manifest.jsonl"
 REPORT = "videos.jsonl"
 PROBE_S = 0.5
@@ -148,14 +152,17 @@ def cut_segment(source: Path, target: Path, start: float, end: float) -> None:
                     "-crf", "12", "-c:a", "pcm_s16le", str(target)], check=True)
 
 
-def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: float = 0.9) -> tuple[list[dict], dict]:
+def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: float = 0.9,
+               work: Path | None = None) -> tuple[list[dict], dict]:
     """Segments one full video into the pool. Returns (manifest rows, report)."""
     dataset = dataset_name(row["provenance_id"])
     folder = pool / dataset / f"{dataset}_ssl_video"
     spans = segments(probe_video(source, landmarks))
     rows, kept, rejected = [], [], {}
     pool.mkdir(parents=True, exist_ok=True)
-    temp = pool / f".segment-{row['video_id']}.mkv"
+    scratch = work or pool
+    scratch.mkdir(parents=True, exist_ok=True)
+    temp = scratch / f".segment-{row['video_id']}.mkv"
     try:
         for index, (start, end) in enumerate(spans, 1):
             clip_id = f"{row['speaker_id']}-{row['video_id']}-ssl{index:04d}"
@@ -231,20 +238,45 @@ def download(video_id: str, work: Path) -> Path | None:
     return matches[0]
 
 
+@contextlib.contextmanager
+def locked(pool: Path):
+    """Exclusive hold on the pool's manifest and report, shared by all miners."""
+    with (pool / ".lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def record(pool: Path, new: list[dict], report: dict) -> list[dict]:
+    """Writes one video's rows and report, keeping what other miners wrote meanwhile.
+    Rows of the same video are replaced. Returns all reports."""
+    with locked(pool):
+        rows = [r for r in jsonl(pool / MANIFEST) if r["video_id"] != report["video_id"]]
+        cv.atomic_jsonl(pool / MANIFEST, rows + new)
+        reports = jsonl(pool / REPORT) + [report]
+        cv.atomic_jsonl(pool / REPORT, reports)
+    return reports
+
+
+def shard(text: str) -> tuple[int, int]:
+    index, _, count = text.partition("/")
+    if not (index.isdigit() and count.isdigit() and int(index) < int(count)):
+        raise argparse.ArgumentTypeError("expected I/N with 0 <= I < N")
+    return int(index), int(count)
+
+
 def mine(args: argparse.Namespace) -> int:
     pool = args.pool.resolve()
     pool.mkdir(parents=True, exist_ok=True)
-    work = pool / "downloads"
+    work = (args.work or pool / "downloads").resolve()
     statuses = corpus_statuses(args.register)
     landmarks = cv.Landmarks(cv.model_path(args.model_cache))
-    rows = jsonl(pool / MANIFEST)
-    reports = jsonl(pool / REPORT)
+    with locked(pool):
+        reports = jsonl(pool / REPORT)
     seen = {r["video_id"] for r in reports if r["status"] == "done"}
-    # An interrupted video has rows but no report; redo it from scratch.
-    rows = [r for r in rows if r["video_id"] in seen]
+    index, count = args.shard
     failures, attempted = 0, 0
     deadline = time.monotonic() + args.max_minutes * 60
-    for row in jsonl(args.sources):
+    for row in jsonl(args.sources)[index::count]:
         if attempted >= args.max_videos or time.monotonic() > deadline:
             break
         reason = usable(row, statuses)
@@ -267,7 +299,7 @@ def mine(args: argparse.Namespace) -> int:
         new = []
         try:
             if source is not None and source.is_file():
-                new, report = mine_video(row, source, pool, landmarks)
+                new, report = mine_video(row, source, pool, landmarks, work=work)
         except (cv.Skip, subprocess.CalledProcessError) as error:
             report["reason"] = str(error)[:200]
         finally:
@@ -276,10 +308,7 @@ def mine(args: argparse.Namespace) -> int:
                     if partial.name.startswith(f"{row['video_id']}."):
                         partial.unlink()
         failures = failures + 1 if source is None else 0
-        rows += new
-        cv.atomic_jsonl(pool / MANIFEST, rows)
-        reports.append(report)
-        cv.atomic_jsonl(pool / REPORT, reports)
+        reports = record(pool, new, report)
         print(json.dumps(report), file=sys.stderr, flush=True)
         if failures >= 5:
             print("5 downloads failed in a row (rate limit?); stopping", file=sys.stderr)
@@ -325,10 +354,16 @@ def sources(args: argparse.Namespace) -> int:
     return 0 if rows else 1
 
 
-def new_sources(candidates: list[dict], used: set[str], limit: int) -> list[dict]:
-    """Source rows for CC, English candidates that no fetch run has touched."""
+def speaker_of(row: dict) -> str:
+    return yf.slug(row.get("channel_id") or row.get("channel") or str(row.get("video_id", "")))
+
+
+def new_sources(candidates: list[dict], used: set[str], limit: int,
+                prefer: frozenset[str] = frozenset()) -> list[dict]:
+    """Source rows for CC, English candidates that no fetch run has touched. Channels in
+    `prefer` come first, otherwise the given order holds."""
     rows = []
-    for row in candidates:
+    for row in sorted(candidates, key=lambda r: speaker_of(r) not in prefer):
         video = str(row.get("video_id", ""))
         if len(rows) >= limit:
             break
@@ -337,14 +372,16 @@ def new_sources(candidates: list[dict], used: set[str], limit: int) -> list[dict
             continue
         used.add(video)
         rows.append({"video_id": video,
-                     "speaker_id": yf.slug(row.get("channel_id") or row.get("channel") or video),
+                     "speaker_id": speaker_of(row),
                      "license": row["license"], "provenance_id": yf.PROVENANCE_ID, "labeled": []})
     return rows
 
 
 def candidates(args: argparse.Namespace) -> int:
     used = {r["video_id"] for report in args.bulk.glob("*/fetch_report.jsonl") for r in jsonl(report)}
-    rows = new_sources(jsonl(args.candidates), used, args.limit)
+    used |= {r["video_id"] for r in jsonl(args.pool / REPORT)}
+    prefer = frozenset(r["speaker_id"] for r in jsonl(args.pool / MANIFEST))
+    rows = new_sources(jsonl(args.candidates), used, args.limit, prefer)
     cv.atomic_jsonl(args.out, rows)
     print(f"{len(rows)} new candidates -> {args.out}")
     return 0 if rows else 1
@@ -365,10 +402,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("bulk", type=Path, help="fetch work dirs whose videos are excluded")
     p.add_argument("out", type=Path)
     p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--pool", type=Path, default=DEFAULT_POOL,
+                   help="skip its videos and put channels that yielded clips first")
     p.set_defaults(run=candidates)
     p = commands.add_parser("mine", help="segment videos into the unlabeled pool")
     p.add_argument("sources", type=Path, help="JSONL; rows with video_path are not downloaded")
-    p.add_argument("pool", type=Path)
+    p.add_argument("pool", type=Path, nargs="?", default=DEFAULT_POOL)
+    p.add_argument("--work", type=Path,
+                   help="downloads and temporary sections; default POOL_DIR/downloads")
+    p.add_argument("--shard", type=shard, default=(0, 1),
+                   help="I/N: mine every N-th source from I, so N miners can share a pool")
     p.add_argument("--max-videos", type=int, default=10)
     p.add_argument("--max-minutes", type=float, default=60.0, help="start no video after this")
     p.add_argument("--min-free-gib", type=float, default=5.0)
