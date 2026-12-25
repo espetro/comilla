@@ -231,6 +231,9 @@ class SSLModule(LightningModule):
         if torch.backends.mps.is_available():
             self.log("mps_driver_gb", torch.mps.driver_allocated_memory() / 2**30,
                      on_step=True, on_epoch=False)
+            # Clip lengths vary, so cached buffers pile up until the GPU runs
+            # out of memory (seen at step 175 on a 24 GB M4).
+            torch.mps.empty_cache()
         # End-to-end step time, data loading included. The first step of an
         # epoch has no predecessor and is not logged.
         now = time.perf_counter()
