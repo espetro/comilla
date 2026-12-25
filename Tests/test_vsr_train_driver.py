@@ -204,6 +204,24 @@ class DriverPatchTests(unittest.TestCase):
             ast.parse(text)
             self.assertNotIn("precision=", text)
 
+    def test_precision_reapplies_without_resetting_the_clone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fork = _write_fork(Path(tmp))
+            config = _mps_config(Path(tmp))
+            driver.apply_patches(fork, config)
+            config.precision = "16-mixed"
+            driver.apply_patches(fork, config)
+            text = (fork / "train.py").read_text()
+            ast.parse(text)
+            self.assertIn('precision="16-mixed"', text)
+            self.assertNotIn('precision="bf16-mixed"', text)
+            self.assertEqual(text.count("precision="), 1)
+            config.precision = None
+            driver.apply_patches(fork, config)
+            text = (fork / "train.py").read_text()
+            ast.parse(text)
+            self.assertNotIn("precision=", text)
+
     def test_patches_fail_loudly_on_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             fork = _write_fork(Path(tmp))

@@ -65,6 +65,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--exp-dir", type=Path, default=DEFAULT_EXP)
     parser.add_argument("--python", type=Path, default=DEFAULT_PYTHON)
     parser.add_argument("--exp-name", default=None)
+    parser.add_argument("--objective", choices=["supervised", "ssl-raven"], default="supervised")
+    parser.add_argument("--precision", choices=["bf16-mixed", "16-mixed", "fp32"], default="bf16-mixed")
+    parser.add_argument("--ssl-encoder-blocks", type=int, default=12)
+    parser.add_argument("--ssl-target-norm", choices=["instance", "none"], default="instance")
+    parser.add_argument("--ssl-accumulate", type=int, default=1)
     parser.add_argument("--max-epochs", type=int, default=1)
     parser.add_argument("--warmup-epochs", type=int, default=0)
     parser.add_argument("--max-frames", type=int, default=400)
@@ -80,6 +85,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--limit-train-batches", type=int, default=None)
     parser.add_argument("--limit-val-batches", type=int, default=None)
+    parser.add_argument("--max-time-minutes", type=int, default=None)
     parser.add_argument(
         "--qat-fraction",
         type=float,
@@ -134,6 +140,11 @@ def probe_train(args: argparse.Namespace, qat: bool) -> dict:
         "--train-num-buckets", str(args.train_num_buckets),
         "--lr", str(args.lr),
         "--save-top-k", str(args.save_top_k),
+        "--objective", args.objective,
+        "--precision", args.precision,
+        "--ssl-encoder-blocks", str(args.ssl_encoder_blocks),
+        "--ssl-target-norm", args.ssl_target_norm,
+        "--ssl-accumulate", str(args.ssl_accumulate),
     ]
     if not args.save_last:
         argv.append("--no-save-last")
@@ -146,6 +157,8 @@ def probe_train(args: argparse.Namespace, qat: bool) -> dict:
         argv += ["--limit-train-batches", str(args.limit_train_batches)]
     if args.limit_val_batches is not None:
         argv += ["--limit-val-batches", str(args.limit_val_batches)]
+    if args.max_time_minutes is not None:
+        argv += ["--max-time-minutes", str(args.max_time_minutes)]
 
     t0 = time.time()
     proc = subprocess.run(
