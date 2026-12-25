@@ -55,6 +55,10 @@ class TrainConfig:
     train_num_buckets: int = 8
     limit_train_batches: int | None = None  # smoke runs only; None = full epoch
     limit_val_batches: int | None = None
+    # Wall-clock cap; Lightning stops cleanly, so on_train_end still runs.
+    max_time_minutes: int | None = None
+    # Encoder-only init (frontend, proj_encoder, encoder), e.g. ssl_encoder.pth.
+    pretrained_encoder_path: Path | None = None
     exp_name: str = "vsr-pilot"
     exp_dir: Path = Path("exp")
     root_dir: Path = Path(".")
@@ -146,6 +150,8 @@ def _trainer_block(config: TrainConfig) -> str:
         block += f"        limit_train_batches={config.limit_train_batches},\n"
     if config.limit_val_batches is not None:
         block += f"        limit_val_batches={config.limit_val_batches},\n"
+    if config.max_time_minutes is not None:
+        block += f'        max_time={{"minutes": {config.max_time_minutes}}},\n'
     return block
 
 
@@ -156,7 +162,7 @@ _TRAINER_BLOCK_PATTERN = (
     r"        devices=[^\n]*,\n"
     r'        accelerator="[^"]*",\n'
     r"        strategy=[^\n]*,\n"
-    r"(?:        (?:log_every_n_steps|limit_train_batches|limit_val_batches)=[^\n]*,\n)*"
+    r"(?:        (?:log_every_n_steps|limit_train_batches|limit_val_batches|max_time)=[^\n]*,\n)*"
 )
 
 _TRAIN_PY_TRAINER_OLD = (
@@ -455,7 +461,7 @@ def build_argv(config: TrainConfig, python: str) -> list[str]:
     """``train.py`` CLI args; argv[1] is ``train.py`` and argv[2:] are the flags."""
     val_file = config.val_file or config.train_file
     test_file = config.test_file or val_file
-    return [
+    argv = [
         python,
         "train.py",
         "--exp-dir",
@@ -487,6 +493,9 @@ def build_argv(config: TrainConfig, python: str) -> list[str]:
         "--lr",
         str(config.lr),
     ]
+    if config.pretrained_encoder_path is not None:
+        argv += ["--pretrained-model-path", str(config.pretrained_encoder_path), "--transfer-encoder"]
+    return argv
 
 
 def smoke_config(config: TrainConfig, train_batches: int = 4, val_batches: int = 2) -> TrainConfig:

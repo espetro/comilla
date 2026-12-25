@@ -55,7 +55,7 @@ One risk is specific to A. RAVEn found that normalisation before the MLP matters
 | Teachers, predictors, masking, cosine losses, EMA, unlabeled datamodule | `ops/vsr_train/ssl_raven.py` (new) |
 | Video and audio pairs from harvested sections | `ops/vsr_train/ssl_prepare.py` (new) |
 
-Pretraining writes `ssl_encoder.pth` with `frontend.`, `proj_encoder.` and `encoder.` keys. Supervised fine-tuning loads it with `--pretrained-model-path ssl_encoder.pth --transfer-encoder`, and export afterwards is the same as today. I loaded the spike's file into a fresh `E2E` model with those key rules and all keys matched. The driver does not yet pass those two flags; that is the first change the fine-tune step needs.
+Pretraining writes `ssl_encoder.pth` with `frontend.`, `proj_encoder.` and `encoder.` keys. Supervised fine-tuning loads it with `--pretrained-model-path ssl_encoder.pth --transfer-encoder`, and export afterwards is the same as today. I loaded the spike's file into a fresh `E2E` model with those key rules and all keys matched. The driver passes those two flags when `pretrained_encoder_path` is set.
 
 Choices in the spike that differ from the paper or that the paper leaves open:
 
@@ -99,6 +99,25 @@ The T4 number is not measured for this task. Our supervised smoke runs logged ab
 T4 memory is also untested. The MPS peak of 15.6 GB includes allocator cache, but a T4 has less than 16 GB, so `max_frames` may need to come down.
 
 At 10 GPU hours a week, 30 epochs on 50 h is about 8 weeks. The scaling plan's 15-100 T4-hours for 30-50 epochs is too low for this encoder.
+
+## Calibration run on dataset v4
+
+Run on 2026-12-25 on the M4 (24 GB), under `mps:gpu`, with the spike's settings (bf16, 12 blocks, one clip per step, `max_frames` 400, lr 2e-4, one warmup epoch of a five epoch cosine schedule). The data was all 460 clips of dataset v4 (137,725 frames, 1.53 h). A 125 minute cap stopped it after 4 epochs and 8 steps, 1,844 steps in total. This is a mechanics and throughput run. It says nothing about recognition quality.
+
+| Epoch | Frames/s | Clips/s | Seconds | Loss at end | `teacher_spread` at end |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 85.5 | 0.286 | 1,606 | -2.59 | 0.018 |
+| 1 | 75.2 | 0.251 | 1,827 | -2.84 | 0.013 |
+| 2 | 74.6 | 0.249 | 1,843 | -2.90 | 0.013 |
+| 3 | 73.1 | 0.244 | 1,879 | -2.92 | 0.013 |
+
+Loss values are means over the last 20 steps of each epoch. Seconds are summed step times, so they include data loading but not the checkpoint write at the end of each epoch. No logged value was non-finite. Peak MPS driver memory was 19.2 GB and peak process footprint 19.7 GB, with 11 to 12 GB of swap in use on the machine. A Lightning checkpoint is 6.0 GB and `ssl_encoder.pth` is 728 MB.
+
+The sustained rate is about 75 frames/s, not the 118 the spike measured over 80 s. At that rate one epoch takes about 17 h on 50 h of video and 33 h on 100 h. Keeping the table's assumed T4 to M4 ratio gives roughly 290 to 340 frames/s on a T4 instead of 450, so 30 epochs on 50 h is about 110 to 130 T4-hours instead of 83, and the 20 epoch pilot on 10 h is about 15 to 17. The T4 rate is still not measured.
+
+`teacher_spread` fell from 0.027 to 0.013 in the first two epochs and then stayed there. It did not reach 0, but 0.013 is about a third of the value for evenly spread targets. As a rough bound, a predictor that always outputs the mean target would score about -2.8 at this spread, and the run reached -2.92. Most of the fall in the loss is therefore explained by the targets becoming alike, and the pilot should treat this as a partial collapse risk. Candidate causes are batch statistics from a single clip and the missing BatchNorm before the predictors' targets noted above. Neither was tested.
+
+The handoff works with the trained file. `check_handoff.py` found all 604 encoder tensors present, equal after loading into the fine-tuning model, finite, and different from a fresh initialisation. A 36 step supervised run started from it with `train_local.py --pretrained-encoder` on the labeled v4 split, with finite losses. It was too short to show any trend.
 
 ## Smallest pilot that gives a signal
 
