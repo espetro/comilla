@@ -108,7 +108,10 @@ def fetch_text(url: str) -> str:
 
 
 def cut_section(video_url: str, start: float, end: float, out: Path) -> bool:
-    """ffmpeg range-fetches only the needed pages for ogg/mp4 over HTTP."""
+    """ffmpeg range-fetches only the needed pages for ogg/mp4 over HTTP, or cuts
+    a local file when video_url is a path. Ogg has no seek index, so HTTP cuts
+    degenerate to a from-start scan; prefer --whole-file for anything but huge
+    sources."""
     duration = max(0.5, end - start)
     done = subprocess.run(
         ["ffmpeg", "-loglevel", "error", "-y",
@@ -117,6 +120,16 @@ def cut_section(video_url: str, start: float, end: float, out: Path) -> bool:
          "-c:a", "aac", "-movflags", "+faststart", str(out)],
         capture_output=True, text=True, timeout=600)
     return done.returncode == 0 and out.is_file() and out.stat().st_size > 0
+
+
+def download_source(url: str, dest: Path, timeout: int = 3600) -> bool:
+    """curl -L -C - so an interrupted item resumes its partial download."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    done = subprocess.run(
+        ["curl", "-fL", "-C", "-", "--retry", "3", "--retry-delay", "5",
+         "-A", USER_AGENT, "-o", str(dest), url],
+        capture_output=True, text=True, timeout=timeout)
+    return done.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
 
 
 def slug(text: str) -> str:
@@ -179,29 +192,55 @@ def fetch_item(row: dict, work: Path, args) -> dict:
     video_url = f"{IA_DOWNLOAD}/{ident}/{video['name']}"
     video_dir = work / "videos"
     video_dir.mkdir(parents=True, exist_ok=True)
-    for index, window in enumerate(windows[: args.windows_per_item], 1):
-        clip_id = f"{speaker}-{ident}-{index}"
-        out = video_dir / f"{clip_id}.mp4"
-        if not cut_section(video_url, window.start, window.end, out):
-            report.setdefault("failed_sections", []).append(
-                {"start": round(window.start, 2), "end": round(window.end, 2)})
-            continue
-        manifest_row = {
-            "video_path": f"videos/{out.name}",
-            "transcript": window.text,
-            "language": args.lang,
-            "speaker_id": speaker,
-            "license": meta_license,
-            "provenance_id": provenance,
-            "split": args.split,
-            "clip_id": clip_id,
-            "video_id": ident,
-            "section": [round(window.start, 2), round(window.end, 2)],
-            "caption_kind": report["caption_kind"],
-            "source_file": video["name"],
-        }
-        report["clips"] += 1
-        report.setdefault("manifest", []).append(manifest_row)
+    source_bytes = int(video.get("size") or 0)
+    whole = (args.whole_file and source_bytes
+             and source_bytes <= args.max_source_mb * 1024 * 1024)
+    local_source = None
+    if whole:
+        suffix = Path(str(video["name"])).suffix or ".bin"
+        local_source = work / "downloads" / f"{ident}{suffix}"
+        if not (local_source.is_file()
+                and local_source.stat().st_size == source_bytes):
+            if not download_source(video_url, local_source):
+                report.update(status="failed",
+                              reason="whole-file source download failed")
+                local_source = None
+        if local_source is not None:
+            report["source_download"] = "whole"
+            cut_base = str(local_source)
+        else:
+            report["source_download"] = "range"
+            cut_base = video_url
+    else:
+        report["source_download"] = "range"
+        cut_base = video_url
+    try:
+        for index, window in enumerate(windows[: args.windows_per_item], 1):
+            clip_id = f"{speaker}-{ident}-{index}"
+            out = video_dir / f"{clip_id}.mp4"
+            if not cut_section(cut_base, window.start, window.end, out):
+                report.setdefault("failed_sections", []).append(
+                    {"start": round(window.start, 2), "end": round(window.end, 2)})
+                continue
+            manifest_row = {
+                "video_path": f"videos/{out.name}",
+                "transcript": window.text,
+                "language": args.lang,
+                "speaker_id": speaker,
+                "license": meta_license,
+                "provenance_id": provenance,
+                "split": args.split,
+                "clip_id": clip_id,
+                "video_id": ident,
+                "section": [round(window.start, 2), round(window.end, 2)],
+                "caption_kind": report["caption_kind"],
+                "source_file": video["name"],
+            }
+            report["clips"] += 1
+            report.setdefault("manifest", []).append(manifest_row)
+    finally:
+        if local_source is not None:
+            local_source.unlink(missing_ok=True)
     report["status"] = "done" if report["clips"] else "failed"
     if report["status"] == "failed":
         report["reason"] = "all section downloads failed"
@@ -244,6 +283,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-s", type=float, default=14.0)
     parser.add_argument("--max-window-s", type=float, default=20.0,
                         help="drop caption windows longer than this; they cannot crop")
+    parser.add_argument("--whole-file", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="download the whole source video and cut sections locally "
+                             "(default); HTTP range cuts degenerate to a from-start "
+                             "scan on ogg and crawl on mp4")
+    parser.add_argument("--max-source-mb", type=float, default=1536.0,
+                        help="whole-file downloads above this many MiB fall back to "
+                             "per-section HTTP range cuts")
     parser.add_argument("--split", default="train", choices=["train", "val", "test"])
     parser.add_argument("--sleep", type=float, nargs=2, default=list(DEFAULT_SLEEP),
                         metavar=("MIN", "MAX"), help="jittered sleep range between items")
