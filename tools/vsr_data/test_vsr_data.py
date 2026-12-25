@@ -734,6 +734,10 @@ class SslPoolSegments(unittest.TestCase):
         self.assertEqual(out[0]["speaker_id"], "ch")
 
 
+    def test_the_labeled_manifest_refuses_pool_rows(self):
+        self.assertEqual(dm.refusal({"unlabeled": True}, {}), "unlabeled SSL pool clip")
+
+
 class SslPoolMine(unittest.TestCase):
     """A local video goes through the real crop chain; the face model is faked."""
 
