@@ -517,7 +517,7 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
 /// Replaces everything in the editor by typing, as the user would.
 fn retype(text: &str, cx: &mut VisualTestContext) {
     click("review-editor", cx);
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes("secondary-a");
     cx.simulate_input(text);
     redraw(cx);
 }
