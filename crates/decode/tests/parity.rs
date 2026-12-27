@@ -29,6 +29,8 @@ fn beamref() -> Option<&'static Path> {
         let status = match Command::new("clang++")
             .arg("-std=c++20")
             .arg("-O2")
+            // The Windows runner's MSVC STL asks for a newer Clang than the runner ships.
+            .args(cfg!(windows).then_some("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"))
             .arg("-I")
             .arg(&engine)
             .arg(&src)
