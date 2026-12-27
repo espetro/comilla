@@ -114,7 +114,7 @@ pub fn windows() -> CapturedInserter<comilla_insert::WindowsInserter> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_frontmost() -> Option<(i32, Option<String>)> {
+fn windows_frontmost() -> Option<FrontmostApp> {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
     let mut pid = 0u32;
