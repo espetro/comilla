@@ -3,7 +3,7 @@
 Measures the offset between the two landmark paths that feed the same crop
 geometry: Apple Vision on device (`Sources/Comilla/MouthTracker.swift`) and the
 MediaPipe Face Landmarker ONNX path in `crates/capture` (roadmap M2.3, issue
-#10). Training crops (`tools/vsr_data`) use MediaPipe landmarks; device crops
+#10). Training crops (`tools/vsr_data` in [comilla-vsr](https://github.com/espetro/comilla-vsr)) use MediaPipe landmarks; device crops
 use Vision. This study sizes that difference before the first real training
 run, as `docs/decisions.md` (2026-12-22 crops entry) requires.
 
@@ -23,6 +23,8 @@ swiftc -O tools/offset-study/vision/main.swift Sources/Comilla/MouthTracker.swif
 
 # analysis
 uv run tools/offset-study/analyze.py out/mediapipe out/vision
+# crop_diff.py imports the training crop geometry from a comilla-vsr checkout
+# (../comilla-vsr by default, or COMILLA_VSR_DIR)
 uv run tools/offset-study/crop_diff.py clip.mp4 out/mediapipe out/vision
 ```
 

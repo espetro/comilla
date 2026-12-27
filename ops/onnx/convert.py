@@ -13,7 +13,7 @@ The published SafeTensors file names its tensors after the serving wrapper ("vsr
 the upstream network names them after its own modules ("encoder.frontend.…"). Same tensors,
 different names: this step renames them and nothing else.
 
-A Lightning checkpoint from ``ops/vsr_train`` is already in the upstream layout, nested one
+A Lightning checkpoint from ``ops/vsr_train`` (comilla-vsr repo) is already in the upstream layout, nested one
 level deeper under ``state_dict["model.*"]``. The QAT wrappers reuse the original parameters,
 so the same keys survive a quantized run: pass the file straight through and the exported
 graph is the trained model, quantized weights included.

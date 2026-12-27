@@ -15,6 +15,7 @@ set is also compared against the shipped binary output to size the port noise.
 """
 
 import csv
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -22,7 +23,8 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "tools" / "vsr_data"))
+VSR = Path(os.environ.get("COMILLA_VSR_DIR", REPO.parent / "comilla-vsr"))
+sys.path.insert(0, str(VSR / "tools" / "vsr_data"))
 import crop_video  # noqa: E402  (geometry only; MediaPipe imports are lazy)
 
 SIDE = 88

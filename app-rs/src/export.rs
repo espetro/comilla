@@ -1,6 +1,6 @@
 //! Writes the `Comilla Dataset` bundle: `manifest.json`, `entries.jsonl` and
 //! `labels/train.csv`. The layout is the contract shared with
-//! `Sources/Comilla/HistoryExport.swift` and `tools/vsr_data/export_history.py`.
+//! `Sources/Comilla/HistoryExport.swift` and `tools/vsr_data/export_history.py` (in the comilla-vsr repo).
 //! Text pairs only, and nothing leaves the Mac.
 
 use std::fs::{self, DirBuilder, OpenOptions};

@@ -2,7 +2,7 @@
 
 ``ops/onnx/convert.py`` turns a checkpoint into ``model.pth``, the file the
 exporter loads. Two sources feed it: the published SafeTensors file, and a
-checkpoint from a training run in ``ops/vsr_train``.
+checkpoint from a training run in ``ops/vsr_train`` (comilla-vsr repo).
 
 The training checkpoint nests the weights one level deeper, under ``model.*``,
 and carries its own vocabulary size: a probe trains on a small token table, so

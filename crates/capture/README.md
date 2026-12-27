@@ -40,7 +40,7 @@ The `ort` crate downloads a prebuilt ONNX Runtime from its maintainer (pyke) at 
 
 ## Models and provenance
 
-See the "MediaPipe BlazeFace short range + Face Mesh V2" row in `docs/provenance-register.md` (accepted, Apache-2.0) and Table 2 of `docs/research/2026-12-22-checkpoint-provenance-audit.md`.
+See the "MediaPipe BlazeFace short range + Face Mesh V2" row in the [provenance register](https://github.com/espetro/comilla-vsr/blob/main/docs/provenance-register.md) (accepted, Apache-2.0) and Table 2 of the [checkpoint audit](https://github.com/espetro/comilla-vsr/blob/main/docs/research/2026-12-22-checkpoint-provenance-audit.md).
 
 Source: `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task`, retrieved 2026-12-22.
 

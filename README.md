@@ -77,6 +77,6 @@ The installer downloads and verifies English at build time. It signs the app loc
 
 ## Project
 
-Read the [contributor guide](CONTRIBUTING.md) to build and test the app. See [how it works](CONTRIBUTING.md#how-it-works), the [release checklist](docs/releasing.md) and [security reporting instructions](SECURITY.md).
+The lip-reading models, their training code and data sources live in [comilla-vsr](https://github.com/espetro/comilla-vsr). Read the [contributor guide](CONTRIBUTING.md) to build and test the app. See [how it works](CONTRIBUTING.md#how-it-works), the [release checklist](docs/releasing.md) and [security reporting instructions](SECURITY.md).
 
 Comilla’s original source code is available under the [MIT License](LICENSE). The models, MLX and other third-party material have [separate terms](docs/models.md).

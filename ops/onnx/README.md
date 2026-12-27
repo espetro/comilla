@@ -57,7 +57,7 @@ the video front-end `encoder.frontend.*` and the projection `encoder.embed.0.*`;
 network calls them `frontend.*` and `proj_encoder.*`. Everything else keeps its name. The result
 loads into the upstream network with nothing missing and nothing unexpected.
 
-With `--ckpt` the source is a Lightning checkpoint from `ops/vsr_train` instead: the weights sit
+With `--ckpt` the source is a Lightning checkpoint from [comilla-vsr](https://github.com/espetro/comilla-vsr) (`ops/vsr_train`) instead: the weights sit
 one level deeper under `state_dict["model.*"]` and the prefix is stripped. A trained run carries
 its own vocabulary — the CTC head's output width is the token count, and `--units` must name the
 SentencePiece units file the run trained against, because the pieces are not recoverable from the
