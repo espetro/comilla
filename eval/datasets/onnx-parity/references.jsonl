@@ -1,0 +1,3 @@
+{"id": "english", "text": "So this is part of the Paradise Papers that came out this weekend"}
+# face: TorchAudio AVSR gif. No independent published transcript found; empty text keeps it out of corpus WER. Scored for argmax agreement and T=151 latency only.
+{"id": "face", "text": ""}

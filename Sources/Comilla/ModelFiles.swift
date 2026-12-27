@@ -37,7 +37,7 @@ nonisolated struct ModelFiles {
         return (selected ? custom : folder).appending(path: language.rawValue)
     }
 
-    struct Asset: Decodable {
+    struct Asset: Decodable, Equatable {
         let url: URL
         let sha: String
 
@@ -55,9 +55,29 @@ nonisolated struct ModelFiles {
         }
     }
 
-    private struct Manifest: Decodable {
+    /// Download / pack stamp. Missing `runtime` and `quantization` decode as
+    /// `mlx` and `fp32` so older manifests keep working. The Mac app still
+    /// runs MLX until the M1.4 parity gate.
+    struct Manifest: Decodable, Equatable {
+        enum Runtime: String, Decodable, Equatable { case mlx, onnx }
+        enum Quantization: String, Decodable, Equatable { case fp32, fp16, int8 }
+
         let tokens: Asset
         let weights: Asset
+        let runtime: Runtime
+        let quantization: Quantization
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            tokens = try container.decode(Asset.self, forKey: .tokens)
+            weights = try container.decode(Asset.self, forKey: .weights)
+            runtime = try container.decodeIfPresent(Runtime.self, forKey: .runtime) ?? .mlx
+            quantization = try container.decodeIfPresent(Quantization.self, forKey: .quantization) ?? .fp32
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case tokens, weights, runtime, quantization
+        }
     }
 
     enum Failure: LocalizedError {

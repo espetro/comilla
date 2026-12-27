@@ -1,0 +1,19 @@
+{
+  "id": "research-reference-en",
+  "title": "Research reference suite (English)",
+  "kind": "research-reference",
+  "provenance": {
+    "status": "research-only",
+    "register": "docs/provenance-register.md#corpora-audit-in-progress--m31-fills-this-table"
+  },
+  "lang": "en",
+  "metric": "wer",
+  "clips_dir": "../datasets/research-reference-en/clips",
+  "references": "../datasets/research-reference-en/references.jsonl",
+  "backend": {
+    "kind": "fixture",
+    "hypotheses": "../datasets/research-reference-en/hypotheses.jsonl"
+  },
+  "thresholds": {},
+  "notes": "Placeholder manifest for the research-track reference suite (LRS3/GRID-class material, research-only provenance). Contents are not built yet: every clip needs its own provenance row before it lands here, and the corpus itself is not accepted. This suite never gates a shipping artifact. Agents may run it for information; the record it writes is informational and cannot flip a gate."
+}

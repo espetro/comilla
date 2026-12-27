@@ -1,0 +1,4 @@
+# The prebuilt ONNX Runtime that `ort` links is built for macOS 13.4, so the app cannot claim
+# to run on anything older. `bundle.sh` copies the binary's minimum into Info.plist.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.4"

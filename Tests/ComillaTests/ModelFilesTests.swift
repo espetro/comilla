@@ -106,6 +106,41 @@ struct ModelFilesTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: models.path) == ["custom-en-v1"])
     }
 
+    @Test func missingRuntimeAndQuantizationDefaultToMlxFp32() throws {
+        let asset = #"{"url":"https://example.test/w","sha":"abc"}"#
+        let data = Data(#"{"weights":\#(asset),"tokens":\#(asset)}"#.utf8)
+        let plan = try JSONDecoder().decode(ModelFiles.Manifest.self, from: data)
+        #expect(plan.runtime == .mlx)
+        #expect(plan.quantization == .fp32)
+    }
+
+    @Test func stampedManifestKeepsRuntimeAndQuantization() throws {
+        let asset = #"{"url":"https://example.test/w","sha":"abc"}"#
+        let data = Data(#"{"runtime":"onnx","quantization":"int8","weights":\#(asset),"tokens":\#(asset)}"#.utf8)
+        let plan = try JSONDecoder().decode(ModelFiles.Manifest.self, from: data)
+        #expect(plan.runtime == .onnx)
+        #expect(plan.quantization == .int8)
+    }
+
+    @Test func unknownRuntimeIsRefused() {
+        let asset = #"{"url":"https://example.test/w","sha":"abc"}"#
+        let data = Data(#"{"runtime":"llama","weights":\#(asset),"tokens":\#(asset)}"#.utf8)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(ModelFiles.Manifest.self, from: data)
+        }
+    }
+
+    @Test func shippedEnglishManifestIsMlxFp32() throws {
+        let url = URL(filePath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "Resources/English.json")
+        let plan = try JSONDecoder().decode(ModelFiles.Manifest.self, from: Data(contentsOf: url))
+        #expect(plan.runtime == .mlx)
+        #expect(plan.quantization == .fp32)
+        #expect(plan.weights.url.scheme == "https")
+        #expect(plan.tokens.url.scheme == "https")
+    }
+
     @Test func requiresHTTPSBeforeAnyRequest() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let files = ModelFiles(contents: root, support: root.appending(path: "Support"))

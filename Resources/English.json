@@ -1,4 +1,6 @@
 {
+  "runtime": "mlx",
+  "quantization": "fp32",
   "weights": {
     "url": "https://huggingface.co/nguyenvulebinh/auto_avsr_visual_trlrwlrs2lrs3vox2avsp_base/resolve/de73c3a0b4b275103a27f6a5a6b1d12a2a851867/model.safetensors",
     "sha": "2fa62ba8750af78d45c5dcddc4eb48bb2187cc12a850903171c45302a8422981"

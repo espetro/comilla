@@ -1,0 +1,49 @@
+name: Engine crates
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+# Windows and Linux compile/test for the four engine crates. The GPUI app stays
+# on the macOS job in test.yml. Forge is not installed on these runners, so this
+# uses cargo. GitHub-hosted ubuntu/windows are not the queued macOS pool.
+jobs:
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-12-10
+        with:
+          toolchain: stable
+      - name: Linux packages for ORT and optional tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libc++-dev libc++abi-dev clang ffmpeg
+      - name: Check insert
+        working-directory: crates/insert
+        run: |
+          cargo check --locked
+          cargo test --locked
+      - name: Check ort-env
+        working-directory: crates/ort-env
+        run: |
+          cargo check --locked
+          cargo test --locked
+      - name: Check decode
+        working-directory: crates/decode
+        run: |
+          cargo check --locked
+          cargo test --locked
+      - name: Check capture
+        working-directory: crates/capture
+        run: |
+          cargo check --locked
+          cargo test --locked

@@ -33,6 +33,12 @@ struct Search {
     const float* ctc;
     int frames;
     int size;
+    // Personalization bonus per token, in permille (0..1000). An empty vector
+    // means no bonus at all and the decoder behaves exactly as it did before.
+    std::vector<int> bonus;
+
+    // The largest bonus any token may add to its own score.
+    static constexpr float maxBonus = 1.f;
 
     Beam start() const {
         Beam beam;
@@ -61,6 +67,21 @@ struct Search {
         }
         next.score = 0.9f * next.decoder + 0.1f * prefix;
         return next;
+    }
+
+    // The score bonus of one token. The weight comes from the local profile
+    // and the result is capped, so a strong preference can nudge the decoder
+    // but never outvote the model on its own.
+    float boost(int id) const {
+        if (bonus.empty() || id < 0 || id >= (int)bonus.size()) return 0.f;
+        int weight = std::min(std::max(bonus[id], 0), 1000);
+        return maxBonus * float(weight) / 1000.f;
+    }
+
+    // Extend with the personalization bonus of the token. The phrase matcher
+    // never uses this: a saved phrase is an exact answer, not a preference.
+    Beam extendPersonalized(const Beam& beam, int row, int id, float score) const {
+        return extend(beam, row, id, score + boost(id));
     }
 
     // Score the end token against a complete alignment, not an open prefix.

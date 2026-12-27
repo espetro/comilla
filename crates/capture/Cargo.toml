@@ -1,0 +1,45 @@
+[package]
+name = "comilla-capture"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+description = "Camera to face landmarks to 88x88 mouth crops at 25 fps"
+
+# Standalone crate: not a member of any other workspace.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+comilla-ort-env = { path = "../ort-env" }
+ort = "=2.0.0-rc.15"
+sha2 = "0.10"
+zune-jpeg = "0.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-av-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+
+# Live camera off macOS: Media Foundation on Windows, V4L2 on Linux, frames
+# delivered through a callback thread. `output-threaded` gives the bounded
+# channel + clean shutdown. `decoding` (MJPEG via mozjpeg-sys) stays off: it is
+# a C dependency we cannot verify cross-compiling, and <=720p cameras expose
+# uncompressed YUYV/NV12 anyway.
+[target.'cfg(target_os = "windows")'.dependencies]
+nokhwa = { version = "=0.10.11", default-features = false, features = ["input-msmf", "output-threaded"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nokhwa = { version = "=0.10.11", default-features = false, features = ["input-v4l", "output-threaded"] }
+
+[dev-dependencies]
+png = "0.17"
+
+# Image sampling is far too slow unoptimized to run the model tests.
+[profile.dev]
+opt-level = 2

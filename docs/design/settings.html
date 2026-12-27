@@ -1,0 +1,49 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:380px;height:430px;overflow:hidden;background:#faf9f7}
+body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;color:#171616;font-size:13px;padding:22px;display:flex;flex-direction:column;gap:14px}
+h1{font-size:20px;font-weight:700;letter-spacing:-.3px}
+.sec{display:flex;flex-direction:column;gap:8px}
+.sec h2{font-size:13px;font-weight:600}
+.swrow{display:flex;gap:22px}
+.swlab{display:flex;align-items:center;gap:8px;font-size:13px}
+.sw{width:30px;height:17px;border-radius:9px;background:#e9e9ea;position:relative;flex:none}
+.sw.on{background:#34c759}
+.sw i{position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.sw.on i{left:auto;right:2px}
+.btns{display:flex;gap:8px}
+.btn{border:1px solid rgba(0,0,0,.15);background:#fff;border-radius:6px;padding:4px 12px;font-size:13px;font-weight:500}
+.div{height:1px;background:rgba(0,0,0,.09)}
+details summary{font-size:13px;font-weight:600;cursor:default;list-style:none;display:flex;align-items:center;gap:6px}
+details summary::before{content:"▸";font-size:10px;color:#6b6b70}
+details[open] summary::before{content:"▾"}
+.adv{margin-top:10px;display:flex;flex-direction:column;gap:10px;padding-left:2px}
+.radio{display:flex;flex-direction:column;gap:6px}
+.radiorow{display:flex;align-items:center;gap:8px;font-size:13px}
+.radiorow .r{width:13px;height:13px;border-radius:50%;border:1.5px solid #8e8e93;position:relative;flex:none}
+.radiorow .r.on{border-color:#171616}
+.radiorow .r.on::after{content:"";position:absolute;inset:2.5px;border-radius:50%;background:#171616}
+.note{font-size:13px;color:#6b6b70;line-height:1.4}
+.err{font-size:13px;color:#c93400}
+.foot{margin-top:auto;display:flex;justify-content:flex-end}
+.done{background:#171616;color:#fff;border:0;border-radius:6px;padding:5px 16px;font-size:13px;font-weight:600;font-family:inherit}
+</style></head><body>
+<h1>Settings</h1>
+<div class="sec"><h2>Dictation shortcuts</h2><div class="swrow">
+  <label class="swlab"><span class="sw on"><i></i></span>⌃P</label>
+  <label class="swlab"><span class="sw on"><i></i></span>⌘P</label>
+</div></div>
+<div class="div"></div>
+<div class="sec"><h2>Permissions</h2><div class="btns"><span class="btn">Camera…</span><span class="btn">Accessibility…</span></div></div>
+<div class="div"></div>
+<details open><summary>Advanced</summary><div class="adv">
+  <div class="sec"><h2>English model</h2><div class="radio">
+    <label class="radiorow"><span class="r on"></span>Default · Auto-AVSR Base</label>
+    <label class="radiorow"><span class="r"></span>my-finetune-v2.safetensors</label>
+  </div>
+  <div class="note">Use a trusted Auto-AVSR Base .safetensors file with the default English vocabulary. Comilla keeps a local copy.</div>
+  <span class="btn" style="align-self:flex-start">Choose custom model…</span>
+  </div></div>
+</details>
+<div class="foot"><button class="done">Done</button></div>
+</body></html>

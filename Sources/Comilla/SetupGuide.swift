@@ -84,7 +84,7 @@ struct SetupGuide: View {
             return "If Comilla or Silent Prompt is listed, select that entry and click −. Click + to add this copy of Comilla. Turn it on."
         case .practice:
             let phrase = state.phrases.enabled ? "one of your saved phrases." : "“\(example)”"
-            if state.activeKeys.isEmpty {
+            if state.activeShortcuts.isEmpty {
                 return "Click Start dictation. Click a field, then Start in the floating bar. Mouth \(phrase) Click Stop to finish."
             }
             return "Click a text field. Press \(state.shortcutHint). Wait for the lip preview, then mouth \(phrase) Press the same keys to stop."
@@ -137,14 +137,16 @@ struct SetupGuide: View {
         case .practice:
             VStack(spacing: 18) {
                 HStack(spacing: 12) {
-                    if state.activeKeys.isEmpty {
+                    if state.activeShortcuts.isEmpty {
                         keycap("Start dictation")
                     } else {
-                        ForEach(state.activeKeys, id: \.self) { key in
-                            if key != state.activeKeys.first { Text("or") }
+                        ForEach(state.activeShortcuts, id: \.slot) { shortcut in
+                            if shortcut.slot != state.activeShortcuts.first?.slot { Text("or") }
                             HStack(spacing: 5) {
-                                keycap(key.modifier)
-                                keycap("P")
+                                if !shortcut.stroke.modifierSymbols.isEmpty {
+                                    keycap(shortcut.stroke.modifierSymbols)
+                                }
+                                keycap(shortcut.stroke.keyName)
                             }
                         }
                     }
@@ -191,7 +193,7 @@ struct SetupGuide: View {
                 state.refreshAccess()
                 checked = true
             }.buttonStyle(.plain)
-        } else if step == .practice && state.transcript.isEmpty && !state.activeKeys.isEmpty {
+        } else if step == .practice && state.transcript.isEmpty && !state.activeShortcuts.isEmpty {
             Text("Practice uses the camera and keeps the text here.")
                 .font(.callout).foregroundStyle(.secondary)
         } else {
@@ -216,7 +218,7 @@ struct SetupGuide: View {
         case .camera: "Continue"
         case .typing, .repair: state.hasAccess ? "Continue" : "Open Accessibility Settings"
         case .practice where !state.transcript.isEmpty: "Return to my text"
-        case .practice: state.activeKeys.isEmpty ? "Start dictation" : "Practice in Comilla"
+        case .practice: state.activeShortcuts.isEmpty ? "Start dictation" : "Practice in Comilla"
         }
     }
 
@@ -240,7 +242,7 @@ struct SetupGuide: View {
         case .practice:
             state.finishSetup()
             if state.transcript.isEmpty {
-                if state.activeKeys.isEmpty { state.startFromWindow() }
+                if state.activeShortcuts.isEmpty { state.startFromWindow() }
                 else { state.previewCamera() }
             }
         }

@@ -21,7 +21,7 @@ Keep both the original and the converted weights out of the public app, installe
 
 ## English release
 
-The Mac release recognizes English only. The disk image includes a native MLX helper and [a file list with checksums](../Resources/English.json). It contains no weights. On first launch, **Download English · 1 GB** gets the model from Hugging Face and the token table from GitHub. The app checks each SHA-256 digest before conversion. It puts the complete model under `~/Library/Application Support/Comilla/Models/english-v1`. The camera stays off during the download.
+The Mac release recognizes English only. The disk image includes a native MLX helper and [a file list with checksums](../Resources/English.json). The list stamps `runtime: mlx` and `quantization: fp32`; older copies without those keys still decode as mlx/fp32. It contains no weights. On first launch, **Download English · 1 GB** gets the model from Hugging Face and the token table from GitHub. The app checks each SHA-256 digest before conversion. It puts the complete model under `~/Library/Application Support/Comilla/Models/english-v1`. The camera stays off during the download.
 
 If the host is unavailable, you can retry in the app. A failed integrity check discards the download. To download again after a damaged installation, quit Comilla and move the `english-v1` folder to the Trash. Reopen the app.
 
