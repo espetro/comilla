@@ -116,7 +116,8 @@ def scan(root: Path, statuses: dict[str, str]) -> tuple[list[dict], list[dict], 
     return sorted(clips, key=lambda c: c["id"]), excluded, raw
 
 
-def assign_splits(clips: list[dict]) -> None:
+def assign_splits(clips: list[dict], test_share: float = TEST_SHARE,
+                  val_share: float = VAL_SHARE) -> None:
     """Holds out whole speakers. Clips that share a source video stay together.
 
     A group is held out if any of its speakers hashes into the held-out range, so new data
@@ -142,8 +143,8 @@ def assign_splits(clips: list[dict]) -> None:
         lowest[group] = min(draw, lowest.get(group, 1.0))
     for clip in clips:
         draw = lowest[find(("speaker", clip["source"], clip["speaker_id"]))]
-        clip["split"] = ("test" if draw < TEST_SHARE
-                         else "val" if draw < TEST_SHARE + VAL_SHARE else "train")
+        clip["split"] = ("test" if draw < test_share
+                         else "val" if draw < test_share + val_share else "train")
 
 
 def totals(clips: list[dict]) -> dict:
@@ -153,16 +154,17 @@ def totals(clips: list[dict]) -> dict:
             "splits": dict(sorted(Counter(c["split"] for c in clips).items()))}
 
 
-def build(root: Path, register: Path = REGISTER) -> dict:
+def build(root: Path, register: Path = REGISTER, test_share: float = TEST_SHARE,
+          val_share: float = VAL_SHARE) -> dict:
     """The same data and register always give the same bytes: no timestamps."""
     clips, excluded, raw = scan(root, corpus_statuses(register))
-    assign_splits(clips)
+    assign_splits(clips, test_share, val_share)
     canonical = json.dumps(clips, sort_keys=True, ensure_ascii=False).encode()
     return {
         "schema_version": SCHEMA_VERSION,
         "version": hashlib.sha256(canonical).hexdigest()[:16],
         "split_policy": {"unit": "speaker, joined by source video", "salt": SPLIT_SALT,
-                         "test_share": TEST_SHARE, "val_share": VAL_SHARE},
+                         "test_share": test_share, "val_share": val_share},
         "totals": totals(clips),
         "sources": {source: totals([c for c in clips if c["source"] == source])
                     for source in sorted({c["source"] for c in clips})},
@@ -254,11 +256,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, help="default: DATA_ROOT/dataset-manifest.json")
     parser.add_argument("--suite", type=Path, help="suite manifest to fill from the held-out split")
     parser.add_argument("--register", type=Path, default=REGISTER)
+    parser.add_argument("--test-share", type=float, default=TEST_SHARE,
+                        help="held-out draw band for test speakers")
+    parser.add_argument("--val-share", type=float, default=VAL_SHARE,
+                        help="held-out draw band for val speakers, after test_share")
     args = parser.parse_args(argv)
     if not args.data_root.is_dir():
         parser.error(f"{args.data_root} is not a directory")
+    if not 0 <= args.test_share < 1 or not 0 <= args.val_share < 1 \
+            or args.test_share + args.val_share >= 1:
+        parser.error("shares must satisfy 0 <= test < 1, 0 <= val < 1, test + val < 1")
 
-    dataset = build(args.data_root, args.register)
+    dataset = build(args.data_root, args.register, args.test_share, args.val_share)
     out = args.out or args.data_root / "dataset-manifest.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(dataset, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
