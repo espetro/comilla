@@ -60,7 +60,7 @@ def load_unlabeled(manifest: Path) -> list[dict]:
     rows = []
     if not manifest.exists():
         return rows
-    for line in manifest.read_text(encoding="utf-8").splitlines():
+    for line in manifest.read_text(encoding="utf-8").split("\n"):
         if not line.strip():
             continue
         row = json.loads(line)
@@ -351,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     labeled_rows: list[dict] = []
     recovered: list[dict] = []
     if report_path.exists():
-        for line in report_path.read_text(encoding="utf-8").splitlines():
+        for line in report_path.read_text(encoding="utf-8").split("\n"):
             if line.strip():
                 row = json.loads(line)
                 if row.get("clip_id"):
@@ -359,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
                 recovered.extend(row.get("manifest") or [])
     if args.resume and pseudo_manifest.exists():
         labeled_rows = [json.loads(line) for line in
-                        pseudo_manifest.read_text(encoding="utf-8").splitlines()
+                        pseudo_manifest.read_text(encoding="utf-8").split("\n")
                         if line.strip()]
     elif args.resume:
         # A run that died after labeling but before write_outputs (e.g. in

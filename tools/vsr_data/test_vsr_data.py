@@ -1276,5 +1276,23 @@ class PseudoLabelTest(unittest.TestCase):
         self.assertEqual(pl.csv_quote('say "hi", ok'), '"say ""hi"", ok"')
 
 
+class JsonlLineSeparatorTests(unittest.TestCase):
+    """corpus_shard writes U+2028 and friends unescaped, so readers must split on newline only."""
+
+    def test_readers_keep_rows_whose_text_holds_unicode_line_separators(self):
+        row = {"video_id": "abc", "clip_id": "c", "status": "done", "verdict": "pass",
+               "license": "Creative Commons Attribution license (reuse allowed)",
+               "transcription_language": "es", "original_language": "es",
+               "title": "a\u2028b\u2029c\x85d", "text": "hola " * 80, "word_count": 80}
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, scored = Path(tmp, "rows.jsonl"), Path(tmp, "scored.jsonl")
+            rows.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            self.assertEqual(cf.main([str(rows), str(scored), "--lang", "es"]), 0)
+            for path in (rows, scored):
+                self.assertEqual([r["video_id"] for r in bw.jsonl(path)], ["abc"])
+                self.assertEqual(yf.load_candidates(path, None)[0]["title"], row["title"])
+                self.assertEqual(yf.load_report_statuses(path), {"abc": "done"})
+
+
 if __name__ == "__main__":
     unittest.main()

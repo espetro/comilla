@@ -207,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=None)
     args = parser.parse_args(argv)
 
-    rows = [json.loads(line) for line in args.rows.read_text(encoding="utf-8").splitlines()
+    rows = [json.loads(line) for line in args.rows.read_text(encoding="utf-8").split("\n")
             if line.strip()]
     ranked = rank_rows(rows, args.lang, min_words=args.min_words,
                        min_score=args.min_score, limit=args.limit)
