@@ -43,7 +43,7 @@ TOOLS = Path(__file__).resolve().parent
 
 def rows_of(path: Path) -> list[dict]:
     return [json.loads(line) for line in
-            path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            path.read_text(encoding="utf-8").split("\n") if line.strip()]
 
 
 def link(src: Path, dst: Path) -> None:

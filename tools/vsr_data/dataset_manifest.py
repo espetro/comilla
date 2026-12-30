@@ -66,7 +66,7 @@ def scan(root: Path, statuses: dict[str, str]) -> tuple[list[dict], list[dict], 
     clips, excluded, raw, listed = [], [], 0, set()
     ids, contents = set(), set()
     for manifest in sorted(root.rglob("manifest.jsonl")):
-        for number, line in enumerate(manifest.read_text(encoding="utf-8").splitlines(), 1):
+        for number, line in enumerate(manifest.read_text(encoding="utf-8").split("\n"), 1):
             if not line.strip():
                 continue
             where = f"{manifest.relative_to(root)}:{number}"

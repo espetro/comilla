@@ -336,7 +336,7 @@ def load_instances(path: Path) -> list[str]:
 def load_report_statuses(path: Path) -> dict[str, str]:
     statuses: dict[str, str] = {}
     if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8").split("\n"):
             if line.strip():
                 row = json.loads(line)
                 if row.get("video_id") and row.get("instance"):

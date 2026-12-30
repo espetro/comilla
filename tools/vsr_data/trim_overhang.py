@@ -294,7 +294,7 @@ def run_batch(batch: Path, cues: dict[str, list[yf.Cue]], dry_run: bool,
               report_path: Path) -> dict:
     manifest_path = batch / "manifest.jsonl"
     rows = [json.loads(line) for line in
-            manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            manifest_path.read_text(encoding="utf-8").split("\n") if line.strip()]
     plans = []
     for row in rows:
         crop = batch / str(row.get("crop_path", ""))
@@ -450,12 +450,12 @@ def main(argv: list[str] | None = None) -> int:
     wanted = None
     if args.tree:
         reference = [json.loads(line) for line in
-                     args.reference.read_text(encoding="utf-8").splitlines() if line.strip()]
+                     args.reference.read_text(encoding="utf-8").split("\n") if line.strip()]
         wanted = {str(r.get("video_id", "")) for r in reference}
     else:
         wanted = {str(json.loads(line).get("video_id", ""))
                   for line in (args.batch / "manifest.jsonl")
-                  .read_text(encoding="utf-8").splitlines() if line.strip()}
+                  .read_text(encoding="utf-8").split("\n") if line.strip()}
     cues = load_cues(caption_dirs(args.captions), wanted)
     target_dir = args.batch or args.tree
     report = args.report or (target_dir / "trim_report.jsonl")
