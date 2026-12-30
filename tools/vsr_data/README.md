@@ -235,6 +235,18 @@ uv run tools/vsr_data/consolidate.py "$DATA" /Volumes/Sandisk/agents/tmp/comilla
   --captions "$ROOT"/work*
 ```
 
+`youtube_fetch.py` extracts each video once, asks for all its sections in one `yt-dlp` call, and with `--cache-dir DIR` keeps the sections so a later run does not download them again. A bot check or 429 exits 75 and leaves the video untried.
+
+For long harvests, `harvest_queue.py` runs fetch, crop and STT from a SQLite queue that survives being killed, retries failed videos with backoff, pauses on a block and stops after `--max-blocks` in a row. Run it as a coordinate job:
+
+```
+uv run tools/vsr_data/harvest_queue.py add WORK candidates.jsonl
+coordinate run -- uv run tools/vsr_data/harvest_queue.py run WORK --lang es --asr-bin transcribe-cli --model parakeet-ultra-Q8_0.gguf --cache-dir CACHE
+uv run tools/vsr_data/harvest_queue.py report WORK
+```
+
+`report` totals fetch, crop and STT outcomes by reason; per-item rows, with transcripts and errors, are in the `events` table of `WORK/harvest.sqlite`. Candidate filtering, caption windowing and dataset builds are not in that ledger.
+
 ## Internet Archive fetch (2026-12-24)
 
 `archive_fetch.py` is the same pilot shape for archive.org items: candidates JSONL in, SubRip-captioned section videos plus `manifest.jsonl` out. It exists because `format:"SubRip"` items with permissive `licenseurl` values number in the tens of thousands, and the `gov.*` film collections (`gov.house.*` hearings, `usgovfilms`, `fedflix`) are US federal works — public domain under 17 U.S.C. 105. Source survey and license analysis: `docs/research/2026-12-24-permissive-video-sources.md`.
