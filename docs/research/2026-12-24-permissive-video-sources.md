@@ -32,3 +32,21 @@ Register rows added (both `candidate`): the `gov.*` federal-film subset and the 
 - **Are `gov.house.*` captions official or ASR?** The only subtitle files in sampled items are named `*.asr.srt`; treated as ASR (`caption_kind: "auto"`-equivalent) until an item with official captions is found. Default: do not count them as manual references for the M3.5 gate.
 - **Does 17 U.S.C. 105 cover hearing videos?** The recordings are House works, but testimony and exhibits can carry their own rights. Default: register as candidate with the caveat recorded; a legal read is the user's call before bulk ingestion.
 - **PeerTube transcripts:** none exist in the API. Default: classify PeerTube as a self-supervised pretraining source, not a transcript source.
+
+## Update 2026-12-31: European Parliament webstreaming
+
+VoxPopuli changes the ranking only if access is resolved. Its transcript metadata maps English utterances onto European Parliament event recordings with session-relative start and end times. The modern video quality is much higher than the 2018 sample: a sampled 2019 plenary event exposes renditions up to 1920x1080 at 25 fps, and the chamber direction often isolates one speaker in a close shot, although speakers often look down at notes and lip sharpness is unverified. Measured from `asr_en.tsv.gz`, 2019-2020 English train/dev/test rows at CER <= 20 contain 43.0 h, with another 42.6 h of invalid transcript-plus-numeric-speaker rows available only as realignment candidates. Those rows all failed the 20% CER filter.
+
+This is not an active harvest source. The EP legal notice permits reuse under stated attribution and source-citation conditions, but it also bars circumvention of technical measures. The multimedia portal robots file explicitly disallows Devin and many other AI agents, the API robots file disallows crawling, and media segments returned 403/429 during probing. The official download-by-email cut flow may be the sanctioned path, but bulk automation needs written clarification, and the player privacy notice does not settle speaker image, voice or personal-data rights. Until then the source stays `candidate, access blocked` in the provenance register and does not enter the 50 h plan. Full evidence: `2026-12-29-government-source-licence-recheck.md`.
+
+## Update 2026-12-31: tiny-tts source review for Comilla
+
+The tiny-tts multilingual data matrix was checked for anything that helps visual speech recognition. Most of it does not, because tiny-tts can train from audio alone and Comilla cannot.
+
+- VoxPopuli is the only finding that changes Comilla. Meta tags the packaged data CC0 while pointing to the EP legal notice for the raw data, so attribution and URL citation should be carried. Its transcript metadata identifies exact spans in European Parliament videos, making it a labeled-video source if EP access is ever approved. By itself it remains audio only.
+- ParlaMint transcripts are CC BY 4.0 but text only. They do not provide video or audio. ParlaSpeech-PL and ParlaSpeech-HR add aligned audio, yet both CLARIN master records are CC BY-SA 4.0, so they are rejected under the project rule even for audio use.
+- Common Voice, MLS, CML-TTS, FLEURS and the regional Catalan, Basque and Galician corpora are audio-only. They can be driving audio for synthetic talking-head generation after the generator gate, but they add no real-video or visual SSL hours.
+- YODAS and YouTube-Commons were already covered. The tiny-tts audio lanes do not recover source video IDs beyond what Comilla already knows.
+- The other language lanes are irrelevant to the English base model except as later multilingual audio sources.
+
+Net effect on the English ladder: no immediate new harvest lane. EP video is a useful labeled addition if access and speaker-rights questions are resolved.
