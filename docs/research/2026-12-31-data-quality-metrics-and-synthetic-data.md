@@ -123,3 +123,60 @@ The generator audit (`2026-12-22-lipsync-generator-audit.md`) found no pretraine
 - Which reason codes and thresholds become the standard. Propose a first set in the implementation PR.
 - Whether a research-only lip reader may be used to measure synthetic clips.
 - Whether caption validation for Spanish should move to Parakeet Ultra, and what agreement threshold replaces the English-tuned 0.30.
+
+## 8. Linking clips to their sources
+
+### What is stored now
+
+- Pool clip rows carry `video_id`, `section` (start and end seconds in the source video), `speaker_id` (the channel id), `license` and `provenance_id`.
+- Labelled trees keep `video_id`, source batches, caption kind and a sha256 of each clip in `dataset-manifest.json`. The auto_avsr label files carry the same id inside the file name.
+- Harvest work directories keep the yt-dlp metadata file for some videos (title, channel, duration, upload date, format id). The wave 13 lane B directory has 94. The Spanish pool work directory has none.
+
+So each clip names its source. What is missing is enough information to fetch the same bytes again or to tell that the source changed.
+
+### Fields to add to every clip row
+
+| Field | Why |
+|---|---|
+| Source URL and site | Rebuild the link without guessing |
+| Retrieval time (UTC) and fetch tool commit | Shows which code produced the clip |
+| Source duration, upload date, channel name | From the yt-dlp metadata file |
+| Source fingerprint: sha256 of the downloaded section, or the format id and byte size if the section is not kept | Detects a changed or replaced source |
+| Caption track language, kind (manual or automatic) and a hash of the track text | Ties the label to one version of the captions |
+| Candidate rank score at selection time | Restores the ranking that chose the video |
+| Ledger row ids for every decision on the clip | One lookup from clip to its history |
+| sha256 of the crop and of the audio file | Detects corruption |
+
+Source video bytes are not kept; at 0.34 GB per hour of crops the full sources would not fit. The fingerprint is the substitute.
+
+### Backfill
+
+- Retrieval time, channel, duration and upload date: recover from the yt-dlp metadata files where they exist, otherwise from one metadata-only yt-dlp call per video (no download) once fetching resumes.
+- sha256 of crops and audio: computed from stored files, offline.
+- Source fingerprint: not recoverable for existing clips. Mark those rows `source_fingerprint: unavailable`.
+- Caption track hash: needs the caption fetch, which is on hold.
+
+## 9. Storage formats
+
+Measured on 12 random pool clips (about two minutes of video) with ffmpeg. Figures per hour of video.
+
+| Format | Video | Audio | Total | Note |
+|---|---|---|---|---|
+| Current: H.264 `yuvj420p` 96x96 plus 16 kHz PCM wav | 250 MB | 115 MB | 365 MB | Decoded output used for all comparisons below |
+| H.264 lossless, grayscale, plus FLAC | 263 MB | 77 MB | 340 MB | 7% smaller, exact |
+| H.264 quality 20, grayscale, plus FLAC | 18 MB | 77 MB | 95 MB | 74% smaller, 39.7 dB against the current file |
+| H.264 quality 28, grayscale, plus FLAC | 8 MB | 77 MB | 85 MB | 34.8 dB against the current file |
+| H.264 quality 20, grayscale, plus Opus 24 kbit/s | 18 MB | 11 MB | 29 MB | 92% smaller |
+
+- Lossless codecs do not save space here. The crops are small and noisy, so lossless H.264 is slightly larger than the current files and FFV1 is larger still (312 MB per hour).
+- zstd at its highest level on a lossless clip changed the size by under 0.1%. Archiving already compressed video saves nothing.
+- FLAC saves a third of the audio. Opus saves 90% and is lossy.
+- The effect of the lossy video setting on training is untested. A paired run on the same clips is needed before adopting it for the training set.
+- The sample is small. Repeat on an hour of clips before deciding.
+
+### Proposal
+
+1. New clips: encode video once as grayscale H.264 at quality 20 and audio as FLAC. Store the sha256 of both. Expected 95 MB per hour, so 400 h is about 38 GB instead of 146 GB.
+2. Existing clips: re-encode in place only after the paired training test, keeping the originals until then.
+3. Transfer to cloud training: pack each dataset into one tar file compressed at zstd level 1. This saves no space but turns about 100,000 small files into one, which uploads faster and extracts on the GPU host.
+4. Keep FFV1 and other lossless containers out of the pipeline: the training loader reads H.264 in mp4.
