@@ -7,11 +7,13 @@
     uv run tools/vsr_data/ssl_pool.py sources DATA_ROOT BULK_DIR sources.jsonl
     uv run tools/vsr_data/ssl_pool.py candidates ranked.jsonl BULK_DIR new.jsonl
     uv run tools/vsr_data/ssl_pool.py mine sources.jsonl [POOL_DIR] [--shard 0/3]
+    uv run tools/vsr_data/ssl_pool.py transcripts sources.jsonl [POOL_DIR]   # backfill
 
 A video is cut wherever one large enough face is continuously on screen, probed at a
 fixed interval, at most 16 s per segment. Segments go through crop_video.py's 96x96 crop
-and 16 kHz wav extraction. The pool has no transcripts: rows carry unlabeled=true and live
-in pool_manifest.jsonl, a name the labeled tools never read. Contract: README.md.
+and 16 kHz wav extraction. Clip rows carry no transcript: they are unlabeled=true and live
+in pool_manifest.jsonl, a name the labeled tools never read. Each YouTube video's timed
+caption track is kept beside them in transcripts/<video_id>.json. Contract: README.md.
 """
 
 from __future__ import annotations
@@ -21,9 +23,11 @@ import contextlib
 import fcntl
 import json
 import math
+import os
 import random
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +44,7 @@ from register import REGISTER, corpus_statuses, dataset_name, is_accepted  # noq
 DEFAULT_POOL = Path.home() / "comilla-datasets" / "comilla-ssl-pool"
 MANIFEST = "pool_manifest.jsonl"
 REPORT = "videos.jsonl"
+TRANSCRIPTS = "transcripts"
 PROBE_S = 0.5
 MIN_EYE_PX = 20.0  # eye-centre distance in source pixels; smaller faces upscale badly
 MIN_SEGMENT_S = 2.0
@@ -238,6 +243,51 @@ def download(video_id: str, work: Path) -> Path | None:
     return matches[0]
 
 
+def transcript_path(pool: Path, video_id: str) -> Path:
+    return pool / TRANSCRIPTS / f"{video_id}.json"
+
+
+def save_transcript(row: dict, pool: Path, work: Path, lang: str) -> str:
+    """Keeps a video's timed captions. Returns "subs", "auto" or "none" (no track in that
+    language, recorded so it is not asked again). Raises yf.Blocked, or RuntimeError for a
+    failure worth retrying."""
+    path = transcript_path(pool, row["video_id"])
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))["caption_kind"] or "none"
+    work.mkdir(parents=True, exist_ok=True)
+    url = f"https://www.youtube.com/watch?v={row['video_id']}"
+    with tempfile.TemporaryDirectory(dir=work) as temp:
+        info_path = Path(temp) / "info.json"
+        time.sleep(random.uniform(*yf.DEFAULT_SLEEP))
+        track = yf.pick_caption_track(yf.video_info(url, info_path), lang)
+        cues, kind = [], None
+        if track:
+            kind = track[0]
+            time.sleep(random.uniform(*yf.DEFAULT_SLEEP))
+            cues, _ = yf.fetch_cues(["--load-info-json", str(info_path)], Path(temp),
+                                    row["video_id"], kind, track[1], lang)
+    document = {**{k: row[k] for k in ("video_id", "speaker_id", "license", "provenance_id")},
+                "language": lang, "caption_kind": kind,  # "auto" is YouTube ASR
+                "cues": [[round(c.start, 3), round(c.end, 3), c.text] for c in cues]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(f".{os.getpid()}.tmp")
+    partial.write_text(json.dumps(document, ensure_ascii=False) + "\n", encoding="utf-8")
+    partial.replace(path)
+    return kind or "none"
+
+
+def try_transcript(row: dict, pool: Path, work: Path, lang: str) -> tuple[str, bool]:
+    """(outcome, blocked). A missing transcript never discards the mined clips."""
+    try:
+        return save_transcript(row, pool, work, lang), False
+    except yf.Blocked as error:
+        print(f"transcript {row['video_id']}: {error}", file=sys.stderr)
+        return "failed", True
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(f"transcript {row['video_id']}: {error}", file=sys.stderr)
+        return "failed", False
+
+
 @contextlib.contextmanager
 def locked(pool: Path):
     """Exclusive hold on the pool's manifest and report, shared by all miners."""
@@ -308,13 +358,46 @@ def mine(args: argparse.Namespace) -> int:
                     if partial.name.startswith(f"{row['video_id']}."):
                         partial.unlink()
         failures = failures + 1 if source is None else 0
+        blocked = False
+        if report["status"] == "done" and row["provenance_id"] == yf.PROVENANCE_ID:
+            report["transcript"], blocked = try_transcript(
+                row, pool, work, row.get("language") or args.lang)
         reports = record(pool, new, report)
         print(json.dumps(report), file=sys.stderr, flush=True)
         if failures >= 5:
             print("5 downloads failed in a row (rate limit?); stopping", file=sys.stderr)
             return 75
+        if blocked:
+            print("YouTube refused the caption fetch; stopping", file=sys.stderr)
+            return 75
     print(json.dumps(summary(reports)))
     return 0
+
+
+def transcripts(args: argparse.Namespace) -> int:
+    """Fetches the missing transcripts of videos already mined into the pool."""
+    pool = args.pool.resolve()
+    work = (args.work or pool / "downloads").resolve()
+    statuses = corpus_statuses(args.register)
+    done = {r["video_id"] for r in jsonl(pool / REPORT) if r["status"] == "done"}
+    pending = [r for r in jsonl(args.sources)
+               if r.get("video_id") in done and not usable(r, statuses)
+               and r["provenance_id"] == yf.PROVENANCE_ID
+               and not transcript_path(pool, r["video_id"]).is_file()]
+    outcomes: dict[str, int] = {}
+    failures, code = 0, 0
+    deadline = time.monotonic() + args.max_minutes * 60
+    for row in pending[:args.max_videos]:
+        if time.monotonic() > deadline:
+            break
+        outcome, blocked = try_transcript(row, pool, work, row.get("language") or args.lang)
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        failures = failures + 1 if outcome == "failed" else 0
+        if blocked or failures >= 5:
+            code = 75
+            break
+    print(json.dumps({"pending": len(pending), "fetched": outcomes}))
+    return code
 
 
 def summary(reports: list[dict]) -> dict:
@@ -341,6 +424,8 @@ def sources(args: argparse.Namespace) -> int:
             row = found.setdefault(clip["video_id"], {
                 **{k: clip[k] for k in ("video_id", "speaker_id", "license", "provenance_id")},
                 "labeled": {}})
+            if clip.get("language"):
+                row["language"] = clip["language"]
             start = clip["section"][0]
             row["labeled"][clip["clip_id"]] = [start, round(start + clip["frames"] / 25, 2)]
     durations = {r["video_id"]: r.get("duration_s")
@@ -373,7 +458,8 @@ def new_sources(candidates: list[dict], used: set[str], limit: int,
         used.add(video)
         rows.append({"video_id": video,
                      "speaker_id": speaker_of(row),
-                     "license": row["license"], "provenance_id": yf.PROVENANCE_ID, "labeled": []})
+                     "license": row["license"], "provenance_id": yf.PROVENANCE_ID,
+                     "language": "en", "labeled": []})
     return rows
 
 
@@ -417,7 +503,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--min-free-gib", type=float, default=5.0)
     p.add_argument("--model-cache", type=Path, default=Path.home() / ".cache" / "comilla")
     p.add_argument("--register", type=Path, default=REGISTER)
+    p.add_argument("--lang", default="en", help="caption language for rows that name none")
     p.set_defaults(run=mine)
+    p = commands.add_parser("transcripts", help="backfill captions for videos already mined")
+    p.add_argument("sources", type=Path)
+    p.add_argument("pool", type=Path, nargs="?", default=DEFAULT_POOL)
+    p.add_argument("--work", type=Path, help="temporary files; default POOL_DIR/downloads")
+    p.add_argument("--lang", default="en", help="caption language for rows that name none")
+    p.add_argument("--max-videos", type=int, default=50)
+    p.add_argument("--max-minutes", type=float, default=60.0, help="start no video after this")
+    p.add_argument("--register", type=Path, default=REGISTER)
+    p.set_defaults(run=transcripts)
     args = parser.parse_args(argv)
     return args.run(args)
 

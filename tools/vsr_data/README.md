@@ -289,7 +289,7 @@ Pseudo-labels are training data, never references: `caption_kind: "auto"` keeps 
 
 ## Unlabeled SSL pool
 
-SSL pretraining needs video and audio only, so `ssl_pool.py` ignores captions. It probes a whole video every 0.5 s, keeps spans where exactly one face with an eye distance of 20 px or more is on screen, ends a span when the face goes or the shot changes, cuts spans into parts of at most 16 s and drops those under 2 s. Each part then goes through the same crop and wav extraction as the labeled chain. A part where the face is lost between two probes fails the crop check and is counted under `rejected`.
+SSL pretraining needs video and audio only, so segmentation ignores captions and clip rows carry no transcript. For each mined YouTube video, `mine` also saves the timed caption track to `transcripts/<video_id>.json` in the pool (`caption_kind` is `subs` for uploader text, `auto` for YouTube ASR, null if there is no track). Match a clip to its text with its `section` times. `ssl_pool.py transcripts sources.jsonl POOL_DIR --lang es` backfills videos mined earlier. It probes a whole video every 0.5 s, keeps spans where exactly one face with an eye distance of 20 px or more is on screen, ends a span when the face goes or the shot changes, cuts spans into parts of at most 16 s and drops those under 2 s. Each part then goes through the same crop and wav extraction as the labeled chain. A part where the face is lost between two probes fails the crop check and is counted under `rejected`.
 
 ```bash
 uv run tools/vsr_data/ssl_pool.py sources DATA_ROOT BULK_DIR sources.jsonl --max-duration 1200

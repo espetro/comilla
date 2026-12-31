@@ -968,6 +968,43 @@ class SslPoolMine(unittest.TestCase):
         self.assertEqual(sp_.MANIFEST, "pool_manifest.jsonl")  # labeled tools glob manifest.jsonl
 
 
+class SslPoolTranscripts(unittest.TestCase):
+    ROW = {"video_id": "vid", "speaker_id": "spk", "license": "Creative Commons Attribution",
+           "provenance_id": "YouTube-Commons", "language": "es"}
+
+    def setUp(self):
+        self.pool = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.pool)
+        patch = unittest.mock.patch.object(sp_.time, "sleep")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def save(self, info, cues=()):
+        with unittest.mock.patch.object(sp_.yf, "video_info", return_value=info) as asked, \
+                unittest.mock.patch.object(sp_.yf, "fetch_cues", return_value=(list(cues), "x")):
+            kind = sp_.save_transcript(self.ROW, self.pool, self.pool / "work", "es")
+        return kind, asked.call_count
+
+    def test_captions_are_kept_beside_the_pool_and_fetched_once(self):
+        info = {"automatic_captions": {"es": [{"ext": "json3"}]}}
+        self.assertEqual(self.save(info, [yf.Cue(1.0, 2.5, "hola")]), ("auto", 1))
+        document = json.loads(sp_.transcript_path(self.pool, "vid").read_text(encoding="utf-8"))
+        self.assertEqual(document["cues"], [[1.0, 2.5, "hola"]])
+        self.assertEqual(document["language"], "es")
+        self.assertEqual(self.save(info), ("auto", 0))
+
+    def test_a_video_without_captions_is_not_asked_again(self):
+        self.assertEqual(self.save({}), ("none", 1))
+        self.assertEqual(self.save({}), ("none", 0))
+
+    def test_a_block_is_reported_and_leaves_nothing_to_skip(self):
+        with unittest.mock.patch.object(sp_.yf, "video_info",
+                                        side_effect=yf.Blocked("bot_check", "no")):
+            self.assertEqual(sp_.try_transcript(self.ROW, self.pool, self.pool / "work", "es"),
+                             ("failed", True))
+        self.assertFalse(sp_.transcript_path(self.pool, "vid").exists())
+
+
 class ConsolidateLink(unittest.TestCase):
     def test_replace_link_copies_across_volumes(self):
         with tempfile.TemporaryDirectory() as tmp:
