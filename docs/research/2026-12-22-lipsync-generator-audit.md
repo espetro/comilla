@@ -1,10 +1,12 @@
 # Lip-sync and avatar generator license audit (M3.2a)
 
-Retrieved 2026-12-22. Desk research only: repository LICENSE files, READMEs, Hugging Face cards, papers and published API terms. No generator weights were downloaded, no APIs were called and nothing was signed up for. This is a reading of published terms, not legal advice. `docs/provenance-register.md` and `docs/decisions.md` are unchanged; the rows below are input for them. Covers the first half of issue #14 (license audit before any pipeline work). `docs/roadmap.md` and `docs/provenance-register.md`, referred to here, are not on `main` yet.
+Retrieved 2026-12-22. Desk research only: repository LICENSE files, READMEs, Hugging Face cards, papers and published API terms. No generator weights were downloaded, no APIs were called and nothing was signed up for. This is a reading of published terms, not legal advice. Covers the first half of issue #14 (license audit before any pipeline work).
+
+**Superseded in part, 2026-12-31 (owner, `~/rules/licensing.md`, `docs/decisions.md`).** Reading A below (training-set licenses infect MIT/Apache weights) is withdrawn. If the checkpoint files are MIT, Apache-2.0, BSD, or ISC, they may be used for Track B synthetic data. OpenRAIL++, Hunyuan, NC, and commercial-API terms in this audit still block. The findings and Table 1 stay as a license catalog; status for Apache/MIT-tagged weights follows the new rule, not the 2026-12-22 Track B verdicts.
 
 ## Findings
 
-I found no pretrained talking-head or lip-sync generator that can be accepted for Track B training-data generation. Every strong checkpoint was trained on LRS2, VoxCeleb, HDTF, VFHQ, CelebV-HQ or unnamed internet video, or carries an OpenRAIL / Hunyuan-community / non-commercial grant, or both. Commercial APIs (HeyGen, Hedra, Sync Labs, OmniHuman) are out of scope for a commercial-API-free pipeline and their terms either bar competing products, grant the vendor a training license over inputs and outputs, or both.
+I found no pretrained talking-head or lip-sync generator that can be accepted for Track B training-data generation **under the 2026-12-22 conservative reading**. Every strong checkpoint was trained on LRS2, VoxCeleb, HDTF, VFHQ, CelebV-HQ or unnamed internet video, or carries an OpenRAIL / Hunyuan-community / non-commercial grant, or both. Commercial APIs (HeyGen, Hedra, Sync Labs, OmniHuman) are out of scope for a commercial-API-free pipeline and their terms either bar competing products, grant the vendor a training license over inputs and outputs, or both.
 
 Permissive *code* exists and is reusable: MuseTalk (MIT, training scripts released 2025-04-05), LatentSync (Apache-2.0, training scripts included) and IP_LAP (Apache-2.0). Those scripts can be run on video we own. They do not make the published checkpoints acceptable.
 
