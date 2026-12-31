@@ -154,7 +154,7 @@ def transcribe(wavs: list[Path], args, scratch: Path) -> dict[str, dict]:
     listing.write_text("".join(f"{w}\n" for w in wavs), encoding="utf-8")
     cmd = [str(args.asr_bin), "-m", str(args.model), "--backend", args.backend,
            "--threads", str(args.threads), "--batch", str(listing), "--batch-jsonl",
-           "--timestamps", "segment"]
+           "--batch-size", str(args.batch_size), "--timestamps", "segment"]
     done = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
     if done.returncode != 0:
         raise SystemExit(f"ASR failed ({done.returncode}): {done.stderr[-2000:]}")
@@ -237,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sample", type=int, help="validate a random sample of N clips")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--chunk", type=int, default=16, help="clips per ASR process")
+    parser.add_argument("--batch-size", type=int, default=8,
+                        help="utterances per transcribe_run_batch (measured peak 8, 1 process)")
     parser.add_argument("--refetch", action="store_true")
     parser.add_argument("--sleep", type=float, nargs=2, default=list(yf.DEFAULT_SLEEP),
                         metavar=("MIN", "MAX"), help="jittered sleep before each refetch")

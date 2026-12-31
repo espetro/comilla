@@ -49,6 +49,26 @@ DEFAULT_LEAD_S = 0.3  # padding around the caption span so words are not clipped
 # 0 s loses the last word in ASR far more often, 0.05 s recovers most without extra words.
 TAIL_OVERLAP_S = 0.05
 DEFAULT_SLEEP = (4.0, 8.0)  # jittered seconds between yt-dlp invocations
+# Frontends that still speak watch?v= ids. Direct youtube.com first; the rest are
+# fallbacks when Google bot-checks this egress. Override instances with env.
+INVIDIOUS = os.environ.get("COMILLA_INVIDIOUS", "https://yewtu.be")
+PIPED = os.environ.get("COMILLA_PIPED", "https://piped.video")
+
+
+def watch_urls(video_id: str) -> list[str]:
+    """Candidate watch URLs for one YouTube id. First success wins at fetch time."""
+    bases = [
+        "https://www.youtube.com",
+        INVIDIOUS.rstrip("/"),
+        PIPED.rstrip("/"),
+    ]
+    seen, urls = set(), []
+    for base in bases:
+        url = f"{base}/watch?v={video_id}"
+        if url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
 
 CC_LICENSE = re.compile(r"creative commons", re.IGNORECASE)
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -263,6 +283,19 @@ def video_info(url: str, path: Path) -> dict:
     return json.loads(done.stdout)
 
 
+def video_info_any(video_id: str, path: Path) -> tuple[dict, str]:
+    """Try youtube.com then Invidious/Piped. Returns (info, url used)."""
+    last: Exception | None = None
+    for url in watch_urls(video_id):
+        try:
+            return video_info(url, path), url
+        except Blocked as error:
+            last = error
+        except RuntimeError as error:
+            last = error
+    raise last or RuntimeError(f"yt-dlp -J failed for {video_id}")
+
+
 def fetch_cues(source: list[str], work: Path, vid: str, kind: str, fmt: str,
                lang: str) -> tuple[list[Cue], str]:
     """Download the caption track subs-only into work/captions and parse it. Caption
@@ -474,7 +507,6 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
     if not language_ok(row, args.lang, strict_original=not args.allow_original_mismatch):
         report.update(status="skipped", reason="language fields do not match")
         return report
-    url = f"https://www.youtube.com/watch?v={vid}"
     info_path = work / "info" / f"{vid}.json"
     timings: dict[str, float] = {}
     report["timings_s"] = timings
@@ -486,7 +518,7 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
         mark = time.monotonic()
 
     try:
-        info = video_info(url, info_path)
+        info, url = video_info_any(vid, info_path)
         lap("info")
         report["duration_s"] = info.get("duration")
         track = pick_caption_track(info, args.lang)

@@ -40,6 +40,7 @@ See `CONTRIBUTING.md` for the full check list and `docs/evaluation.md` for recog
 7. **Privacy invariant.** No video frames, audio or transcripts leave the device unless a user explicitly enables a feature that says so. History is opt-in, off by default, and never includes video.
 8. **Heavy work goes through the queue.** Long training runs, large downloads and heavy compiles are `coordinate` jobs per `~/rules/delegation.md`, not ad-hoc foreground processes.
 9. **Apple MPS is a shared resource.** Any job that touches the local GPU (training, probes, decode) runs under the `mps:gpu` lease so it serializes with the other projects on this machine instead of starving them: `coordinate run --key mps:gpu -- <cmd>`, or enqueue the job so it queues rather than blocks. The lease slot lives in `~/.config/coordinate/config.toml`. `ops/mps/probe.py` is the sanctioned entry point for MPS probes.
+10. **Harvest lanes are separate.** YouTube fetch (`yt-fetch`, cap 2) is the rate-limited lane. GRID/AMI crop, ranking, and fingerprint jobs use `cpu-crop` and must not `--wait-on` a YouTube event. AMI HTTP uses `ami-http` (cap 1). Do not park English SSL behind GRID or AMI. Crop workers share an OUT_DIR only via `--shard I/N` and append-only `manifest.jsonl`. See `~/rules/harvest.md`.
 
 ## Milestone position
 
