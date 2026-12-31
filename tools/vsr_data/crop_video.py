@@ -14,6 +14,7 @@ Needs ffmpeg with libx264 on PATH. Runs on CPU.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -67,9 +68,44 @@ def atomic_jsonl(path: Path, rows: list[dict]) -> None:
     try:
         tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
                        encoding="utf-8")
+        with tmp.open("rb") as handle:
+            os.fsync(handle.fileno())
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def parse_shard(text: str) -> tuple[int, int]:
+    index, _, count = text.partition("/")
+    if not (index.isdigit() and count.isdigit() and int(index) < int(count)):
+        raise argparse.ArgumentTypeError("expected I/N with 0 <= I < N")
+    return int(index), int(count)
+
+
+def clip_shard(clip_id: str, count: int) -> int:
+    """Stable worker assignment. Same clip always lands on the same shard."""
+    return int(hashlib.md5(clip_id.encode(), usedforsecurity=False).hexdigest(), 16) % count
+
+
+def append_jsonl(path: Path, row: dict) -> None:
+    """One object, one line, flocked and fsynced. Shards share a manifest without a rewrite."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(row, ensure_ascii=False) + "\n"
+    with path.open("a", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def video_timestamp_ms(previous_ms: int, frame_s: float) -> int:
+    """Strictly increasing milliseconds for MediaPipe RunningMode.VIDEO.
+
+    Isolated crop clips stay on FaceLandmarker IMAGE mode (the Swift still-frame
+    contract). Live capture uses VIDEO; timestamps must never reset or go backwards.
+    """
+    ms = max(0, int(round(float(frame_s) * 1000.0)))
+    return ms if ms > previous_ms else previous_ms + 1
 
 
 def resume_records(out: Path) -> tuple[list[dict], dict[tuple[str, str], dict]]:
@@ -77,19 +113,26 @@ def resume_records(out: Path) -> tuple[list[dict], dict[tuple[str, str], dict]]:
 
     Failed clips are retried: a transient unreadable download must not be made
     permanent. clip_id is unique inside a crop batch, so it is the resume key.
+    Duplicate lines (crash after a retry, or overlapping shards) keep the first
+    row that still has a crop. A row whose crop file is gone is retried.
     """
     manifest = out / "manifest.jsonl"
-    done = [json.loads(line) for line in manifest.read_text(encoding="utf-8").split("\n")
-            if line.strip()] if manifest.exists() else []
+    done: list[dict] = []
     seen: dict[tuple[str, str], dict] = {}
-    for row in done:
+    if not manifest.is_file():
+        return done, seen
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
         key = (dataset_name(row["provenance_id"]), row["clip_id"])
         if key in seen:
-            raise SystemExit(f"{manifest}: duplicate clip {row['clip_id']}; resume needs one row per clip")
+            continue
         crop = out / row.get("crop_path", "")
         if not crop.is_file():
-            raise SystemExit(f"{manifest}: missing accepted crop {crop}; do not discard it during a run")
+            continue
         seen[key] = row
+        done.append(row)
     return done, seen
 
 
@@ -414,18 +457,19 @@ class Tokenizer:
 
 
 def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: Path = REGISTER,
-            min_coverage: float = 0.9, max_frames: int = 600) -> tuple[int, int]:
+            min_coverage: float = 0.9, max_frames: int = 600,
+            shard: tuple[int, int] = (0, 1)) -> tuple[int, int]:
     """Returns (total accepted clips, skips in this run).
 
     An existing output is a resumable batch: accepted clips keep their crops
     and are skipped without reading the deleted source section. Failed clips
-    are attempted again when their source still exists. Only one crop process
-    may own a batch at a time.
+    are attempted again when their source still exists. Several processes may
+    share one OUT_DIR when each is given a distinct --shard I/N.
     """
     rows = load_manifest(manifest, register)
+    index, count = shard
     out.mkdir(parents=True, exist_ok=True)
     done, seen = resume_records(out)
-    total_done = len(done)
     skipped = []
     labels = {split: [] for split in SPLITS}
     for previous in done:
@@ -435,6 +479,8 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
             labels[previous["split"]].append(
                 f"{dataset},{relative},{previous['frames']},{tokenizer(previous['text'])}")
     for row in rows:
+        if clip_shard(row["clip_id"], count) != index:
+            continue
         key = (dataset_name(row["provenance_id"]), row["clip_id"])
         if key in seen:
             continue
@@ -447,9 +493,10 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
             source = manifest.parent / row["video_path"]  # absolute paths stay absolute
             crops, coverage, start = crop_clip(source, landmarks, min_coverage, max_frames)
         except Skip as reason:
-            skipped.append({"clip_id": row["clip_id"], "video_path": row["video_path"], "reason": str(reason)})
+            skip = {"clip_id": row["clip_id"], "video_path": row["video_path"], "reason": str(reason)}
+            skipped.append(skip)
             print(f"skip {row['clip_id']}: {reason}", file=sys.stderr)
-            atomic_jsonl(out / "skipped.jsonl", skipped)
+            append_jsonl(out / "skipped.jsonl", skip)
             continue
         video = out / dataset / relative
         write_video(video, crops)
@@ -468,13 +515,12 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
                     "frames": len(crops), "face_coverage": round(coverage, 4), "audio": audio}
         done.append(accepted)
         seen[key] = accepted
-        # A timeout loses at most the current clip, not the preceding batch.
-        atomic_jsonl(out / "manifest.jsonl", done)
+        # A timeout loses at most the current clip. Shards append; they do not rewrite.
+        append_jsonl(out / "manifest.jsonl", accepted)
         if tokenizer:
             atomic_labels(out / "labels", labels)
-    atomic_jsonl(out / "manifest.jsonl", done)
-    atomic_jsonl(out / "skipped.jsonl", skipped)
-    atomic_labels(out / "labels", labels)
+    if tokenizer:
+        atomic_labels(out / "labels", labels)
     held_out = {r["speaker_id"] for r in done if r["split"] != "train"}
     shared = sorted(held_out & {r["speaker_id"] for r in done if r["split"] == "train"})
     if shared:
@@ -505,13 +551,16 @@ def main() -> int:
     parser.add_argument("--model-cache", type=Path, default=Path.home() / ".cache" / "comilla")
     parser.add_argument("--register", type=Path, default=REGISTER,
                         help="provenance register to gate against (default: the repo's)")
+    parser.add_argument("--shard", type=parse_shard, default=(0, 1),
+                        help="I/N: this process takes clips whose md5(clip_id) % N == I")
     args = parser.parse_args()
     if bool(args.spm_model) != bool(args.units):
         parser.error("--spm-model and --units go together")
     tokenizer = Tokenizer(args.spm_model, args.units) if args.units else None
     done, skipped = convert(args.manifest, args.out, landmarks=Landmarks(model_path(args.model_cache)),
                             tokenizer=tokenizer, register=args.register,
-                            min_coverage=args.min_coverage, max_frames=args.max_frames)
+                            min_coverage=args.min_coverage, max_frames=args.max_frames,
+                            shard=args.shard)
     print(f"{done} clips written to {args.out}, {skipped} skipped")
     return 0 if done else 1
 

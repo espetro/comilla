@@ -11,6 +11,7 @@ tokenizer. The first run downloads the pinned face model. The Swift parity test 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import errno
 import importlib.util
 import json
@@ -38,6 +39,8 @@ import consolidate
 import crop_video as cv
 import dataset_manifest as dm
 import export_history
+import hours_en
+import ingest_grid as ig
 import harvest_queue as hq
 import kaggle_export as ke
 import refetch_audio as ra
@@ -252,8 +255,9 @@ class Converter(unittest.TestCase):
             (self.folder / "face-away.mp4").rename(original)
         self.assertEqual((done, skipped), (2, 0))
         self.assertEqual((out / "manifest.jsonl").read_text().count("\n"), 2)
-        skipped_text = (out / "skipped.jsonl").read_text()
-        self.assertEqual(json.loads(skipped_text) if skipped_text else [], [])
+        skipped_path = out / "skipped.jsonl"
+        skipped_text = skipped_path.read_text() if skipped_path.is_file() else ""
+        self.assertEqual([json.loads(line) for line in skipped_text.splitlines() if line.strip()], [])
         self.assertTrue(first["crop_path"])
 
     def test_real_register_parses(self):
@@ -1474,6 +1478,134 @@ class JsonlLineSeparatorTests(unittest.TestCase):
                 self.assertEqual([r["video_id"] for r in bw.jsonl(path)], ["abc"])
                 self.assertEqual(yf.load_candidates(path, None)[0]["title"], row["title"])
                 self.assertEqual(yf.load_report_statuses(path), {"abc": "done"})
+
+
+class HarvestDurability(unittest.TestCase):
+    """Concurrency, resume, and budget contracts for sharded harvest."""
+
+    def test_clip_shard_covers_every_worker_and_is_stable(self):
+        count = 4
+        hits = {cv.clip_shard(f"clip-{i}", count) for i in range(400)}
+        self.assertEqual(hits, set(range(count)))
+        for i in range(50):
+            self.assertEqual(cv.clip_shard(f"clip-{i}", count), cv.clip_shard(f"clip-{i}", count))
+
+    def test_video_timestamps_are_strictly_increasing(self):
+        previous = -1
+        series = []
+        for frame_s in (0.0, 0.0, 0.04, 0.04, 1.0, 0.5):
+            previous = cv.video_timestamp_ms(previous, frame_s)
+            series.append(previous)
+        self.assertEqual(series, [0, 1, 40, 41, 1000, 1001])
+        self.assertEqual(len(series), len(set(series)))
+
+    def test_append_jsonl_keeps_every_concurrent_row(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        path = folder / "manifest.jsonl"
+        workers, per_worker = 8, 40
+
+        def write(worker: int) -> None:
+            for i in range(per_worker):
+                cv.append_jsonl(path, {"worker": worker, "i": i})
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(write, range(workers)))
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(rows), workers * per_worker)
+        self.assertEqual(len({(r["worker"], r["i"]) for r in rows}), workers * per_worker)
+
+    def test_resume_keeps_the_first_row_that_still_has_a_crop(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        crop = folder / "fixture/fixture_video/good.mp4"
+        crop.parent.mkdir(parents=True)
+        crop.write_bytes(b"crop")
+        first = {"provenance_id": "Fixture", "clip_id": "good", "crop_path": "fixture/fixture_video/good.mp4",
+                 "frames": 10}
+        second = {**first, "frames": 99}
+        ghost = {"provenance_id": "Fixture", "clip_id": "gone",
+                 "crop_path": "fixture/fixture_video/gone.mp4", "frames": 1}
+        (folder / "manifest.jsonl").write_text(
+            json.dumps(first) + "\n" + json.dumps(second) + "\n" + json.dumps(ghost) + "\n")
+        done, seen = cv.resume_records(folder)
+        self.assertEqual([r["frames"] for r in done], [10])
+        self.assertEqual(seen[("fixture", "good")]["frames"], 10)
+        self.assertNotIn(("fixture", "gone"), seen)
+
+    def test_record_is_safe_for_concurrent_miners(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+
+        def write(video: str) -> None:
+            sp_.record(folder, [{"video_id": video, "n": 1}], {"video_id": video, "status": "done"})
+
+        ids = [f"v{i}" for i in range(24)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(write, ids))
+        rows = list(sp_.jsonl(folder / sp_.MANIFEST))
+        reports = list(sp_.jsonl(folder / sp_.REPORT))
+        self.assertEqual(sorted(r["video_id"] for r in rows), sorted(ids))
+        self.assertEqual(sorted(r["video_id"] for r in reports), sorted(ids))
+
+    def test_mine_budget_zero_is_unlimited(self):
+        self.assertFalse(sp_.mine_budget_hit(0, 0, 0.0, 0.0, now=10_000.0))
+        self.assertTrue(sp_.mine_budget_hit(10, 10, 0.0, 0.0, now=0.0))
+        self.assertTrue(sp_.mine_budget_hit(0, 0, 0.0, 1.0, now=61.0))
+        self.assertFalse(sp_.mine_budget_hit(9, 10, 0.0, 1.0, now=30.0))
+
+    def test_candidate_limit_zero_takes_every_unused_row(self):
+        row = {"license": "Creative Commons Attribution",
+               "transcription_language": "en", "original_language": "en"}
+        rows = [{**row, "video_id": f"id{i}", "channel_id": "ch"} for i in range(12)]
+        out = sp_.new_sources(rows, {"id0"}, 0)
+        self.assertEqual([r["video_id"] for r in out], [f"id{i}" for i in range(1, 12)])
+
+    def test_watch_urls_try_youtube_then_frontends(self):
+        urls = yf.watch_urls("abc123")
+        self.assertEqual(urls[0], "https://www.youtube.com/watch?v=abc123")
+        self.assertIn("watch?v=abc123", urls[1])
+        self.assertEqual(len(urls), len(set(urls)))
+
+    def test_video_info_any_uses_the_first_url_that_works(self):
+        tried = []
+
+        def fake_info(url, path):
+            tried.append(url)
+            if "youtube.com" in url:
+                raise yf.Blocked("bot_check", "confirm you are not a bot")
+            return {"id": "abc123", "duration": 12}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.object(yf, "video_info", side_effect=fake_info):
+                info, url = yf.video_info_any("abc123", Path(tmp) / "info.json")
+        self.assertEqual(info["duration"], 12)
+        self.assertNotIn("youtube.com", url)
+        self.assertGreaterEqual(len(tried), 2)
+
+    def test_hours_count_unique_clip_ids(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        path = folder / "manifest.jsonl"
+        rows = [
+            {"clip_id": "a", "frames": 25, "speaker_id": "s3"},
+            {"clip_id": "a", "frames": 25, "speaker_id": "s3"},
+            {"clip_id": "b", "frames": 50, "speaker_id": "s5"},
+        ]
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        hours, clips, speakers = hours_en.crop_batch_hours(path)
+        self.assertEqual((clips, speakers), (2, {"s3", "s5"}))
+        self.assertAlmostEqual(hours, 75 / 25 / 3600)
+
+    def test_grid_hold_outs_are_not_training(self):
+        self.assertTrue(ig.HOLD_OUT <= {"s1", "s2", "s4", "s29"})
+        self.assertFalse(set(ig.training_speakers()) & ig.HOLD_OUT)
+        self.assertNotIn("s21", ig.training_speakers())
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        align = folder / "bbaf2n.align"
+        align.write_text("0 100 sil\n100 200 bin\n200 300 sp\n300 400 blue\n400 500 sil\n")
+        self.assertEqual(ig.transcript(align), "bin blue")
 
 
 if __name__ == "__main__":

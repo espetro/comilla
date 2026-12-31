@@ -46,6 +46,7 @@ MIN_SEGMENT_S = 2.0
 MAX_SEGMENT_S = 15.9  # keeps the 25 fps resample within auto_avsr's 400 frames
 MAX_FRAMES = 400
 MIN_CORRELATION = 0.6  # between consecutive probes' colour histograms; below is a shot change
+EMPTY_ABORT_S = 90.0  # stop probing when the first 90 s have no talking face
 
 
 @dataclass(frozen=True)
@@ -140,6 +141,8 @@ def probe_video(path: Path, landmarks, interval: float = PROBE_S,
                 cut = cut or jumped(anchors, face)
             probes.append(Probe(now, face is not None, cut))
             histogram, anchors = current, face
+            if now >= EMPTY_ABORT_S and not any(p.face for p in probes):
+                break
     finally:
         capture.release()
     return probes
@@ -227,15 +230,22 @@ def usable(row: dict, statuses: dict[str, str]) -> str | None:
 
 def download(video_id: str, work: Path) -> Path | None:
     work.mkdir(parents=True, exist_ok=True)
-    done = yf.run_ytdlp(["-f", "b[height<=480]/b", "--max-filesize", "400M",
-                         "-o", str(work / "%(id)s.%(ext)s"),
-                         f"https://www.youtube.com/watch?v={video_id}"], timeout=900)
-    matches = [p for p in work.glob("*") if p.name.startswith(f"{video_id}.")
-               and p.suffix in (".mp4", ".mkv", ".webm")]
-    if done.returncode or not matches:
-        print(done.stderr.strip()[-300:], file=sys.stderr)
-        return None
-    return matches[0]
+    last = None
+    for i, url in enumerate(yf.watch_urls(video_id)):
+        if i:
+            time.sleep(random.uniform(*yf.DEFAULT_SLEEP))
+        done = yf.run_ytdlp(["-f", "b[height<=480]/b", "--max-filesize", "400M",
+                             "-o", str(work / "%(id)s.%(ext)s"), url], timeout=900)
+        last = done
+        matches = [p for p in work.glob("*") if p.name.startswith(f"{video_id}.")
+                   and p.suffix in (".mp4", ".mkv", ".webm")]
+        if not done.returncode and matches:
+            return matches[0]
+        err = (done.stderr or "").strip()[-200:]
+        print(f"fetch miss {url}: {err}", file=sys.stderr)
+    if last is not None and last.stderr:
+        print(last.stderr.strip()[-300:], file=sys.stderr)
+    return None
 
 
 @contextlib.contextmanager
@@ -264,6 +274,16 @@ def shard(text: str) -> tuple[int, int]:
     return int(index), int(count)
 
 
+def mine_budget_hit(attempted: int, max_videos: int, started: float, max_minutes: float,
+                    now: float | None = None) -> bool:
+    """True when this process should not start another video. 0 means that bound is off."""
+    if max_videos > 0 and attempted >= max_videos:
+        return True
+    if max_minutes > 0 and (now if now is not None else time.monotonic()) >= started + max_minutes * 60:
+        return True
+    return False
+
+
 def mine(args: argparse.Namespace) -> int:
     pool = args.pool.resolve()
     pool.mkdir(parents=True, exist_ok=True)
@@ -275,9 +295,9 @@ def mine(args: argparse.Namespace) -> int:
     seen = {r["video_id"] for r in reports if r["status"] == "done"}
     index, count = args.shard
     failures, attempted = 0, 0
-    deadline = time.monotonic() + args.max_minutes * 60
+    started = time.monotonic()
     for row in jsonl(args.sources)[index::count]:
-        if attempted >= args.max_videos or time.monotonic() > deadline:
+        if mine_budget_hit(attempted, args.max_videos, started, args.max_minutes):
             break
         reason = usable(row, statuses)
         if reason:
@@ -309,6 +329,17 @@ def mine(args: argparse.Namespace) -> int:
                         partial.unlink()
         failures = failures + 1 if source is None else 0
         reports = record(pool, new, report)
+        drop = {
+            "video_id": report["video_id"],
+            "status": report.get("status"),
+            "reason": report.get("reason") or (
+                "no_face_segments" if report.get("status") == "done" and not new else
+                "rejected_segments" if report.get("rejected") else None),
+            "rejected": report.get("rejected") or {},
+            "segments": report.get("segments", len(new)),
+        }
+        if drop["reason"]:
+            cv.append_jsonl(work / "skipped.jsonl", drop)
         print(json.dumps(report), file=sys.stderr, flush=True)
         if failures >= 5:
             print("5 downloads failed in a row (rate limit?); stopping", file=sys.stderr)
@@ -365,7 +396,7 @@ def new_sources(candidates: list[dict], used: set[str], limit: int,
     rows = []
     for row in sorted(candidates, key=lambda r: speaker_of(r) not in prefer):
         video = str(row.get("video_id", ""))
-        if len(rows) >= limit:
+        if limit > 0 and len(rows) >= limit:
             break
         if (not yf.SAFE_ID.fullmatch(video) and not video.startswith(("-", "_"))) or video in used \
                 or not yf.license_ok(row) or not yf.language_ok(row, "en"):
@@ -401,7 +432,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("candidates", type=Path, help="JSONL of YouTube-Commons rows")
     p.add_argument("bulk", type=Path, help="fetch work dirs whose videos are excluded")
     p.add_argument("out", type=Path)
-    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--limit", type=int, default=500,
+                   help="new unused ids to write; 0 means all unused")
     p.add_argument("--pool", type=Path, default=DEFAULT_POOL,
                    help="skip its videos and put channels that yielded clips first")
     p.set_defaults(run=candidates)
@@ -412,8 +444,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="downloads and temporary sections; default POOL_DIR/downloads")
     p.add_argument("--shard", type=shard, default=(0, 1),
                    help="I/N: mine every N-th source from I, so N miners can share a pool")
-    p.add_argument("--max-videos", type=int, default=10)
-    p.add_argument("--max-minutes", type=float, default=60.0, help="start no video after this")
+    p.add_argument("--max-videos", type=int, default=500,
+                   help="videos this process may start; 0 means no count cap")
+    p.add_argument("--max-minutes", type=float, default=720.0,
+                   help="minutes after which no new video is started; 0 means no time cap")
     p.add_argument("--min-free-gib", type=float, default=5.0)
     p.add_argument("--model-cache", type=Path, default=Path.home() / ".cache" / "comilla")
     p.add_argument("--register", type=Path, default=REGISTER)

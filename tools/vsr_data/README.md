@@ -6,7 +6,10 @@ Turns a video plus its transcript into the layout auto_avsr trains on. Used by M
 
 ```bash
 uv run tools/vsr_data/crop_video.py manifest.jsonl OUT_DIR
+uv run tools/vsr_data/crop_video.py manifest.jsonl OUT_DIR --shard 0/4
 uv run tools/vsr_data/crop_video.py manifest.jsonl OUT_DIR --spm-model vocab.model --units vocab_units.txt
+uv run tools/vsr_data/ingest_grid.py manifest DST DST/crop-manifest.jsonl
+uv run tools/vsr_data/hours_en.py --root /Volumes/sddhub/agents/comilla-datasets
 uv run tools/vsr_data/export_history.py --history "$HOME/Library/Application Support/Comilla/history.jsonl" --out DIR
 uv run tools/vsr_data/to_auto_avsr.py convert EXPORT_DIR OUT_ROOT
 uv run tools/vsr_data/to_auto_avsr.py verify OUT_ROOT
@@ -239,7 +242,11 @@ uv run tools/vsr_data/consolidate.py "$DATA" /Volumes/Sandisk/agents/tmp/comilla
   --captions "$ROOT"/work*
 ```
 
-`youtube_fetch.py` extracts each video once, asks for all its sections in one `yt-dlp` call, and with `--cache-dir DIR` keeps the sections so a later run does not download them again. A bot check or 429 exits 75 and leaves the video untried.
+`youtube_fetch.py` extracts each video once, asks for all its sections in one `yt-dlp` call, and with `--cache-dir DIR` keeps the sections so a later run does not download them again. A bot check or 429 tries Invidious then Piped (`watch_urls`) before exiting 75 and leaving the video untried.
+
+`crop_video.py` appends each accepted row to `manifest.jsonl` (flock + fsync) and takes `--shard I/N` so several `cpu-crop` workers share one OUT_DIR. Do not rewrite the file from a shard.
+
+GRID speakers `s1`/`s2`/`s4`/`s29` stay out of `ingest_grid.py` training manifests. AMI ingest is `ingest_ami.py`. Neither crop job should `--wait-on` a YouTube fetch.
 
 For long harvests, `harvest_queue.py` runs fetch, crop and STT from a SQLite queue that survives being killed, retries failed videos with backoff, pauses on a block and stops after `--max-blocks` in a row. Run it as a coordinate job:
 
@@ -293,14 +300,14 @@ SSL pretraining needs video and audio only, so `ssl_pool.py` ignores captions. I
 
 ```bash
 uv run tools/vsr_data/ssl_pool.py sources DATA_ROOT BULK_DIR sources.jsonl --max-duration 1200
-uv run tools/vsr_data/ssl_pool.py candidates ranked.jsonl BULK_DIR new.jsonl --limit 8
-uv run tools/vsr_data/ssl_pool.py mine sources.jsonl --max-videos 20   # pool: ~/comilla-datasets/comilla-ssl-pool
+uv run tools/vsr_data/ssl_pool.py candidates ranked.jsonl BULK_DIR new.jsonl --limit 500
+uv run tools/vsr_data/ssl_pool.py mine sources.jsonl --max-videos 500 --max-minutes 720
 uv run ops/vsr_train/ssl_prepare.py OUT_DIR ~/comilla-datasets/comilla-ssl-pool/pool_manifest.jsonl --limit 1000000
 ```
 
 Downloads and temporary sections are deleted per video. To keep them off the internal disk, pass `--work /Volumes/<name>/agents/tmp/<task>` to `mine`.
 
-`sources` lists videos that already gave labeled clips, with those sections, so the report can say how much time is new. `candidates` turns unfetched CC, English rows into the same shape. `mine` takes any JSONL rows with `video_id`, `speaker_id`, `license` and `provenance_id` (plus `video_path` for a local file), applies the register and CC licence gates, downloads one video at a time, deletes it after cropping and stops under 5 GiB free. Run it as a coordinate job. It resumes: finished videos are listed in `videos.jsonl`.
+`sources` lists videos that already gave labeled clips, with those sections, so the report can say how much time is new. `candidates` turns unfetched CC, English rows into the same shape (`--limit 0` writes every unused id). `mine` takes any JSONL rows with `video_id`, `speaker_id`, `license` and `provenance_id` (plus `video_path` for a local file), applies the register and CC licence gates, downloads one video at a time through `watch_urls`, deletes it after cropping and stops under 5 GiB free. It aborts a probe after 90 s with no face. Defaults are an overnight job (`--max-videos 500`, `--max-minutes 720`); `0` on either flag turns that bound off. Five download failures in a row still stop the process. The old 25/170 wrapper was a first-wave safety cap, not a pool limit. Run it as a coordinate job on `yt-fetch`. It resumes: finished videos are listed in `videos.jsonl`.
 
 The pool is unlabeled only. Its rows carry `unlabeled: true` and live in `pool_manifest.jsonl`; never add them to a labeled, eval or fine-tuning set. Keep its CC BY attribution (`license`, `video_id`, `speaker_id` in each row) with anything trained on it.
 
