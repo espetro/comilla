@@ -1,0 +1,125 @@
+# Data quality metrics, audit trail and synthetic data for VSR training sets
+
+Date: 2026-12-31. Desk research plus a reading of our own tools. No data was mined, labelled or trained for this note. Word error figures quoted from papers are on English benchmarks unless stated.
+
+## Summary
+
+- Every drop, from candidate ranking to the final dataset row, should leave one row in one ledger with a reason code. Today the harvest queue has that ledger, the SSL pool and the caption checker keep their own files, and drops made before a video reaches the queue are not recorded anywhere.
+- Most quality checks can run on either language. The language-specific parts are text normalisation, caption cleanup and the choice of a speech recogniser for the language.
+- Some checks can be backfilled on data we already hold without fetching anything. Others need the source video, which the SSL pool did not keep.
+- Synthetic video is best used as real recorded speech animated onto faces, trained on first, with the final training stage and all test data real. One paper reports good results that way (arXiv 2303.17200).
+- Parakeet Ultra (moondream/parakeet-ultra) covers 25 languages including Spanish and is faster on the publisher's benchmarks than the Parakeet v3 we use now. It is not yet in the provenance register.
+
+## 1. What each tool records today
+
+| Tool | Where decisions are recorded | Gaps |
+|---|---|---|
+| `harvest_queue.py` | `WORK/harvest.sqlite`, append-only `events` table with stage, outcome, reason and detail | Candidate ranking, caption windowing and dataset builds are not in the ledger (README) |
+| `candidate_filter.py` | None | A video dropped here leaves no trace |
+| `youtube_fetch.py` face prefilter | Ledger event when it runs inside the queue | Same check run by a lane script outside the queue is unrecorded |
+| `asr_validate.py` | One row per clip: verdict, reasons, mismatch numbers, recogniser text and model name | Normalisation rules are English-oriented (fillers, spelled digits) |
+| `ssl_pool.py` | `videos.jsonl` with counts per video and per-reason counts; clip rows in `pool_manifest.jsonl` with `face_coverage` | No row per dropped span. Face count and eye distance are not stored per clip. |
+| Language ID on the pool | `lid.jsonl` and the quarantine folder in a work directory | The verdict is not copied into the dataset, so the dataset alone cannot show why a clip is absent |
+| `stt_tree.py` | Keeps `pass` rows only; other verdicts stay in the verdict files | The dataset does not say how many clips were left out or why |
+| `dataset_manifest.py` | `excluded[]` with a reason per clip | Good |
+
+## 2. Checks to record from the next mining round
+
+Each clip gets one row with the fields below and one decision: `keep`, `keep_train_only`, `quarantine` or `reject`, plus a reason code and the tool version that produced it.
+
+### Language-invariant fields
+
+| Group | Fields |
+|---|---|
+| Source | `video_id`, channel, licence, `provenance_id`, caption kind, candidate rank score |
+| Language | Language ID verdict, model, score |
+| Face | Faces visible in the span, face coverage, eye distance in pixels, head motion, shot change count |
+| Speaker | Whether lip motion lines up with speech energy in the audio (active speaker check) |
+| Audio | Fraction of the clip with speech, noise estimate, music present |
+| Label | Source of the transcript, agreement score between the label and an independent recogniser |
+| Crop | Crop width, blur score, frame count, duration |
+| Overlap | Overlap in seconds with any labelled span from the same video |
+
+### Language-specific steps
+
+| Language | Step |
+|---|---|
+| es | Strip music and sound tags such as `[Música]`; keep accents and question marks; mark regional variants in the caption |
+| en | Remove fillers, spell out digits (both already in `asr_validate.py`) |
+| any | Use a recogniser that covers the language for the independent check |
+
+### Rules for the ledger
+
+- One SQLite file per wave, same schema as `harvest.sqlite`, written by every tool in the chain, including the candidate filter and the dataset build.
+- Never delete a row. A clip re-admitted later gets a new row that cites the earlier one.
+- Keep the media for every `quarantine` clip and for a random sample of `reject` clips, up to a fixed count per reason, so a decision can be reviewed later without a refetch.
+- Write a `quality-report.json` next to each dataset with counts per stage, outcome and reason, and the tool commit.
+- Sidecar files for backfilled checks never edit the original rows.
+
+## 3. Backfilling the data we already hold
+
+| Check | Possible without fetching | Needs |
+|---|---|---|
+| Language ID verdict copied into the pool dataset | Yes | Copy from the work directory `lid.jsonl` |
+| Transcript for each pool clip | Yes | Run the recogniser on the stored wav |
+| YouTube captions for mined videos | Yes, small fetch | Caption track only, no video download (the `ssl_pool.py transcripts` command on the wave 14 branch) |
+| Label against recogniser agreement | Yes for the Spanish trees (verdict files exist) | Nothing new |
+| Active speaker check | Yes | New tool: compare lip motion in the stored crops with speech energy in the stored wav |
+| Faces per span, eye distance | No | The pool kept only 96x96 crops; the source video is gone |
+| Blur score, frame count | Yes | Computed from stored crops |
+
+Cost: the offline checks need CPU time only. The caption fetch touches YouTube for about 100 videos and should wait for the go-ahead, since fetching is on hold.
+
+## 4. Techniques from the papers worth reusing
+
+Licensing is ignored here on purpose. Code licences were not checked; check before reuse.
+
+| Paper | Idea | What we would take |
+|---|---|---|
+| SynthVSR, arXiv 2303.17200 | Train a lip animation model with a lip-reading loss, animate real transcribed speech onto face photos, pretrain on it, then fine-tune on real video | Synthetic data as a first stage. With 30 h real and 3,652 h synthetic it reached 43.3% word error; with 438 h real, 36.7% fell to 27.9% |
+| SynthVSR ablations | Variety of face sources and amount of speech audio both matter; speech from a text-to-speech model also helps (36.7% to 32.9%) | Use many faces; text-to-speech speech is a fallback when real audio is short |
+| "Lip Readers Are Good Teachers but Blind Critics", arXiv 2612.05183 | Score generated video with a lip reader's likelihood of the script; add a term for drifting from the stock model, a temporal term and a reconstruction term | The same terms as accept tests for synthetic clips. Lip readers miss flicker, so pair them with a motion check |
+| Same paper | Use a second lip reader from another model family as a judge, calibrate on real clips, retire test sentences after one use | Our evaluation protocol for synthetic data |
+| LipGen, arXiv 2501.04204 | Synthetic lip video to add variety; an auxiliary viseme classification task | Optional auxiliary loss |
+| Whisper automatic labels, arXiv 2309.08535 | Recogniser used for language ID and labels on unlabelled video; reports results near human labels for Spanish and three other languages | Our labelling route for the pool |
+| mWhisper-Flamingo, arXiv 2502.01547 | Train with audio plus video and with each alone | Train on audio plus video, keep video-only inputs in the mix |
+| GLip, arXiv 2509.16031 | First align visual features to audio speech units, then learn the fine mapping | Two-stage curriculum if scratch training stays unstable |
+| Discrete visual speech units, arXiv 2401.09802 | Pretrain on discrete units instead of frames | Cheaper pretraining, later |
+
+## 5. Synthetic data: current approach and changes
+
+### Current approach
+
+The generator audit (`2026-12-22-lipsync-generator-audit.md`) found no pretrained talking-head generator we may use. The surviving path is video we own, plus CC0 recorded speech, plus a permissively licensed generator (MuseTalk code MIT, LatentSync and IP_LAP code Apache-2.0) retrained on the owned video. It was deferred behind real data.
+
+### Proposed changes
+
+1. Provenance per synthetic clip: generator name, commit and weights hash; identity source and consent reference; audio source and licence; text source; `label_source: synthetic`.
+2. Accept or reject each synthetic clip with these checks:
+   - A recogniser run on the clip's audio returns the script text within a threshold.
+   - Exactly one face is found and the mouth opens and closes more than a floor value across the clip.
+   - Frame-to-frame change stays inside bounds, to catch flicker.
+   - Lip motion lines up with speech energy.
+   - Once a lip reader of ours works, its score for the script. Research-only readers may be used as a measurement only if the register decision allows it.
+   - A person views a random sample from every batch.
+3. Mix: synthetic first, real last. Test and validation sets stay real. Start at no more than 8 parts synthetic to 1 real, the lower of the two ratios in SynthVSR, and watch validation error on real data when raising it.
+4. Preferred form: real recorded speech with transcripts, animated onto faces we may use. Keep mismatched audio and video out of the set.
+5. Storage: keep the 96x96 crops and the audio. Full-size generated frames are not stored.
+
+## 6. Transcription model
+
+| Model | Licence | Languages | Publisher's figures |
+|---|---|---|---|
+| `nvidia/parakeet-tdt-0.6b-v3` (in use, registered) | CC BY 4.0 | See register row | Open ASR average 6.26%, FLEURS Spanish 3.12% |
+| `moondream/parakeet-ultra` | CC BY 4.0 | 25, including es | Open ASR average 5.80%, FLEURS Spanish 2.72%; faster in the publisher's test |
+| `handy-computer/parakeet-ultra-gguf` | CC BY 4.0 | 25 | Q8_0 FLEURS Spanish 3.06% |
+
+- The figures are the publishers' own and were not reproduced here.
+- The Parakeet Ultra card does not mention language identification. Keep the separate language ID step (Whisper tiny, registered for that use only).
+- Parakeet Ultra is not in the register. It needs a row before use, with the GGUF hash recorded.
+
+## 7. Open questions
+
+- Which reason codes and thresholds become the standard. Propose a first set in the implementation PR.
+- Whether a research-only lip reader may be used to measure synthetic clips.
+- Whether caption validation for Spanish should move to Parakeet Ultra, and what agreement threshold replaces the English-tuned 0.30.
