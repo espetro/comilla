@@ -38,6 +38,7 @@ import consolidate
 import crop_video as cv
 import dataset_manifest as dm
 import export_history
+import harvest_queue as hq
 import kaggle_export as ke
 import refetch_audio as ra
 import ssl_pool as sp_
@@ -481,44 +482,6 @@ second cue
                          ("auto", "json3"))
         self.assertIsNone(yf.pick_caption_track(info, "es"))
 
-    def test_download_sections_maps_files_to_clip_ids(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            video_dir = Path(tmp) / "videos"
-            info_path = Path(tmp) / "v.info.json"
-            info_path.write_text("{}", encoding="utf-8")
-
-            def fake_ytdlp(args, timeout=600):
-                self.assertIn("--load-info-json", args)
-                self.assertEqual(args[args.index("--load-info-json") + 1], str(info_path))
-                out = Path(args[args.index("-o") + 1])
-                sections = [args[i + 1] for i, a in enumerate(args)
-                            if a == "--download-sections"]
-                self.assertEqual(len(sections), 3)
-                for spec in sections:
-                    start, end = spec.lstrip("*").split("-")
-                    (out.parent / f"vid9.s{start}-e{end}.mp4").write_bytes(b"x")
-                return subprocess.CompletedProcess(args, 0)
-
-            with unittest.mock.patch.object(yf, "run_ytdlp", side_effect=fake_ytdlp):
-                found = yf.download_sections(
-                    "https://example.invalid/v", info_path, video_dir,
-                    [("clip-a", 10.0, 20.0), ("clip-b", 30.5, 40.25), ("clip-c", 50.0, 55.0)],
-                    "b[height<=480]/b", "vid9")
-            self.assertEqual(sorted(found), ["clip-a", "clip-b", "clip-c"])
-            self.assertTrue(all(p.name.startswith(c) and p.suffix == ".mp4"
-                                for c, p in found.items()))
-            self.assertFalse(list(video_dir.glob("vid9.s*-e*.*")))
-
-    def test_download_sections_returns_empty_on_failure(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            def fake_ytdlp(args, timeout=600):
-                return subprocess.CompletedProcess(args, 1)
-            with unittest.mock.patch.object(yf, "run_ytdlp", side_effect=fake_ytdlp):
-                found = yf.download_sections(
-                    "https://example.invalid/v", Path(tmp) / "i.json", Path(tmp),
-                    [("clip-a", 1.0, 2.0)], "b", "vid9")
-            self.assertEqual(found, {})
-
     def test_storyboard_tiles_only_fetches_overlapping_fragments(self):
         sheet = np.zeros((10, 20, 3), dtype=np.uint8)  # 2 tiles of 10x10
         ok, encoded = cv2.imencode(".jpg", sheet)
@@ -560,6 +523,145 @@ second cue
         self.assertFalse(yf.prefilter_skip({0: 0.0, 1: 0.5}, 0.34))
         self.assertFalse(yf.prefilter_skip({0: 0.0, 1: None}, 0.34))
         self.assertFalse(yf.prefilter_skip({}, 0.34))
+
+
+class FakeYtdlp:
+    """Stands in for run_ytdlp: serves one video's info, captions and sections, and records calls."""
+
+    def __init__(self, block: str = ""):
+        self.calls, self.block = [], block
+
+    def __call__(self, args, timeout=600):
+        self.calls.append(args)
+        if self.block:
+            return subprocess.CompletedProcess(args, 1, "", f"WARNING: x\nERROR: [youtube] v: {self.block}")
+        if "-J" in args:
+            info = {"duration": 60, "subtitles": {"es": [{"ext": "json3"}]}}
+            return subprocess.CompletedProcess(args, 0, json.dumps(info), "")
+        template = args[args.index("-o") + 1]
+        if "--write-subs" in args:
+            events = [{"tStartMs": s, "dDurationMs": 8000, "segs": [{"utf8": "una frase"}]}
+                      for s in (1000, 20000)]
+            Path(template).parent.joinpath("vid.es.json3").write_text(json.dumps({"events": events}))
+        else:
+            for i, arg in enumerate(args):
+                if arg == "--download-sections":
+                    start = float(args[i + 1].lstrip("*").split("-")[0])
+                    Path(template.replace("%(section_start)s", str(start))
+                         .replace("%(ext)s", "mp4")).write_bytes(b"video")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+
+class HarvestQueue(unittest.TestCase):
+    ROW = {"video_id": "vid", "channel_id": "chan", "license": "Creative Commons Attribution",
+           "transcription_language": "es", "original_language": "es"}
+
+    def fetch(self, work: Path, ytdlp: FakeYtdlp, prefilter: float | None = None) -> dict:
+        args = argparse.Namespace(
+            lang="es", allow_original_mismatch=False, min_s=5.0, max_s=14.0, sleep=(0, 0),
+            windows_per_video=3, format="b", split="train", cache_dir=work / "cache",
+            face_prefilter=prefilter, model_cache=Path(tempfile.gettempdir()))
+        with unittest.mock.patch.object(yf, "run_ytdlp", ytdlp):
+            return yf.fetch_row(dict(self.ROW), work / "w", args, __import__("random").Random(0))
+
+    def test_one_extraction_one_section_call_then_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = FakeYtdlp()
+            report = self.fetch(Path(tmp), first)
+            self.assertEqual((report["status"], report["clips"]), ("done", 2))
+            self.assertEqual(len(first.calls), 3)  # -J, captions, both sections
+            self.assertEqual(first.calls[2].count("--download-sections"), 2)
+            self.assertIn("--load-info-json", first.calls[2])
+            self.assertEqual(set(report["timings_s"]), {"info", "captions", "sections"})
+            for video in (Path(tmp) / "w" / "videos").glob("*.mp4"):
+                video.unlink()  # as after a crop
+            second = FakeYtdlp()
+            report = self.fetch(Path(tmp), second)
+            self.assertEqual((report["clips"], report["cache_hits"]), (2, 2))
+            self.assertFalse(any("--download-sections" in c or "-J" in c for c in second.calls))
+
+    def test_face_prefilter_skips_only_on_positive_low_scores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for scores, expected in (({0: 0.0, 1: 0.02}, "skipped"),
+                                     ({0: 0.0, 1: 0.5}, "done"),
+                                     ({0: None, 1: None}, "done")):
+                with self.subTest(scores=scores), \
+                        unittest.mock.patch.object(yf, "storyboard_face_scores",
+                                                    return_value=scores):
+                    ytdlp = FakeYtdlp()
+                    report = self.fetch(Path(tmp) / str(expected) / str(scores), ytdlp,
+                                        prefilter=0.1)
+                    self.assertEqual(report["status"], expected)
+                    self.assertIn("prefilter", report)
+                    self.assertEqual(any("--download-sections" in c for c in ytdlp.calls),
+                                     expected == "done")
+
+    def test_block_is_not_a_video_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for message, kind in (("Please sign in. This helps protect our community.", "bot_check"),
+                                  ("HTTP Error 429: Too Many Requests", "rate_limited")):
+                with self.assertRaises(yf.Blocked) as caught:
+                    self.fetch(Path(tmp), FakeYtdlp(message))
+                self.assertEqual(caught.exception.kind, kind)
+            report = self.fetch(Path(tmp), FakeYtdlp("Video unavailable"))
+            self.assertIn("Video unavailable", report["reason"])
+
+    def test_ledger_backs_off_then_gives_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = hq.Ledger(Path(tmp) / "h.sqlite")
+            self.assertEqual(ledger.add([self.ROW, self.ROW]), 1)
+            self.assertIsNotNone(ledger.claim(0))
+            failure = {"video_id": "vid", "status": "failed", "reason": "gone"}
+            ledger.settle_fetch(dict(failure), now=0, max_attempts=2, backoff_s=10)
+            self.assertIsNone(ledger.claim(9))
+            self.assertIsNotNone(ledger.claim(10))
+            ledger.settle_fetch(dict(failure), now=10, max_attempts=2, backoff_s=10)
+            self.assertEqual(ledger.count("failed"), 1)
+            self.assertIn("gone", hq.report_text(ledger))
+
+    def test_diagnose(self):
+        spanish = "es que la verdad es que no se puede con los de la calle"
+        base = {"verdict": "reject", "language": "es", "caption": spanish, "reasons": ["text_mismatch"],
+                "caption_words": 13, "asr_words": 13, "asr_text": spanish}
+        self.assertEqual(hq.diagnose(base), "word_differences_large")
+        english = "and the truth is that you can not do this with them"
+        self.assertEqual(hq.diagnose({**base, "asr_text": english}), "asr_language_drift")
+        self.assertEqual(hq.diagnose({**base, "caption": english, "asr_text": english}),
+                         "caption_other_language")
+        self.assertEqual(hq.diagnose({**base, "asr_words": 3, "asr_text": "vale"}), "asr_heard_much_less")
+        self.assertEqual(hq.diagnose({**base, "reasons": ["no_speech"]}), "no_speech")
+        self.assertEqual(hq.diagnose({**base, "verdict": "pass"}), "ok")
+
+    def test_run_records_every_clip(self):
+        def tool(ledger, stage, command):
+            data = Path(command[4] if stage == "crop" else command[3])
+            if stage == "crop":
+                rows = hq.jsonl(Path(command[3]))
+                (data).mkdir(parents=True, exist_ok=True)
+                (data / "manifest.jsonl").write_text(json.dumps(rows[0]) + "\n")
+                (data / "skipped.jsonl").write_text(json.dumps(
+                    {"clip_id": rows[1]["clip_id"], "reason": "one face in 0% of frames"}) + "\n")
+            else:
+                clip_id = hq.jsonl(data / "manifest.jsonl")[0]["clip_id"]
+                Path(command[command.index("--out") + 1]).write_text(json.dumps(
+                    {"clip_id": clip_id, "verdict": "pass", "reasons": []}) + "\n")
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            candidates = Path(tmp) / "c.jsonl"
+            candidates.write_text(json.dumps(self.ROW) + "\n")
+            work = str(Path(tmp) / "w")
+            self.assertEqual(hq.main(["add", work, str(candidates)]), 0)
+            with unittest.mock.patch.object(yf, "run_ytdlp", FakeYtdlp()), \
+                    unittest.mock.patch.object(yf, "sleep_between", lambda *a: None), \
+                    unittest.mock.patch.object(hq, "run_tool", tool):
+                code = hq.main(["run", work, "--lang", "es", "--asr-bin", "bin", "--model", "m"])
+            self.assertEqual(code, 0)
+            ledger = hq.Ledger(Path(work) / "harvest.sqlite")
+            self.assertEqual(ledger.count("done"), 1)
+            outcomes = ledger.db.execute(
+                "SELECT stage, outcome FROM events WHERE clip_id IS NOT NULL ORDER BY rowid").fetchall()
+            self.assertEqual(outcomes, [("crop", "accepted"), ("crop", "rejected"), ("stt", "pass")])
 
 
 class ArchiveFetch(unittest.TestCase):
