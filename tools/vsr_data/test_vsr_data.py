@@ -555,11 +555,11 @@ second cue
                                            Path(tempfile.gettempdir()))
         self.assertEqual(scores, {0: None})
 
-    def test_prefilter_keep_keeps_unscored_and_above_threshold(self):
-        scores = {0: 0.9, 1: 0.2, 2: None, 3: 0.5}
-        self.assertEqual(yf.prefilter_keep(scores, 0.34), [0, 2, 3])
-        self.assertEqual(yf.prefilter_keep(scores, 0.95), [2])
-        self.assertEqual(yf.prefilter_keep({}, 0.5), [])
+    def test_prefilter_skip_only_when_every_window_scores_low(self):
+        self.assertTrue(yf.prefilter_skip({0: 0.0, 1: 0.1, 2: 0.05}, 0.34))
+        self.assertFalse(yf.prefilter_skip({0: 0.0, 1: 0.5}, 0.34))
+        self.assertFalse(yf.prefilter_skip({0: 0.0, 1: None}, 0.34))
+        self.assertFalse(yf.prefilter_skip({}, 0.34))
 
 
 class ArchiveFetch(unittest.TestCase):

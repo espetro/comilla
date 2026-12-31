@@ -310,8 +310,15 @@ def download_sections(url: str, info_path: Path, video_dir: Path,
 # --- storyboard face prefilter -----------------------------------------------------------------
 
 def _storyboard_format(info: dict) -> dict | None:
-    return next((f for f in info.get("formats") or []
-                 if str(f.get("format_id", "")).startswith("sb") and f.get("fragments")), None)
+    """The most detailed storyboard sheet: format order in the info document is not
+    guaranteed, and tiny tiles (e.g. 48x27) defeat face detection, so pick the
+    largest tile area."""
+    candidates = [f for f in info.get("formats") or []
+                  if str(f.get("format_id", "")).startswith("sb") and f.get("fragments")]
+    if not candidates:
+        return None
+    return max(candidates,
+               key=lambda f: int(f.get("width") or 0) * int(f.get("height") or 0))
 
 
 def storyboard_tiles(info: dict, windows: list[Window]) -> tuple[list[tuple[float, Any]], float] | None:
@@ -351,8 +358,14 @@ def storyboard_tiles(info: dict, windows: list[Window]) -> tuple[list[tuple[floa
     return (tiles, step) if tiles else None
 
 
+_FACE_COUNTER = None
+
+
 def _face_counter(model_cache: Path):
-    """Lazy MediaPipe face counter: f(rgb_uint8) -> number of faces (0..2)."""
+    """Lazy MediaPipe face counter, built once per process: f(rgb) -> face count."""
+    global _FACE_COUNTER
+    if _FACE_COUNTER is not None:
+        return _FACE_COUNTER
     import mediapipe as mp
     from mediapipe.tasks.python import BaseOptions, vision
 
@@ -367,6 +380,7 @@ def _face_counter(model_cache: Path):
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         return len(landmarker.detect(image).face_landmarks)
 
+    _FACE_COUNTER = count_faces
     return count_faces
 
 
@@ -399,10 +413,10 @@ def storyboard_face_scores(info: dict, windows: list[Window],
     return scores
 
 
-def prefilter_keep(scores: dict[int, float | None], threshold: float) -> list[int]:
-    """Window indices the storyboard prefilter keeps: scored at or above the
-    threshold, plus every unscored window (no evidence means download)."""
-    return [i for i, s in scores.items() if s is None or s >= threshold]
+def prefilter_skip(scores: dict[int, float | None], threshold: float) -> bool:
+    """True only when EVERY window has a score below the threshold. Unscored windows
+    (no storyboard evidence) and empty score maps always mean 'do not skip'."""
+    return bool(scores) and all(s is not None and s < threshold for s in scores.values())
 
 
 # --- driver -------------------------------------------------------------------------------------
@@ -448,20 +462,23 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
         chosen = windows[: args.windows_per_video]
         if args.face_prefilter is not None:
             scores = storyboard_face_scores(info, chosen, args.model_cache)
-            keep = set(prefilter_keep(scores, args.face_prefilter))
-            kept = [w for i, w in enumerate(chosen) if i in keep]
+            # Video-level skip only: a video is dropped when EVERY window scored
+            # below the threshold. Unscored windows (no storyboard evidence) keep
+            # the video, and kept videos download all their windows, so the filter
+            # can only skip on positive proof that no window has a face.
+            skip = prefilter_skip(scores, args.face_prefilter)
             report["prefilter"] = {
                 "threshold": args.face_prefilter,
-                "windows": len(chosen), "kept": len(kept),
-                "dropped": len(chosen) - len(kept),
+                "windows": len(chosen),
+                "kept": 0 if skip else len(chosen),
+                "dropped": len(chosen) if skip else 0,
                 "unscored": sum(1 for s in scores.values() if s is None),
                 "scores": [round(s, 3) if s is not None else None
                            for s in scores.values()]}
-            if not kept:
+            if skip:
                 report.update(status="skipped",
                               reason="storyboard face prefilter: no window above threshold")
                 return report
-            chosen = kept
         info_dir = work / "info"
         info_dir.mkdir(parents=True, exist_ok=True)
         info_path = info_dir / f"{vid}.info.json"
@@ -558,9 +575,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", default="b[height<=480]/b",
                         help="yt-dlp -f selector; combined formats let --download-sections range")
     parser.add_argument("--face-prefilter", type=float, default=None, metavar="THRESHOLD",
-                        help="drop caption windows whose storyboard tiles show exactly "
-                             "one face in under THRESHOLD of samples; unscorable windows "
-                             "are always kept. Requires the face_landmarker model cache")
+                        help="skip the whole video when every candidate window's "
+                             "storyboard exactly-one-face fraction is below THRESHOLD; "
+                             "unscorable windows always keep the video. Requires the "
+                             "face_landmarker model cache")
     parser.add_argument("--model-cache", type=Path,
                         default=Path.home() / ".cache" / "comilla",
                         help="face_landmarker.task cache for --face-prefilter")
