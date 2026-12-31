@@ -59,6 +59,15 @@ windows = { version = "=0.62.2", features = ["Win32_UI_WindowsAndMessaging"] }
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 
 # Image sampling and beam search are far too slow unoptimized.
+# Line tables only for workspace crates, no debug info for dependencies:
+# debuginfo is the dominant share of target/ and nothing here consumes DWARF.
+# Escape hatch: CARGO_PROFILE_DEV_DEBUG=2 (plus CARGO_PROFILE_DEV_PACKAGE__ALL__DEBUG=2 for deps).
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = 0
+
 [profile.dev.package.comilla-capture]
 opt-level = 2
 
