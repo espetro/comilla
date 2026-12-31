@@ -180,3 +180,25 @@ Measured on 12 random pool clips (about two minutes of video) with ffmpeg. Figur
 2. Existing clips: re-encode in place only after the paired training test, keeping the originals until then.
 3. Transfer to cloud training: pack each dataset into one tar file compressed at zstd level 1. This saves no space but turns about 100,000 small files into one, which uploads faster and extracts on the GPU host.
 4. Keep FFV1 and other lossless containers out of the pipeline: the training loader reads H.264 in mp4.
+
+### H.264 against H.265, and higher quality settings
+
+Measured on 24 more random pool clips (about 5.5 minutes) with ffmpeg `veryfast` presets. Similarity is PSNR of the decoded re-encode against the current file, averaged over 6 clips; higher means closer to what training reads today.
+
+| Setting | MB per hour | PSNR (dB) |
+|---|---|---|
+| x264 quality 16, grayscale | 25.1 | 43.8 |
+| x264 quality 18, grayscale | 19.6 | 42.7 |
+| x264 quality 20, grayscale | 15.4 | 41.5 |
+| x265 quality 18 | 20.1 | 43.7 |
+| x265 quality 22 | 13.3 | 41.5 |
+| x265 quality 26 | 9.4 | 39.4 |
+| x265 lossless | 236.7 | exact |
+
+- At equal similarity H.265 is 13% to 20% smaller than H.264 (20.1 against 25.1 MB per hour near 43.8 dB, 13.3 against 15.4 near 41.5 dB).
+- Video is the smaller half of the file once audio is FLAC (77 MB per hour), so the codec choice moves the total by 2 to 5 MB per hour.
+- H.265 has no grayscale mode in x265, so the chroma planes are stored as flat grey and still count in the figures above.
+- Decode speed was the same for all settings (40 to 49 times real time). Training decoders must be checked for H.265 before use.
+- The `slow` preset gives better similarity at almost the same size (x264 quality 20: 16.0 MB per hour at 42.8 dB against 15.4 at 41.5 dB) and takes about 1.5 times longer to encode.
+
+Revised proposal: x264 quality 18, grayscale, with FLAC audio, about 97 MB per hour. H.265 is optional and saves about 4 MB per hour at this quality.
