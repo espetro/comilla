@@ -202,3 +202,35 @@ Measured on 24 more random pool clips (about 5.5 minutes) with ffmpeg `veryfast`
 - The `slow` preset gives better similarity at almost the same size (x264 quality 20: 16.0 MB per hour at 42.8 dB against 15.4 at 41.5 dB) and takes about 1.5 times longer to encode.
 
 Revised proposal: x264 quality 18, grayscale, with FLAC audio, about 97 MB per hour. H.265 is optional and saves about 4 MB per hour at this quality.
+
+### AV1 and VP9, plus the audio side
+
+Video measured on 24 clips (about 5.5 minutes), `veryfast`-equivalent presets, PSNR against the current file on 6 clips. Audio measured by running Parakeet Ultra Q8_0 on 40 pool clips: the wav output against the same audio encoded to Opus and decoded back to 16 kHz wav (the recogniser only reads wav). The score is the share of words that changed.
+
+| Variant | MB per hour | Similarity |
+|---|---|---|
+| AV1 (SVT, quality 30) | 15.3 | 43.0 dB mean |
+| AV1 (SVT, quality 44) | 8.0 | 38.5 dB mean |
+| VP9 quality 30 | 37.5 | 42.4 dB mean |
+| VP9 quality 44 | 14.5 | 38.3 dB mean |
+| Opus 48 kbit/s | 11 | 2.8% of words changed in the transcript |
+| Opus 32 kbit/s | 8 | 4.8% |
+| Opus 24 kbit/s | 6 | 6.4% |
+| Opus 16 kbit/s | 4 | 6.9% |
+| FLAC (reference is identical to wav) | 77 | 0% |
+
+- AV1 at quality 30 is the smallest codec at the 43 dB level: 15.3 MB per hour against 19.6 for H.264 at 42.7 dB and 20.1 for H.265 at 43.7 dB.
+- VP9 is clearly worse (37.5 MB per hour at the same similarity).
+- AV2 is not in this ffmpeg build, so it was not tested.
+- Lossy audio measurably changes what the recogniser hears: up to 6.9% of words at the smallest bitrates, 2.8% at 48 kbit/s. Only 40 clips were scored, so the tail could be worse.
+- All codecs decoded at 40 to 60 times real time in this test; loading is not a bottleneck at our training rate.
+
+### How to measure compression effects on output quality
+
+Until a non-degenerate model exists, training cannot provide a signal, so use inference-time proxies:
+
+1. Video variants through a lip-reading model on English clips, comparing its word error or script likelihood on each variant against the lossless version. A research-only reader is a measurement only, not part of any training.
+2. Audio variants through Parakeet Ultra, as done here. The 2.8% figure at 48 kbit/s is already a bound on label quality.
+3. If a training-based signal is wanted later, the same variants can go through a short fine-tune once a model is producing real output.
+
+These proxies answer "does the input survive the codec", not "does training on it work". The first is the storage question.
