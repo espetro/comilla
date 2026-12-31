@@ -482,6 +482,48 @@ second cue
                          ("auto", "json3"))
         self.assertIsNone(yf.pick_caption_track(info, "es"))
 
+    def test_storyboard_tiles_only_fetches_overlapping_fragments(self):
+        sheet = np.zeros((10, 20, 3), dtype=np.uint8)  # 2 tiles of 10x10
+        ok, encoded = cv2.imencode(".jpg", sheet)
+        self.assertTrue(ok)
+        payload = encoded.tobytes()
+
+        class FakeResponse:
+            def read(self):
+                return payload
+
+        frags = [{"url": f"http://x/{i}.jpg", "duration": 20.0} for i in range(3)]
+        info = {"formats": [{"format_id": "sb0", "width": 10, "height": 10,
+                             "rows": 1, "columns": 2, "fps": 0.1,
+                             "fragments": frags}]}
+        windows = [yf.Window(0.0, 5.0, "a"), yf.Window(45.0, 55.0, "b")]
+        fetched = []
+
+        def fake_urlopen(url, timeout=30):
+            fetched.append(url)
+            return FakeResponse()
+
+        with unittest.mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            gathered = yf.storyboard_tiles(info, windows)
+        self.assertIsNotNone(gathered)
+        tiles, step = gathered
+        # frag0 [0,20) overlaps window a's widened span; frag2 [40,60) overlaps b's.
+        self.assertEqual(fetched, ["http://x/0.jpg", "http://x/2.jpg"])
+        self.assertEqual(len(tiles), 4)
+        self.assertAlmostEqual(step, 10.0)
+        self.assertEqual([t for t, _ in tiles], [0.0, 10.0, 40.0, 50.0])
+
+    def test_storyboard_face_scores_none_without_storyboard(self):
+        scores = yf.storyboard_face_scores({}, [yf.Window(0.0, 5.0, "a")],
+                                           Path(tempfile.gettempdir()))
+        self.assertEqual(scores, {0: None})
+
+    def test_prefilter_skip_only_when_every_window_scores_low(self):
+        self.assertTrue(yf.prefilter_skip({0: 0.0, 1: 0.1, 2: 0.05}, 0.34))
+        self.assertFalse(yf.prefilter_skip({0: 0.0, 1: 0.5}, 0.34))
+        self.assertFalse(yf.prefilter_skip({0: 0.0, 1: None}, 0.34))
+        self.assertFalse(yf.prefilter_skip({}, 0.34))
+
 
 class FakeYtdlp:
     """Stands in for run_ytdlp: serves one video's info, captions and sections, and records calls."""
@@ -514,10 +556,11 @@ class HarvestQueue(unittest.TestCase):
     ROW = {"video_id": "vid", "channel_id": "chan", "license": "Creative Commons Attribution",
            "transcription_language": "es", "original_language": "es"}
 
-    def fetch(self, work: Path, ytdlp: FakeYtdlp) -> dict:
+    def fetch(self, work: Path, ytdlp: FakeYtdlp, prefilter: float | None = None) -> dict:
         args = argparse.Namespace(
             lang="es", allow_original_mismatch=False, min_s=5.0, max_s=14.0, sleep=(0, 0),
-            windows_per_video=3, format="b", split="train", cache_dir=work / "cache")
+            windows_per_video=3, format="b", split="train", cache_dir=work / "cache",
+            face_prefilter=prefilter, model_cache=Path(tempfile.gettempdir()))
         with unittest.mock.patch.object(yf, "run_ytdlp", ytdlp):
             return yf.fetch_row(dict(self.ROW), work / "w", args, __import__("random").Random(0))
 
@@ -536,6 +579,22 @@ class HarvestQueue(unittest.TestCase):
             report = self.fetch(Path(tmp), second)
             self.assertEqual((report["clips"], report["cache_hits"]), (2, 2))
             self.assertFalse(any("--download-sections" in c or "-J" in c for c in second.calls))
+
+    def test_face_prefilter_skips_only_on_positive_low_scores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for scores, expected in (({0: 0.0, 1: 0.02}, "skipped"),
+                                     ({0: 0.0, 1: 0.5}, "done"),
+                                     ({0: None, 1: None}, "done")):
+                with self.subTest(scores=scores), \
+                        unittest.mock.patch.object(yf, "storyboard_face_scores",
+                                                    return_value=scores):
+                    ytdlp = FakeYtdlp()
+                    report = self.fetch(Path(tmp) / str(expected) / str(scores), ytdlp,
+                                        prefilter=0.1)
+                    self.assertEqual(report["status"], expected)
+                    self.assertIn("prefilter", report)
+                    self.assertEqual(any("--download-sections" in c for c in ytdlp.calls),
+                                     expected == "done")
 
     def test_block_is_not_a_video_failure(self):
         with tempfile.TemporaryDirectory() as tmp:

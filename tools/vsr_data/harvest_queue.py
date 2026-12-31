@@ -143,7 +143,8 @@ def fetch_loop(args, stop: threading.Event, status: dict) -> None:
     fetch_args = argparse.Namespace(
         lang=args.lang, allow_original_mismatch=False, min_s=yf.DEFAULT_MIN_S,
         max_s=yf.DEFAULT_MAX_S, sleep=args.sleep, windows_per_video=args.windows_per_video,
-        format="b[height<=480]/b", split="train", cache_dir=args.cache_dir)
+        format="b[height<=480]/b", split="train", cache_dir=args.cache_dir,
+        face_prefilter=args.face_prefilter, model_cache=args.model_cache)
     while not stop.is_set() and time.time() < args.deadline:
         if shutil.disk_usage(args.work).free < args.min_free_gib * 2**30:
             ledger.event("fetch", "stopped", reason="low disk")
@@ -300,6 +301,9 @@ def main(argv: list[str] | None = None) -> int:
     go.add_argument("--cache-dir", type=Path)
     go.add_argument("--model-cache", type=Path, default=Path.home() / ".cache" / "comilla",
                     help="crop_video.py's face model cache")
+    go.add_argument("--face-prefilter", type=float, default=None, metavar="THRESHOLD",
+                    help="skip fetching a video when every candidate window's storyboard "
+                         "exactly-one-face fraction is below THRESHOLD")
     go.add_argument("--windows-per-video", type=int, default=3)
     go.add_argument("--sleep", type=float, nargs=2, default=list(yf.DEFAULT_SLEEP))
     go.add_argument("--batch-videos", type=int, default=15)

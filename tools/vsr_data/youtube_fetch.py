@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["mediapipe==1.5.0", "numpy>=2,<3"]
 # ///
 """YouTube-Commons pilot fetcher: corpus row -> caption timings -> section download -> manifest.
 
@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -286,10 +287,12 @@ def fetch_cues(source: list[str], work: Path, vid: str, kind: str, fmt: str,
 
 
 def download_section(url: str, video_dir: Path, start: float, end: float,
-                     fmt: str, clip_name: str) -> Path | None:
+                     fmt: str, clip_name: str,
+                     info_path: Path | None = None) -> Path | None:
     video_dir.mkdir(parents=True, exist_ok=True)
     out = video_dir / f"{clip_name}.%(ext)s"
     done = run_ytdlp([
+        *(["--load-info-json", str(info_path)] if info_path else []),
         "--download-sections", f"*{start:.2f}-{end:.2f}",
         "-f", fmt,
         "--merge-output-format", "mp4",
@@ -336,6 +339,118 @@ def download_sections(source: list[str], video_dir: Path, sections: list[tuple[s
                     found[clip_id] = video_dir / f"{clip_id}{path.suffix}"
                     path.replace(found[clip_id])
     return found, done.stderr or ""
+
+
+# --- storyboard face prefilter -----------------------------------------------------------------
+
+def _storyboard_format(info: dict) -> dict | None:
+    """The most detailed storyboard sheet: format order in the info document is not
+    guaranteed, and tiny tiles (e.g. 48x27) defeat face detection, so pick the
+    largest tile area."""
+    candidates = [f for f in info.get("formats") or []
+                  if str(f.get("format_id", "")).startswith("sb") and f.get("fragments")]
+    if not candidates:
+        return None
+    return max(candidates,
+               key=lambda f: int(f.get("width") or 0) * int(f.get("height") or 0))
+
+
+def storyboard_tiles(info: dict, windows: list[Window]) -> tuple[list[tuple[float, Any]], float] | None:
+    """(timestamp, BGR tile) pairs plus the tile step in seconds, drawn from the
+    video's storyboard sprite sheets and limited to fragments overlapping the given
+    windows. None when the video has no usable storyboard. Tile timestamps follow
+    the sheet layout: one tile every 1/fps seconds inside each fragment."""
+    sb = _storyboard_format(info)
+    if sb is None:
+        return None
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    tile_w, tile_h = int(sb["width"]), int(sb["height"])
+    rows, cols = int(sb["rows"]), int(sb["columns"])
+    step = 1.0 / float(sb["fps"])
+    spans = [(w.start - step / 2, w.end + step / 2) for w in windows]
+    tiles: list[tuple[float, Any]] = []
+    start = 0.0
+    for frag in sb["fragments"]:
+        duration = frag.get("duration") or step * rows * cols
+        if any(a < start + duration and b > start for a, b in spans):
+            try:
+                data = urllib.request.urlopen(frag["url"], timeout=30).read()
+                sheet = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            except Exception:
+                sheet = None
+            if sheet is not None:
+                for i in range(rows * cols):
+                    y, x = divmod(i, cols)
+                    tile = sheet[y * tile_h:(y + 1) * tile_h, x * tile_w:(x + 1) * tile_w]
+                    if tile.shape[:2] == (tile_h, tile_w):
+                        tiles.append((start + i * step, tile))
+        start += duration
+    return (tiles, step) if tiles else None
+
+
+_FACE_COUNTER = None
+
+
+def _face_counter(model_cache: Path):
+    """Lazy MediaPipe face counter, built once per process: f(rgb) -> face count."""
+    global _FACE_COUNTER
+    if _FACE_COUNTER is not None:
+        return _FACE_COUNTER
+    import mediapipe as mp
+    from mediapipe.tasks.python import BaseOptions, vision
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from crop_video import model_path
+
+    landmarker = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(model_path(model_cache))),
+        num_faces=2))
+
+    def count_faces(rgb) -> int:
+        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        return len(landmarker.detect(image).face_landmarks)
+
+    _FACE_COUNTER = count_faces
+    return count_faces
+
+
+def storyboard_face_scores(info: dict, windows: list[Window],
+                           model_cache: Path) -> dict[int, float | None]:
+    """Per-window fraction of storyboard tiles showing exactly one face, matching the
+    crop contract's single-face rule. A score of None means 'no evidence' (no
+    storyboard, no tiles inside the window, detector unavailable) and the caller must
+    keep the window. Tiles count when their timestamp falls inside the window widened
+    by half a tile step."""
+    gathered = storyboard_tiles(info, windows)
+    if gathered is None:
+        return {i: None for i in range(len(windows))}
+    tiles, step = gathered
+    try:
+        count_faces = _face_counter(model_cache)
+        import cv2
+    except Exception:
+        return {i: None for i in range(len(windows))}
+    hits: dict[float, bool] = {}
+    for t, tile in tiles:
+        big = cv2.resize(tile, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+        rgb = cv2.cvtColor(big, cv2.COLOR_BGR2RGB)
+        hits[t] = count_faces(rgb) == 1
+    scores: dict[int, float | None] = {}
+    for index, window in enumerate(windows):
+        inside = [hits[t] for t, _tile in tiles
+                  if window.start - step / 2 <= t <= window.end + step / 2]
+        scores[index] = sum(inside) / len(inside) if inside else None
+    return scores
+
+
+def prefilter_skip(scores: dict[int, float | None], threshold: float) -> bool:
+    """True only when EVERY window has a score below the threshold. Unscored windows
+    (no storyboard evidence) and empty score maps always mean 'do not skip'."""
+    return bool(scores) and all(s is not None and s < threshold for s in scores.values())
 
 
 # --- driver -------------------------------------------------------------------------------------
@@ -396,8 +511,32 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
             report.update(status="skipped", reason="no usable caption window")
             return report
         speaker = slug(row.get("channel_id") or row.get("channel") or vid)
+        chosen = windows[: args.windows_per_video]
+        face_prefilter = getattr(args, "face_prefilter", None)
+        if face_prefilter is not None:
+            scores = storyboard_face_scores(
+                info, chosen,
+                getattr(args, "model_cache", Path.home() / ".cache" / "comilla"))
+            # Video-level skip only: a video is dropped when EVERY window scored
+            # below the threshold. Unscored windows (no storyboard evidence) keep
+            # the video, and kept videos download all their windows, so the filter
+            # can only skip on positive proof that no window has a face.
+            skip = prefilter_skip(scores, face_prefilter)
+            report["prefilter"] = {
+                "threshold": face_prefilter,
+                "windows": len(chosen),
+                "kept": 0 if skip else len(chosen),
+                "dropped": len(chosen) if skip else 0,
+                "unscored": sum(1 for s in scores.values() if s is None),
+                "scores": [round(s, 3) if s is not None else None
+                           for s in scores.values()]}
+            lap("prefilter")
+            if skip:
+                report.update(status="skipped",
+                              reason="storyboard face prefilter: no window above threshold")
+                return report
         wanted = {f"{speaker}-{vid}-{i}": w
-                  for i, w in enumerate(windows[: args.windows_per_video], 1)}
+                  for i, w in enumerate(chosen, 1)}
         video_dir, cache = work / "videos", getattr(args, "cache_dir", None)
         videos: dict[str, Path] = {}
         for clip_id, window in wanted.items():
@@ -490,6 +629,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split", default="train", choices=["train", "val", "test"])
     parser.add_argument("--format", default="b[height<=480]/b",
                         help="yt-dlp -f selector; combined formats let --download-sections range")
+    parser.add_argument("--face-prefilter", type=float, default=None, metavar="THRESHOLD",
+                        help="skip the whole video when every candidate window's "
+                             "storyboard exactly-one-face fraction is below THRESHOLD; "
+                             "unscorable windows always keep the video. Requires the "
+                             "face_landmarker model cache")
+    parser.add_argument("--model-cache", type=Path,
+                        default=Path.home() / ".cache" / "comilla",
+                        help="face_landmarker.task cache for --face-prefilter")
     parser.add_argument("--sleep", type=float, nargs=2, default=list(DEFAULT_SLEEP),
                         metavar=("MIN", "MAX"), help="jittered sleep range between yt-dlp calls")
     parser.add_argument("--cache-dir", type=Path,
