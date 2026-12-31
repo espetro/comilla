@@ -99,6 +99,8 @@ def wave(args: argparse.Namespace) -> int:
                    str(args.candidates), str(args.work), "--resume",
                    "--max-videos", str(count), "--windows-per-video", str(args.windows_per_video),
                    "--sleep", str(args.sleep[0]), str(args.sleep[1])]
+        if args.face_prefilter is not None:
+            command += ["--face-prefilter", str(args.face_prefilter)]
         print("bulk-wave command: " + json.dumps(command), file=sys.stderr, flush=True)
         result = subprocess.run(command, cwd=REPO, check=False)
         # A fetch can return 1 after a complete chunk of failed downloads;
@@ -124,6 +126,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chunk", type=int, default=24)
     parser.add_argument("--windows-per-video", type=int, default=3)
     parser.add_argument("--sleep", type=float, nargs=2, default=[4.0, 8.0], metavar=("MIN", "MAX"))
+    parser.add_argument("--face-prefilter", type=float, default=None, metavar="THRESHOLD",
+                        help="pass --face-prefilter through to youtube_fetch.py")
     parser.add_argument("--min-free-gib", type=float, default=5.0)
     args = parser.parse_args(argv)
     if args.max_videos <= 0 or args.chunk <= 0 or args.windows_per_video <= 0:

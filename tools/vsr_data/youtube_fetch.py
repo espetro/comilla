@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["mediapipe==1.5.0", "numpy>=2,<3"]
 # ///
 """YouTube-Commons pilot fetcher: corpus row -> caption timings -> section download -> manifest.
 
@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -247,10 +248,12 @@ def fetch_cues(url: str, work: Path, vid: str, kind: str, fmt: str,
 
 
 def download_section(url: str, video_dir: Path, start: float, end: float,
-                     fmt: str, clip_name: str) -> Path | None:
+                     fmt: str, clip_name: str,
+                     info_path: Path | None = None) -> Path | None:
     video_dir.mkdir(parents=True, exist_ok=True)
     out = video_dir / f"{clip_name}.%(ext)s"
     done = run_ytdlp([
+        *(["--load-info-json", str(info_path)] if info_path else []),
         "--download-sections", f"*{start:.2f}-{end:.2f}",
         "-f", fmt,
         "--merge-output-format", "mp4",
@@ -260,6 +263,146 @@ def download_section(url: str, video_dir: Path, start: float, end: float,
         return None
     matches = sorted(p for p in video_dir.glob(f"{clip_name}.*") if p.suffix in (".mp4", ".mkv", ".webm"))
     return matches[-1] if matches else None
+
+
+_SECTION_FILE = re.compile(r"\.s(?P<start>[0-9]+(?:\.[0-9]+)?)"
+                           r"-e(?P<end>[0-9]+(?:\.[0-9]+)?)\.[^.]+$")
+
+
+def download_sections(url: str, info_path: Path, video_dir: Path,
+                      sections: list[tuple[str, float, float]],
+                      fmt: str, vid: str) -> dict[str, Path]:
+    """All of a video's sections in ONE yt-dlp call.
+
+    --load-info-json reuses the -J document fetch_row already pulled, so the call
+    skips the extractor entirely; every --download-sections range is cut by the
+    same ffmpeg pass group. Output names carry %(section_start)/%(section_end),
+    which map each produced file back to its (clip_id, start, end) section.
+    """
+    video_dir.mkdir(parents=True, exist_ok=True)
+    template = video_dir / f"{vid}.s%(section_start).2f-e%(section_end).2f.%(ext)s"
+    args = ["--load-info-json", str(info_path)]
+    for _clip_id, start, end in sections:
+        args += ["--download-sections", f"*{start:.2f}-{end:.2f}"]
+    args += ["-f", fmt, "--merge-output-format", "mp4", "-o", str(template), url]
+    done = run_ytdlp(args)
+    if done.returncode != 0:
+        return {}
+    produced: dict[tuple[float, float], Path] = {}
+    for path in video_dir.glob(f"{vid}.s*-e*.*"):
+        match = _SECTION_FILE.search(path.name)
+        if match and path.suffix in (".mp4", ".mkv", ".webm"):
+            produced[(float(match["start"]), float(match["end"]))] = path
+    found: dict[str, Path] = {}
+    for clip_id, start, end in sections:
+        # The template rounds to .2f; match on the rounded values, not raw floats.
+        key = (round(start, 2), round(end, 2))
+        path = produced.get(key)
+        if path is None:
+            continue
+        target = video_dir / f"{clip_id}{path.suffix}"
+        if path != target:
+            path.replace(target)
+        found[clip_id] = target
+    return found
+
+
+# --- storyboard face prefilter -----------------------------------------------------------------
+
+def _storyboard_format(info: dict) -> dict | None:
+    return next((f for f in info.get("formats") or []
+                 if str(f.get("format_id", "")).startswith("sb") and f.get("fragments")), None)
+
+
+def storyboard_tiles(info: dict, windows: list[Window]) -> tuple[list[tuple[float, Any]], float] | None:
+    """(timestamp, BGR tile) pairs plus the tile step in seconds, drawn from the
+    video's storyboard sprite sheets and limited to fragments overlapping the given
+    windows. None when the video has no usable storyboard. Tile timestamps follow
+    the sheet layout: one tile every 1/fps seconds inside each fragment."""
+    sb = _storyboard_format(info)
+    if sb is None:
+        return None
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    tile_w, tile_h = int(sb["width"]), int(sb["height"])
+    rows, cols = int(sb["rows"]), int(sb["columns"])
+    step = 1.0 / float(sb["fps"])
+    spans = [(w.start - step / 2, w.end + step / 2) for w in windows]
+    tiles: list[tuple[float, Any]] = []
+    start = 0.0
+    for frag in sb["fragments"]:
+        duration = frag.get("duration") or step * rows * cols
+        if any(a < start + duration and b > start for a, b in spans):
+            try:
+                data = urllib.request.urlopen(frag["url"], timeout=30).read()
+                sheet = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            except Exception:
+                sheet = None
+            if sheet is not None:
+                for i in range(rows * cols):
+                    y, x = divmod(i, cols)
+                    tile = sheet[y * tile_h:(y + 1) * tile_h, x * tile_w:(x + 1) * tile_w]
+                    if tile.shape[:2] == (tile_h, tile_w):
+                        tiles.append((start + i * step, tile))
+        start += duration
+    return (tiles, step) if tiles else None
+
+
+def _face_counter(model_cache: Path):
+    """Lazy MediaPipe face counter: f(rgb_uint8) -> number of faces (0..2)."""
+    import mediapipe as mp
+    from mediapipe.tasks.python import BaseOptions, vision
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from crop_video import model_path
+
+    landmarker = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(model_path(model_cache))),
+        num_faces=2))
+
+    def count_faces(rgb) -> int:
+        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        return len(landmarker.detect(image).face_landmarks)
+
+    return count_faces
+
+
+def storyboard_face_scores(info: dict, windows: list[Window],
+                           model_cache: Path) -> dict[int, float | None]:
+    """Per-window fraction of storyboard tiles showing exactly one face, matching the
+    crop contract's single-face rule. A score of None means 'no evidence' (no
+    storyboard, no tiles inside the window, detector unavailable) and the caller must
+    keep the window. Tiles count when their timestamp falls inside the window widened
+    by half a tile step."""
+    gathered = storyboard_tiles(info, windows)
+    if gathered is None:
+        return {i: None for i in range(len(windows))}
+    tiles, step = gathered
+    try:
+        count_faces = _face_counter(model_cache)
+        import cv2
+    except Exception:
+        return {i: None for i in range(len(windows))}
+    hits: dict[float, bool] = {}
+    for t, tile in tiles:
+        big = cv2.resize(tile, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+        rgb = cv2.cvtColor(big, cv2.COLOR_BGR2RGB)
+        hits[t] = count_faces(rgb) == 1
+    scores: dict[int, float | None] = {}
+    for index, window in enumerate(windows):
+        inside = [hits[t] for t, _tile in tiles
+                  if window.start - step / 2 <= t <= window.end + step / 2]
+        scores[index] = sum(inside) / len(inside) if inside else None
+    return scores
+
+
+def prefilter_keep(scores: dict[int, float | None], threshold: float) -> list[int]:
+    """Window indices the storyboard prefilter keeps: scored at or above the
+    threshold, plus every unscored window (no evidence means download)."""
+    return [i for i, s in scores.items() if s is None or s >= threshold]
 
 
 # --- driver -------------------------------------------------------------------------------------
@@ -302,15 +445,53 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
             report.update(status="skipped", reason="no usable caption window")
             return report
         speaker = slug(row.get("channel_id") or row.get("channel") or vid)
-        for index, window in enumerate(windows[: args.windows_per_video], 1):
-            clip_id = f"{speaker}-{vid}-{index}"
+        chosen = windows[: args.windows_per_video]
+        if args.face_prefilter is not None:
+            scores = storyboard_face_scores(info, chosen, args.model_cache)
+            keep = set(prefilter_keep(scores, args.face_prefilter))
+            kept = [w for i, w in enumerate(chosen) if i in keep]
+            report["prefilter"] = {
+                "threshold": args.face_prefilter,
+                "windows": len(chosen), "kept": len(kept),
+                "dropped": len(chosen) - len(kept),
+                "unscored": sum(1 for s in scores.values() if s is None),
+                "scores": [round(s, 3) if s is not None else None
+                           for s in scores.values()]}
+            if not kept:
+                report.update(status="skipped",
+                              reason="storyboard face prefilter: no window above threshold")
+                return report
+            chosen = kept
+        info_dir = work / "info"
+        info_dir.mkdir(parents=True, exist_ok=True)
+        info_path = info_dir / f"{vid}.info.json"
+        info_path.write_text(json.dumps(info), encoding="utf-8")
+        sleep_between(rng, args.sleep)
+        planned = [(f"{speaker}-{vid}-{index}", w.start, w.end)
+                   for index, w in enumerate(chosen, 1)]
+        videos = download_sections(url, info_path, work / "videos", planned,
+                                   args.format, vid)
+        missing = [p for p in planned if p[0] not in videos]
+        if missing and args.format != "b":
             sleep_between(rng, args.sleep)
-            video = download_section(url, work / "videos", window.start, window.end,
-                                     args.format, clip_id)
-            if video is None and args.format != "b":
-                sleep_between(rng, args.sleep)
-                video = download_section(url, work / "videos", window.start, window.end,
-                                         "b", clip_id)
+            videos.update(download_sections(url, info_path, work / "videos",
+                                            missing, "b", vid))
+            missing = [p for p in planned if p[0] not in videos]
+        if missing and not videos:
+            # The batched call can fail where per-section calls would not (one bad
+            # range sinks the batch). Retry the old per-section path on info JSON.
+            sleep_between(rng, args.sleep)
+            for clip_id, start, end in missing:
+                video = download_section(url, work / "videos", start, end,
+                                         args.format, clip_id, info_path=info_path)
+                if video is None and args.format != "b":
+                    sleep_between(rng, args.sleep)
+                    video = download_section(url, work / "videos", start, end,
+                                             "b", clip_id, info_path=info_path)
+                if video is not None:
+                    videos[clip_id] = video
+        for (clip_id, _start, _end), window in zip(planned, chosen):
+            video = videos.get(clip_id)
             if video is None:
                 report.setdefault("failed_sections", []).append(
                     {"start": round(window.start, 2), "end": round(window.end, 2)})
@@ -376,6 +557,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split", default="train", choices=["train", "val", "test"])
     parser.add_argument("--format", default="b[height<=480]/b",
                         help="yt-dlp -f selector; combined formats let --download-sections range")
+    parser.add_argument("--face-prefilter", type=float, default=None, metavar="THRESHOLD",
+                        help="drop caption windows whose storyboard tiles show exactly "
+                             "one face in under THRESHOLD of samples; unscorable windows "
+                             "are always kept. Requires the face_landmarker model cache")
+    parser.add_argument("--model-cache", type=Path,
+                        default=Path.home() / ".cache" / "comilla",
+                        help="face_landmarker.task cache for --face-prefilter")
     parser.add_argument("--sleep", type=float, nargs=2, default=list(DEFAULT_SLEEP),
                         metavar=("MIN", "MAX"), help="jittered sleep range between yt-dlp calls")
     parser.add_argument("--allow-original-mismatch", action="store_true",

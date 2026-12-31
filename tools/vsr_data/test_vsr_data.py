@@ -481,6 +481,86 @@ second cue
                          ("auto", "json3"))
         self.assertIsNone(yf.pick_caption_track(info, "es"))
 
+    def test_download_sections_maps_files_to_clip_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_dir = Path(tmp) / "videos"
+            info_path = Path(tmp) / "v.info.json"
+            info_path.write_text("{}", encoding="utf-8")
+
+            def fake_ytdlp(args, timeout=600):
+                self.assertIn("--load-info-json", args)
+                self.assertEqual(args[args.index("--load-info-json") + 1], str(info_path))
+                out = Path(args[args.index("-o") + 1])
+                sections = [args[i + 1] for i, a in enumerate(args)
+                            if a == "--download-sections"]
+                self.assertEqual(len(sections), 3)
+                for spec in sections:
+                    start, end = spec.lstrip("*").split("-")
+                    (out.parent / f"vid9.s{start}-e{end}.mp4").write_bytes(b"x")
+                return subprocess.CompletedProcess(args, 0)
+
+            with unittest.mock.patch.object(yf, "run_ytdlp", side_effect=fake_ytdlp):
+                found = yf.download_sections(
+                    "https://example.invalid/v", info_path, video_dir,
+                    [("clip-a", 10.0, 20.0), ("clip-b", 30.5, 40.25), ("clip-c", 50.0, 55.0)],
+                    "b[height<=480]/b", "vid9")
+            self.assertEqual(sorted(found), ["clip-a", "clip-b", "clip-c"])
+            self.assertTrue(all(p.name.startswith(c) and p.suffix == ".mp4"
+                                for c, p in found.items()))
+            self.assertFalse(list(video_dir.glob("vid9.s*-e*.*")))
+
+    def test_download_sections_returns_empty_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def fake_ytdlp(args, timeout=600):
+                return subprocess.CompletedProcess(args, 1)
+            with unittest.mock.patch.object(yf, "run_ytdlp", side_effect=fake_ytdlp):
+                found = yf.download_sections(
+                    "https://example.invalid/v", Path(tmp) / "i.json", Path(tmp),
+                    [("clip-a", 1.0, 2.0)], "b", "vid9")
+            self.assertEqual(found, {})
+
+    def test_storyboard_tiles_only_fetches_overlapping_fragments(self):
+        sheet = np.zeros((10, 20, 3), dtype=np.uint8)  # 2 tiles of 10x10
+        ok, encoded = cv2.imencode(".jpg", sheet)
+        self.assertTrue(ok)
+        payload = encoded.tobytes()
+
+        class FakeResponse:
+            def read(self):
+                return payload
+
+        frags = [{"url": f"http://x/{i}.jpg", "duration": 20.0} for i in range(3)]
+        info = {"formats": [{"format_id": "sb0", "width": 10, "height": 10,
+                             "rows": 1, "columns": 2, "fps": 0.1,
+                             "fragments": frags}]}
+        windows = [yf.Window(0.0, 5.0, "a"), yf.Window(45.0, 55.0, "b")]
+        fetched = []
+
+        def fake_urlopen(url, timeout=30):
+            fetched.append(url)
+            return FakeResponse()
+
+        with unittest.mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            gathered = yf.storyboard_tiles(info, windows)
+        self.assertIsNotNone(gathered)
+        tiles, step = gathered
+        # frag0 [0,20) overlaps window a's widened span; frag2 [40,60) overlaps b's.
+        self.assertEqual(fetched, ["http://x/0.jpg", "http://x/2.jpg"])
+        self.assertEqual(len(tiles), 4)
+        self.assertAlmostEqual(step, 10.0)
+        self.assertEqual([t for t, _ in tiles], [0.0, 10.0, 40.0, 50.0])
+
+    def test_storyboard_face_scores_none_without_storyboard(self):
+        scores = yf.storyboard_face_scores({}, [yf.Window(0.0, 5.0, "a")],
+                                           Path(tempfile.gettempdir()))
+        self.assertEqual(scores, {0: None})
+
+    def test_prefilter_keep_keeps_unscored_and_above_threshold(self):
+        scores = {0: 0.9, 1: 0.2, 2: None, 3: 0.5}
+        self.assertEqual(yf.prefilter_keep(scores, 0.34), [0, 2, 3])
+        self.assertEqual(yf.prefilter_keep(scores, 0.95), [2])
+        self.assertEqual(yf.prefilter_keep({}, 0.5), [])
+
 
 class ArchiveFetch(unittest.TestCase):
     SRT = """1
