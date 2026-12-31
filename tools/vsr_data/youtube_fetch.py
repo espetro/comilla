@@ -21,12 +21,15 @@ interrupted run resumes with --resume (optionally --retry-failed) instead of res
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import random
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -217,14 +220,49 @@ def sleep_between(rng: random.Random, bounds: tuple[float, float]) -> None:
     time.sleep(rng.uniform(*bounds))
 
 
-def video_info(url: str) -> dict | None:
+# googlevideo URLs inside an info document expire after about six hours.
+INFO_TTL_S = 5 * 3600
+
+# YouTube refusing this client, not this video. Retrying at once only prolongs it.
+BLOCK_PATTERNS = (("bot_check", re.compile(r"confirm you.re not a bot|protect our community", re.I)),
+                  ("rate_limited", re.compile(r"HTTP Error 429|Too Many Requests|rate.limit", re.I)))
+
+
+class Blocked(RuntimeError):
+    """The whole client is being refused; the video was not tried and stays pending."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(f"{kind}: {message}")
+        self.kind = kind
+
+
+def error_line(stderr: str | None) -> str:
+    """The yt-dlp line that says what happened, not a guess about it."""
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    errors = [line for line in lines if line.startswith("ERROR")]
+    return (errors or lines or ["no error output"])[-1][:300]
+
+
+def raise_if_blocked(stderr: str | None) -> None:
+    for kind, pattern in BLOCK_PATTERNS:
+        if pattern.search(stderr or ""):
+            raise Blocked(kind, error_line(stderr))
+
+
+def video_info(url: str, path: Path) -> dict:
+    """`yt-dlp -J`, cached at `path` so captions, sections and retries reuse one extraction."""
+    if path.is_file() and time.time() - path.stat().st_mtime < INFO_TTL_S:
+        return json.loads(path.read_text(encoding="utf-8"))
     done = run_ytdlp(["-J", url])
     if done.returncode != 0:
-        return None
+        raise_if_blocked(done.stderr)
+        raise RuntimeError(f"yt-dlp -J failed: {error_line(done.stderr)}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(done.stdout, encoding="utf-8")
     return json.loads(done.stdout)
 
 
-def fetch_cues(url: str, work: Path, vid: str, kind: str, fmt: str,
+def fetch_cues(source: list[str], work: Path, vid: str, kind: str, fmt: str,
                lang: str) -> tuple[list[Cue], str]:
     """Download the caption track subs-only into work/captions and parse it. Caption
     files accumulate across videos, so the lookup is scoped to this video id."""
@@ -236,9 +274,10 @@ def fetch_cues(url: str, work: Path, vid: str, kind: str, fmt: str,
         "--sub-langs", lang,
         "--sub-format", f"{fmt}/vtt/best",
         "-o", str(cap_dir / "%(id)s.%(ext)s"),
-        url])
+        *source])
     if done.returncode != 0:
-        raise RuntimeError(done.stderr.strip().splitlines()[-1] if done.stderr else "caption fetch failed")
+        raise_if_blocked(done.stderr)
+        raise RuntimeError(f"caption fetch failed: {error_line(done.stderr)}")
     files = sorted(cap_dir.glob(f"{vid}.*.{fmt}")) or sorted(cap_dir.glob(f"{vid}.*.vtt"))
     if not files:
         raise RuntimeError("no caption file written")
@@ -257,9 +296,46 @@ def download_section(url: str, video_dir: Path, start: float, end: float,
         "-o", str(out),
         url])
     if done.returncode != 0:
+        raise_if_blocked(done.stderr)
         return None
     matches = sorted(p for p in video_dir.glob(f"{clip_name}.*") if p.suffix in (".mp4", ".mkv", ".webm"))
     return matches[-1] if matches else None
+
+
+def cache_path(cache: Path, vid: str, start: float, end: float, fmt: str) -> Path:
+    key = hashlib.sha256(fmt.encode()).hexdigest()[:8]
+    return cache / vid[:2] / f"{vid}_{start:.2f}_{end:.2f}_{key}.mp4"
+
+
+def link_or_copy(source: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.unlink(missing_ok=True)
+    try:
+        os.link(source, dest)
+    except OSError:  # another volume
+        shutil.copyfile(source, dest)
+
+
+def download_sections(source: list[str], video_dir: Path, sections: list[tuple[str, float, float]],
+                      fmt: str) -> tuple[dict[str, Path], str]:
+    """All of one video's sections in a single yt-dlp run: {clip_id: file}, plus stderr."""
+    video_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=video_dir) as tmp:
+        ranges = [arg for _, start, end in sections
+                  for arg in ("--download-sections", f"*{start:.2f}-{end:.2f}")]
+        done = run_ytdlp([*ranges, "-f", fmt, "--merge-output-format", "mp4",
+                          "-o", str(Path(tmp) / "%(section_start)s.%(ext)s"), *source])
+        raise_if_blocked(done.stderr)
+        found = {}
+        # A failed section does not discard the ones that did arrive.
+        for path in Path(tmp).iterdir():
+            if path.suffix not in (".mp4", ".mkv", ".webm"):
+                continue
+            for clip_id, start, _ in sections:
+                if abs(float(path.stem) - start) < 0.006:
+                    found[clip_id] = video_dir / f"{clip_id}{path.suffix}"
+                    path.replace(found[clip_id])
+    return found, done.stderr or ""
 
 
 # --- driver -------------------------------------------------------------------------------------
@@ -284,36 +360,72 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
         report.update(status="skipped", reason="language fields do not match")
         return report
     url = f"https://www.youtube.com/watch?v={vid}"
+    info_path = work / "info" / f"{vid}.json"
+    timings: dict[str, float] = {}
+    report["timings_s"] = timings
+    mark = time.monotonic()
+
+    def lap(name: str) -> None:
+        nonlocal mark
+        timings[name] = round(time.monotonic() - mark, 1)
+        mark = time.monotonic()
+
     try:
-        info = video_info(url)
-        if info is None:
-            raise RuntimeError("yt-dlp -J failed (rate limit or video gone)")
+        info = video_info(url, info_path)
+        lap("info")
         report["duration_s"] = info.get("duration")
         track = pick_caption_track(info, args.lang)
         if track is None:
             report.update(status="skipped", reason=f"no {args.lang} caption track")
             return report
         kind, fmt = track
+        source = ["--load-info-json", str(info_path)]
         sleep_between(rng, args.sleep)
-        cues, cap_name = fetch_cues(url, work, vid, kind, fmt, args.lang)
+        try:
+            cues, cap_name = fetch_cues(source, work, vid, kind, fmt, args.lang)
+        except Blocked:
+            raise
+        except RuntimeError:  # stale cached URLs: extract again
+            sleep_between(rng, args.sleep)
+            cues, cap_name = fetch_cues([url], work, vid, kind, fmt, args.lang)
+        lap("captions")
         report["caption_file"] = cap_name
         windows = windows_from_cues(cues, min_s=args.min_s, max_s=args.max_s)
+        report["windows_found"] = len(windows)
         if not windows:
             report.update(status="skipped", reason="no usable caption window")
             return report
         speaker = slug(row.get("channel_id") or row.get("channel") or vid)
-        for index, window in enumerate(windows[: args.windows_per_video], 1):
-            clip_id = f"{speaker}-{vid}-{index}"
+        wanted = {f"{speaker}-{vid}-{i}": w
+                  for i, w in enumerate(windows[: args.windows_per_video], 1)}
+        video_dir, cache = work / "videos", getattr(args, "cache_dir", None)
+        videos: dict[str, Path] = {}
+        for clip_id, window in wanted.items():
+            hit = cache and cache_path(cache, vid, window.start, window.end, args.format)
+            if hit and hit.is_file():
+                videos[clip_id] = video_dir / f"{clip_id}.mp4"
+                link_or_copy(hit, videos[clip_id])
+        report["cache_hits"] = len(videos)
+        errors = ""
+        attempts = [(source, args.format), ([url], "b")]
+        for attempt_source, attempt_format in attempts:
+            missing = [(c, w.start, w.end) for c, w in wanted.items() if c not in videos]
+            if not missing:
+                break
             sleep_between(rng, args.sleep)
-            video = download_section(url, work / "videos", window.start, window.end,
-                                     args.format, clip_id)
-            if video is None and args.format != "b":
-                sleep_between(rng, args.sleep)
-                video = download_section(url, work / "videos", window.start, window.end,
-                                         "b", clip_id)
+            found, errors = download_sections(attempt_source, video_dir, missing, attempt_format)
+            videos.update(found)
+            if cache:
+                for clip_id, path in found.items():
+                    window = wanted[clip_id]
+                    link_or_copy(path, cache_path(cache, vid, window.start, window.end, args.format))
+        lap("sections")
+        for clip_id, window in wanted.items():
+            video = videos.get(clip_id)
             if video is None:
                 report.setdefault("failed_sections", []).append(
-                    {"start": round(window.start, 2), "end": round(window.end, 2)})
+                    {"start": round(window.start, 2), "end": round(window.end, 2),
+                     "error": error_line(errors)})
                 continue
             manifest_row = {
                 "video_path": f"videos/{video.name}",
@@ -332,11 +444,13 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
             report.setdefault("manifest", []).append(manifest_row)
         report["status"] = "done" if report["clips"] else "failed"
         if report["status"] == "failed":
-            report["reason"] = "all section downloads failed"
+            report["reason"] = f"all section downloads failed: {error_line(errors)}"
     except subprocess.TimeoutExpired:
         report.update(status="failed", reason="yt-dlp timeout")
+    except Blocked:
+        raise
     except RuntimeError as error:
-        report.update(status="failed", reason=str(error)[:200])
+        report.update(status="failed", reason=str(error)[:300])
     return report
 
 
@@ -378,6 +492,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="yt-dlp -f selector; combined formats let --download-sections range")
     parser.add_argument("--sleep", type=float, nargs=2, default=list(DEFAULT_SLEEP),
                         metavar=("MIN", "MAX"), help="jittered sleep range between yt-dlp calls")
+    parser.add_argument("--cache-dir", type=Path,
+                        help="keep every downloaded section here and reuse it on a later request")
     parser.add_argument("--allow-original-mismatch", action="store_true",
                         help="accept rows whose original_language differs from transcription_language")
     parser.add_argument("--resume", action="store_true",
@@ -430,7 +546,11 @@ def main(argv: list[str] | None = None) -> int:
     with report_path.open("a", encoding="utf-8") as report_file, \
             manifest_path.open("a", encoding="utf-8") as manifest_file:
         for row in pending:
-            report = fetch_row(row, work, args, rng)
+            try:
+                report = fetch_row(row, work, args, rng)
+            except Blocked as error:
+                print(f"youtube_fetch: stopping, {error}", file=sys.stderr)
+                return 75
             manifest_rows = report.pop("manifest", [])
             report_file.write(json.dumps(report, ensure_ascii=False) + "\n")
             report_file.flush()
