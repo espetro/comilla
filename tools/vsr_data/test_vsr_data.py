@@ -518,6 +518,11 @@ second cue
                                            Path(tempfile.gettempdir()))
         self.assertEqual(scores, {0: None})
 
+    def test_unlabeled_windows_drops_spans_already_clipped(self):
+        windows = [yf.Window(10, 20, "a"), yf.Window(19.9, 30, "b"), yf.Window(40, 50, "c")]
+        kept = yf.unlabeled_windows(windows, [[10, 20], [45, 55]])
+        self.assertEqual([w.text for w in kept], ["b"])
+
     def test_prefilter_skip_only_when_every_window_scores_low(self):
         self.assertTrue(yf.prefilter_skip({0: 0.0, 1: 0.1, 2: 0.05}, 0.34))
         self.assertFalse(yf.prefilter_skip({0: 0.0, 1: 0.5}, 0.34))

@@ -14,7 +14,8 @@ Sections land in WORK_DIR/videos and manifest rows in WORK_DIR/manifest.jsonl, w
 crop_video.py consumes unchanged. Temp videos are the caller's job to delete after cropping.
 
 Bulk mode: point candidates at candidate_filter.py output (extra vsr_* fields are
-ignored) and raise --max-videos. Report and manifest rows are appended per video, so an
+ignored) and raise --max-videos. A row with "labeled" ([start, end] spans of earlier clips) is a
+second pass: those spans are skipped and clip ids get a "d" prefix on the index. Report and manifest rows are appended per video, so an
 interrupted run resumes with --resume (optionally --retry-failed) instead of restarting.
 """
 
@@ -341,6 +342,17 @@ def download_sections(source: list[str], video_dir: Path, sections: list[tuple[s
     return found, done.stderr or ""
 
 
+# A re-harvested window may share its lead/tail pad with a neighbouring labeled clip.
+LABELED_OVERLAP_S = 1.0
+
+
+def unlabeled_windows(windows: list[Window], labeled: list[list[float]]) -> list[Window]:
+    """Drop windows that already became clips, given their [start, end] spans."""
+    return [w for w in windows
+            if all(min(w.end, end) - max(w.start, start) <= LABELED_OVERLAP_S
+                   for start, end in labeled)]
+
+
 # --- storyboard face prefilter -----------------------------------------------------------------
 
 def _storyboard_format(info: dict) -> dict | None:
@@ -507,6 +519,10 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
         report["caption_file"] = cap_name
         windows = windows_from_cues(cues, min_s=args.min_s, max_s=args.max_s)
         report["windows_found"] = len(windows)
+        labeled = row.get("labeled")
+        if labeled is not None:
+            windows = unlabeled_windows(windows, labeled)
+            report["windows_unlabeled"] = len(windows)
         if not windows:
             report.update(status="skipped", reason="no usable caption window")
             return report
@@ -535,7 +551,9 @@ def fetch_row(row: dict, work: Path, args, rng: random.Random) -> dict:
                 report.update(status="skipped",
                               reason="storyboard face prefilter: no window above threshold")
                 return report
-        wanted = {f"{speaker}-{vid}-{i}": w
+        # A second pass over a video must not reuse the first pass's clip ids.
+        tag = "" if labeled is None else "d"
+        wanted = {f"{speaker}-{vid}-{tag}{i}": w
                   for i, w in enumerate(chosen, 1)}
         video_dir, cache = work / "videos", getattr(args, "cache_dir", None)
         videos: dict[str, Path] = {}
