@@ -65,7 +65,9 @@ def load_splits(manifest_path: Path) -> dict[str, str]:
 def collect_clips(batch: Path) -> list[dict]:
     manifest = batch / "manifest.jsonl"
     rows = []
-    for line in manifest.read_text(encoding="utf-8").splitlines():
+    for line in manifest.read_text(encoding="utf-8").split("\n"):
+        if not line.strip():
+            continue
         row = json.loads(line)
         if row.get("crop_path"):
             rows.append(row)

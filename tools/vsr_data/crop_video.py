@@ -79,7 +79,7 @@ def resume_records(out: Path) -> tuple[list[dict], dict[tuple[str, str], dict]]:
     permanent. clip_id is unique inside a crop batch, so it is the resume key.
     """
     manifest = out / "manifest.jsonl"
-    done = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()
+    done = [json.loads(line) for line in manifest.read_text(encoding="utf-8").split("\n")
             if line.strip()] if manifest.exists() else []
     seen: dict[tuple[str, str], dict] = {}
     for row in done:
@@ -99,7 +99,7 @@ def load_manifest(path: Path, register: Path) -> list[dict]:
     """Validates every row before any video is touched."""
     statuses = corpus_statuses(register)
     rows, errors, seen = [], [], set()
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
         if not line.strip():
             continue
         row = json.loads(line)

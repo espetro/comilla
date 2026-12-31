@@ -322,7 +322,7 @@ def fetch_item(row: dict, work: Path, args) -> dict:
 
 def load_candidates(path: Path, limit: int | None) -> list[dict]:
     rows = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").split("\n"):
         if line.strip():
             row = json.loads(line)
             if row.get("identifier"):
@@ -336,7 +336,7 @@ def load_report_statuses(path: Path) -> dict[str, str]:
     """identifier -> status from an existing fetch_report.jsonl (resume support)."""
     statuses: dict[str, str] = {}
     if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8").split("\n"):
             if line.strip():
                 row = json.loads(line)
                 if row.get("identifier"):

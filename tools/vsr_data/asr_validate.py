@@ -158,14 +158,14 @@ def transcribe(wavs: list[Path], args, scratch: Path) -> dict[str, dict]:
     done = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
     if done.returncode != 0:
         raise SystemExit(f"ASR failed ({done.returncode}): {done.stderr[-2000:]}")
-    rows = (json.loads(line) for line in done.stdout.splitlines() if line.startswith("{"))
+    rows = (json.loads(line) for line in done.stdout.split("\n") if line.startswith("{"))
     return {Path(r["file"]).stem: r for r in rows if "file" in r}
 
 
 def load_rows(dirs: list[Path]) -> list[tuple[Path, dict]]:
     rows, seen = [], set()
     for clip_dir in dirs:
-        for line in (clip_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines():
+        for line in (clip_dir / "manifest.jsonl").read_text(encoding="utf-8").split("\n"):
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -250,8 +250,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"{args.out} exists; pass --resume or pick another --out")
     kept = []
     if args.out.exists():
-        kept = [r for r in map(json.loads, args.out.read_text(encoding="utf-8").splitlines())
-                if r["verdict"] != "no_media"]
+        done = args.out.read_text(encoding="utf-8").split("\n")
+        kept = [r for r in map(json.loads, filter(str.strip, done)) if r["verdict"] != "no_media"]
     rows = load_rows(args.clip_dirs)
     if args.sample:
         rows = random.Random(args.seed).sample(rows, min(args.sample, len(rows)))
