@@ -338,7 +338,7 @@ def load_instances(path: Path) -> list[str]:
             row = json.loads(line)
             line = str(row.get("instance") or "")
         line = line.rstrip("/")
-        if line.startswith("http"):
+        if line.startswith("http") and line not in instances:
             instances.append(line)
     return instances
 
@@ -379,6 +379,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-free-gib", type=float, default=DEFAULT_MIN_FREE_GIB)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--retry-failed", action="store_true")
+    parser.add_argument("--only", type=Path, default=None,
+                        help="JSONL of video_id (or uuid) values; skip everything else")
     parser.add_argument("--dry-run", action="store_true",
                         help="list filtered candidates; no downloads")
     args = parser.parse_args(argv)
@@ -395,6 +397,19 @@ def main(argv: list[str] | None = None) -> int:
     done = load_report_statuses(report_path) if args.resume else {}
     skip = {k for k, st in done.items()
             if st in ("done", "skipped") or (st == "failed" and not args.retry_failed)}
+    only: set[str] | None = None
+    if args.only is not None:
+        only = set()
+        for row in args.only.read_text(encoding="utf-8").splitlines():
+            line = row.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("{"):
+                data = json.loads(line)
+                only.add(str(data.get("video_id") or data.get("uuid") or ""))
+            else:
+                only.add(line)
+        only.discard("")
 
     rng = random.Random()
     fetched = 0
@@ -410,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
                 if uuid in seen_uuids:
                     continue  # federation mirrors the same video on many instances
                 seen_uuids.add(uuid)
+                if only is not None and uuid not in only:
+                    continue
                 licence_label = str((video.get("licence") or {}).get("label") or "")
                 mapped = license_ok(licence_label)
                 lang = str((video.get("language") or {}).get("id") or "")
@@ -450,6 +467,8 @@ def main(argv: list[str] | None = None) -> int:
                     if uuid in seen_uuids:
                         continue  # federation mirrors the same video on many instances
                     seen_uuids.add(uuid)
+                    if only is not None and uuid not in only:
+                        continue
                     key = f"{instance}|{uuid}"
                     if key in skip:
                         continue
