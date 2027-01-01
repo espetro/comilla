@@ -855,8 +855,8 @@ def write_audio(source: Path, out: Path, start: float, seconds: float | None) ->
         raise NoAudio(f"{source}: no audio stream")
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f".{out.stem}.{os.getpid()}.tmp{out.suffix}")  # ffmpeg picks the muxer by suffix
-    command = ["ffmpeg", "-loglevel", "error", "-y", "-i", str(source),
-               "-ss", f"{start:.3f}", "-vn", "-ac", "1", "-ar", "16000",
+    command = ["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-i", str(source),
+               "-vn", "-ac", "1", "-ar", "16000", "-af", "asetnsamples=1024",
                "-c:a", "flac" if out.suffix == AUDIO_SUFFIX else "pcm_s16le"]
     if seconds is not None:
         command += ["-t", f"{seconds:.3f}"]

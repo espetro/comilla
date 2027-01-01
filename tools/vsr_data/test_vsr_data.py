@@ -348,6 +348,16 @@ class Converter(unittest.TestCase):
         row = json.loads((out / "manifest.jsonl").read_text())
         self.assertEqual(row["audio"], "flac")
 
+    def test_flac_write_survives_a_short_final_audio_frame(self):
+        source = self.folder / "tone.webm"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=30", "-c:a", "libopus", str(source)], check=True)
+        out = self.folder / "tone.flac"
+        cv.write_audio(source, out, 13.032, 3.0)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", str(out)], capture_output=True, text=True, check=True)
+        self.assertAlmostEqual(float(probe.stdout.strip()), 3.0, delta=0.08)
+
     def test_av1_round_trip_is_decodable_and_compact(self):
         base = np.linspace(30, 220, 96, dtype=np.uint8)[None, :]
         frame = np.repeat(base, 96, axis=0)
