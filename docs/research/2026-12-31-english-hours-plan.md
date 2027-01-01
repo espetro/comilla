@@ -193,7 +193,7 @@ Totals (`hours-en.json`, as of 21:07Z):
 | PeerTube SSL staging | 0.35 |
 | Synth | 0 |
 
-Ladder: 50 h and 100 h are done, 200 / 300 / 400 h are open. The pool grew 2.66 h in the 24 minutes since the last recount, so 200 h is roughly 4 days away at the current crop rate with the seats that are running.
+Ladder: 50 h and 100 h are done, 200 / 300 / 400 h are open. The pool grew 2.59 h in the 48 minutes between the 21:07Z and the 21:55Z recounts, so the crop rate is about 3.2 h per wall-clock hour and 200 h is roughly 30 hours away while three seats are mining.
 
 Done this session:
 
@@ -202,8 +202,8 @@ Done this session:
 
 Running:
 
-- Three miner seats: wave 8 seat 0 and wave 9 seats 0 and 1. AV1 (SVT) + FLAC crops, captions kept, drop ledger on. The pool manifest grows about 6 h per wall-clock hour.
-- Wave 8 seat 1 parked at 21:40 with a bot check. A coordinate job (1332) restarts it after the 60 minute cooldown and only when the load average is under 30, so the box does not get a fourth miner while it is saturated.
+- Two miner seats: wave 8 seat 0 and wave 9 seat 1. AV1 (SVT) + FLAC crops, captions kept, drop ledger on. The pool manifest grows about 3 h per wall-clock hour.
+- Two seats are parked on YouTube refusals. Wave 9 seat 0 stopped at 22:55 with an age-gate refusal that the client classified as a bot check, wave 8 seat 1 at 21:40 with a real bot check. The refusals are per video, but the rule is the same: no new YouTube miner for 60 minutes after one. Job 1340 brings wave 9 seat 0 back after the cooldown and only when the load average is under 30, and job 1341 queues wave 8 seat 1 only once wave 9 seat 0 has mined a video.
 - The 100 h SSL-RAVEN run (`ssl-raven-100h-s2`) is on epoch 0 with a 120 minute budget. With three miners, the MPS run and the ASR pilot sharing the box (load average around 50) it will not finish epoch 0 inside that budget.
 - The caption-label pilot runs 509 clips through Parakeet on the clip audio. The first 24 clip run accepted nothing: the text pass rate was 0.83 but the speaker check had too few clips to calibrate a threshold.
 
