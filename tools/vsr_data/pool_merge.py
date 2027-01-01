@@ -150,7 +150,7 @@ def merge_pool(source: Path, target: Path, *, dry_run: bool = False) -> dict:
                 "merge_source": str(source),
             })
             add_reports.append(report)
-        result = {
+        result: dict[str, object] = {
             "source": str(source),
             "target": str(target),
             "videos_seen": videos_seen,
