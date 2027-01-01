@@ -166,3 +166,14 @@ Next:
 - The 100 h gate: first Apache talking-head batch (weight card MIT/Apache), mix <= 8:1 synth:real.
 - The gov.* hearings are wide shots and the face gate drops most sections, so archive.org adds hours slowly. The ladder moves on the YouTube-Commons SSL waves.
 - Two Orca sessions on this machine are running the same "continue the English hours pipeline" prompt, in the same worktree. Only one should own the pool writes at a time.
+
+## 100 h gate, crossed 2027-01-01 20:13Z
+
+The pool crossed 100 h at 20:13Z with the harvest still running.
+
+- Freeze: `freeze-100h-20270101T201304Z` with the `hours-en.json` of that moment and `labels/ssl_train.csv` (23,922 clips). The same label list went into the pool, because the training run reads the pool as its data root.
+- Training: the SSL-RAVEN session (120 min, MPS, `ssl-raven-100h-s2`) is queued on the `mps:gpu` slot, the same shape as the 50 h run. It was still on epoch 0 when the gate was crossed.
+- Totals at the gate: 101.32 h pool, 73.60 h unlabeled SSL (unique), 1.56 h open-vocab labeled, 25.81 h bootstrap labeled, 0.35 h PeerTube staging, 0.03 h archive.gov.
+- Captions: every pool video has a transcript (952 of 952) and every pool row carries `caption_kind`, the caption hash and a path to its text. The 200 h pseudo-label stage has its input.
+- Next gate, 200 h: pseudo-label the unlabeled pool. The corpus transcripts have no cue timings, so a clip's text still needs aligning (ASR against the corpus transcript), which is what `asr_validate.py` does for the v4 tree.
+- The first Apache talking-head batch is still not runnable: no talking-head generator is in the repo, so the weight card and the generation pipeline have to come first.
