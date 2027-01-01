@@ -294,9 +294,6 @@ BOTCHECK_FETCH = (
     "too many requests",
     "rate limit",
     "rate-limit",
-    "pass cookies",
-    "exporting youtube cookies",
-    "how-do-i-pass-cookies",
 )
 UNAVAILABLE_FETCH = (
     "video unavailable",
@@ -317,12 +314,16 @@ class FetchResult:
 
 
 def fetch_failure_kind(error: str) -> str:
-    """Classify a yt-dlp failure well enough to protect the lane and skip dead videos."""
+    """Classify a yt-dlp failure well enough to protect the lane and skip dead videos.
+
+    Private videos are dead, not a lane threat; the cookie-hint text yt-dlp appends to
+    every auth-gated error must not flip them into botcheck.
+    """
     text = error.lower()
-    if any(part in text for part in BOTCHECK_FETCH):
-        return "botcheck"
     if any(part in text for part in UNAVAILABLE_FETCH):
         return "unavailable"
+    if any(part in text for part in BOTCHECK_FETCH):
+        return "botcheck"
     return "transient"
 
 
@@ -340,13 +341,15 @@ def download_result(video_id: str, work: Path) -> FetchResult:
         if not done.returncode and matches:
             return FetchResult(matches[0])
         full_error = (done.stderr or "").strip()
-        err = full_error[-200:]
+        # Use the first ERROR line for classification — it contains the real reason
+        # without the appended cookie-hint boilerplate.
+        err = yf.error_line(full_error)
         if err:
             last_error = err
             kinds.append(fetch_failure_kind(full_error))
         print(f"fetch miss {url}: {err}", file=sys.stderr)
     if last_error:
-        print(last_error[-300:], file=sys.stderr)
+        print(last_error, file=sys.stderr)
     # A bot check is the lane-threat signal even when another frontend also reports the
     # video as unavailable. Unavailable is terminal only when no bot check was seen.
     kind = ("botcheck" if "botcheck" in kinds else
