@@ -48,6 +48,7 @@ import harvest_queue as hq
 import kaggle_export as ke
 import refetch_audio as ra
 import ssl_pool as sp_
+import ssl_wave as sw
 import peertube_fetch as pf
 import pseudo_label as pl
 import trim_overhang as to
@@ -1280,6 +1281,79 @@ class SslPoolMine(unittest.TestCase):
         self.assertAlmostEqual(cv.media_duration(cv.preferred_audio_path(crop)), rows[0]["frames"] / 25, 1)
         self.assertAlmostEqual(report["overlap_s"], 1.0, 1)
         self.assertEqual(sp_.MANIFEST, "pool_manifest.jsonl")  # labeled tools glob manifest.jsonl
+
+
+class SslWave(unittest.TestCase):
+    """Wave planner: disjoint shards over untouched ids, safe command emission."""
+
+    @staticmethod
+    def row(video: str, channel: str = "ch") -> dict:
+        return {"video_id": video, "channel_id": channel,
+                "license": "Creative Commons Attribution license (reuse allowed)",
+                "transcription_language": "en", "original_language": "en"}
+
+    def test_shards_are_disjoint_and_skip_used(self):
+        rows = [self.row(v) for v in ("a", "b", "c", "d", "e", "f")]
+        shards = sw.plan(rows, {"b", "f"}, 2, 10, frozenset())
+        flat = [r["video_id"] for shard in shards for r in shard]
+        self.assertEqual(sorted(flat), ["a", "c", "d", "e"])
+        self.assertEqual(len(flat), len(set(flat)), "seats must be disjoint")
+
+    def test_used_loader_reads_reports_pool_and_wave_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool"
+            pool.mkdir()
+            (pool / "videos.jsonl").write_text(json.dumps({"video_id": "p1"}) + "\n")
+            work = root / "tmp"
+            (work / "vsr-en-ssl-w9").mkdir(parents=True)
+            (work / "vsr-en-ssl-w9" / "sources-w9.jsonl").write_text(
+                json.dumps({"video_id": "w1"}) + "\n")
+            (work / "vsr-en-test" / "downloads").mkdir(parents=True)
+            (work / "vsr-en-test" / "downloads" / "fetch_report.jsonl").write_text(
+                json.dumps({"video_id": "r1"}) + "\n")
+            used = sw.load_used(pool, root / "missing.jsonl", work)
+            self.assertEqual(used, {"p1", "w1", "r1"})
+
+    def test_plan_claims_the_wave_dir_and_writes_mine_ready_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            candidates = root / "ranked.jsonl"
+            candidates.write_text("".join(json.dumps(self.row(v)) + "\n"
+                                          for v in ("a", "b", "c", "d")))
+            out = root / "wave-9"
+            (root / "pool").mkdir()
+            args = argparse.Namespace(candidates=candidates, out_dir=out, seats=2, per_seat=2,
+                                      pool=root / "pool", used_ids=root / "missing.jsonl",
+                                      work_root=root / "nowork")
+            self.assertEqual(sw.cmd_plan(args), 0)
+            seat0 = [json.loads(l) for l in (out / "sources-seat0.jsonl").open()]
+            seat1 = [json.loads(l) for l in (out / "sources-seat1.jsonl").open()]
+            flat = seat0 + seat1
+            self.assertEqual(sorted(r["video_id"] for r in flat), ["a", "b", "c", "d"])
+            self.assertTrue(seat0 and seat1 and
+                            not {r["video_id"] for r in seat0} & {r["video_id"] for r in seat1})
+            statuses = {"YouTube-Commons": "accepted"}
+            for row in flat:
+                self.assertIsNone(sp_.usable(row, statuses), f"not mine-ready: {row}")
+            again = argparse.Namespace(**{**vars(args), "out_dir": out})
+            self.assertEqual(sw.cmd_plan(again), 75, "a held wave dir must refuse a second plan")
+
+    def test_emit_prints_enqueue_commands_without_running_them(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "sources-seat0.jsonl").write_text(json.dumps({"video_id": "a"}) + "\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = sw.cmd_emit(argparse.Namespace(out_dir=out, pool=out / "pool",
+                                                      max_minutes=720.0, max_runtime=50400))
+            self.assertEqual(code, 0)
+            commands = buf.getvalue()
+            self.assertIn("coordinate enqueue --slot yt-fetch --lane batch", commands)
+            self.assertIn("--max-videos 0", commands)
+            self.assertIn("ssl_pool.py mine", commands)
 
 
 class ConsolidateLink(unittest.TestCase):
