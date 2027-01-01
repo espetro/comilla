@@ -295,6 +295,7 @@ def resegment_speaker(dst: Path, meeting: str, letter: str, video: Path, *,
                 clip_id = f"{speaker}_u{utterance_index:04d}p{part_index}r{run_index}"
                 rows.append({
                     "video_path": str(video.resolve()),
+                    "audio_path": str(ia.headset_wav(dst, meeting, letter).resolve()),
                     "transcript": " ".join(w["text"] for w in picked),
                     "language": "en",
                     "speaker_id": speaker,

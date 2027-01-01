@@ -271,6 +271,40 @@ class Converter(unittest.TestCase):
         self.assertEqual(decoded[0][1].shape, (480, 640, 3))
         self.assertAlmostEqual(decoded[1][0] - decoded[0][0], 1 / 30, places=3)
 
+    def test_section_is_decoded_directly_without_a_cut_intermediate(self):
+        section = self.folder / "sectioned.mp4"
+        encode(section, [drawn_face(i % 3, 5 + i % 4) for i in range(75)], 25)
+        manifest = self.manifest("sectioned.jsonl", {
+            "clip_id": "sectioned", "video_path": "sectioned.mp4", "section": [1.0, 2.0],
+        })
+        out = self.folder / "out-sectioned"
+        done, skipped = cv.convert(manifest, out, landmarks=self.landmarks)
+        self.assertEqual((done, skipped), (1, 0))
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual(rows[0]["frames"], 25)
+        self.assertGreaterEqual(rows[0]["face_coverage"], 0.9)
+
+    def test_section_audio_can_come_from_a_separate_aligned_wav(self):
+        section = self.folder / "sectioned-video.mp4"
+        encode(section, [drawn_face(i % 3, 5 + i % 4) for i in range(75)], 25)
+        aligned = self.folder / "aligned.wav"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=3", str(aligned)], check=True)
+        manifest = self.manifest("separate-audio.jsonl", {
+            "clip_id": "separate-audio", "video_path": "sectioned-video.mp4",
+            "audio_path": "aligned.wav", "section": [1.0, 2.0],
+        })
+        out = self.folder / "out-separate-audio"
+        done, skipped = cv.convert(manifest, out, landmarks=self.landmarks)
+        self.assertEqual((done, skipped), (1, 0))
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual(rows[0]["audio"], "wav")
+        wav = out / "fixture/fixture_video/separate-audio.wav"
+        self.assertTrue(wav.is_file())
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", str(wav)], capture_output=True, text=True, check=True)
+        self.assertAlmostEqual(float(probe.stdout.strip()), 1.0, delta=0.08)
+
     def test_audio_track_is_kept_as_same_stem_wav(self):
         manifest = self.manifest("audio.jsonl", {"clip_id": "talk", "video_path": "face_audio.mp4"})
         out = self.folder / "out-audio"

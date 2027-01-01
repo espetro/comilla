@@ -289,8 +289,10 @@ def build_manifest(dst: Path, meetings: list[str]) -> list[dict]:
                     if len(text.split()) < 2:
                         continue
                     clip_id = f"{speaker}_u{index:04d}p{part_i}"
+                    audio = headset_wav(dst, meeting, letter)
                     rows.append({
                         "video_path": str(video.resolve()),
+                        "audio_path": str(audio.resolve()),
                         "transcript": text,
                         "language": "en",
                         "speaker_id": speaker,

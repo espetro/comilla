@@ -35,6 +35,8 @@ One JSON object per line. All fields are required strings unless noted.
 | `provenance_id` | The exact dataset name in the `Corpora` table of `docs/provenance-register.md` |
 | `split` | `train`, `val` or `test` |
 | `clip_id` | Optional. Default is the speaker id plus a hash of path and transcript |
+| `section` | Optional `[start, end]` in seconds inside `video_path`. The converter decodes that span directly; no re-encoded section file is needed |
+| `audio_path` | Optional aligned audio file used instead of the video's own audio track. AMI uses this for the speaker's headset channel |
 
 The converter checks every row before it opens a video. It rejects the whole manifest if a `provenance_id` has no row, or its status is not `accepted`, `accepted (bootstrap only)`, `accepted (tiny)` or another `accepted (...)` form. `candidate`, `research-only`, `rejected` and `accepted as audio source` do not pass. There is no override.
 
@@ -62,7 +64,13 @@ Transcripts are uppercased and lose punctuation except apostrophes. Accented let
 
 The M3.4a pilot (`python -m training.pilot`, `ops/training-pilot.md`) reads this output after `to_auto_avsr.py convert` renames the folders to the upstream names. Its reader also opens its own synthetic smoke crops, not MP4 pixels; the crop contract now says 96x96 stored and 88x88 at read time, the same as upstream.
 
-A clip is skipped when fewer than 90% of its frames show exactly one face (`--min-coverage`), when the face is lost for 0.32 s or more, or when it runs past 600 frames (`--max-frames`). The converter does not split clips, because it cannot split a transcript.
+A clip is skipped when fewer than 90% of its frames show exactly one face (`--min-coverage`), when the face is lost for 0.32 s or more, or when it runs past 600 frames (`--max-frames`). The converter does not split clips by itself, because a transcript needs word timings; corpora with word timings (AMI) should emit face-valid `section` rows, which the converter reads directly from the source video.
+
+## AMI face traces and resegmentation
+
+`ingest_ami.py manifest` uses the meeting-specific speaker-to-closeup mapping from `corpusResources/meetings.xml`; it fails closed when a meeting has no mapping. `ami_faces.py scan` reads each correct closeup once and caches per-frame target-face measurements under `face-traces/`. `ami_faces.py resegment` combines those traces with AMI word timings and movement annotations, and writes word-aligned subclip rows with `section` and `audio_path` fields. Feed that manifest straight to `crop_video.py`: it decodes the requested span from the original closeup and extracts the aligned headset channel without writing per-utterance section videos.
+
+`ingest_ami.py cut` remains available for inspection or archival sections. It writes one AV1+FLAC `.mkv` per row and no H.264/PCM twin; the training path does not require those sections.
 
 ## auto_avsr training tree (M3.4)
 

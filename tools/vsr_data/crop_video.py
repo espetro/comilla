@@ -482,13 +482,27 @@ def probe_video(path: Path) -> tuple[int, int, float] | None:
     return (width, height, fps) if width > 0 and height > 0 and 1 <= fps <= 240 else None
 
 
-def frames_ffmpeg(path: Path):
-    """Fallback decoder for containers OpenCV cannot read, including some AVI/AV1 files."""
+def frames_ffmpeg(path: Path, section: tuple[float, float] | None = None):
+    """Decode with ffmpeg, optionally only one source time span.
+
+    This is the container fallback for AVI/AV1 files OpenCV cannot read, and the
+    canonical section reader: piping decoded frames avoids writing one re-encoded
+    intermediate per transcript span.
+    """
     info = probe_video(path)
     if info is None:
         raise Skip("cannot open video or read its frame rate")
     width, height, fps = info
-    command = ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    command = ["ffmpeg", "-v", "error"]
+    if section is not None:
+        start, end = section
+        if end <= start:
+            raise Skip("section end is not after its start")
+        command += ["-ss", f"{start:.3f}"]
+    command += ["-i", str(path)]
+    if section is not None:
+        command += ["-t", f"{section[1] - section[0]:.3f}"]
+    command += ["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert process.stdout is not None
     size = width * height * 3
@@ -523,8 +537,15 @@ def frames_ffmpeg(path: Path):
         raise Skip(f"cannot decode video frames{': ' + stderr if stderr else ''}")
 
 
-def frames(path: Path):
-    """Yields (seconds, BGR frame). OpenCV first, ffmpeg rawvideo as a container fallback."""
+def frames(path: Path, section: tuple[float, float] | None = None):
+    """Yields (seconds, BGR frame), optionally only one source time span.
+
+    OpenCV is first for full videos because it preserves container timestamps;
+    sections always use ffmpeg so no per-clip intermediate file is needed.
+    """
+    if section is not None:
+        yield from frames_ffmpeg(path, section)
+        return
     import cv2
 
     capture = cv2.VideoCapture(str(path))
@@ -572,7 +593,8 @@ def percentile(values: list[float], fraction: float) -> float | None:
 
 
 def crop_clip_measure(path: Path, landmarks, min_coverage: float, max_frames: int,
-                      policy: FacePolicy | None = None) -> CropResult:
+                      policy: FacePolicy | None = None,
+                      section: tuple[float, float] | None = None) -> CropResult:
     """Crop one clip and retain pose/target measurements in the result metadata."""
     import cv2
 
@@ -582,6 +604,7 @@ def crop_clip_measure(path: Path, landmarks, min_coverage: float, max_frames: in
     if not path.is_file():
         raise Skip("video not found")
     tracker, crops, total = Tracker(), [], 0
+    base = float(section[0]) if section is not None else 0.0
     selector = TargetSelector() if policy.target == "track-largest" else None
     mirrored = 0
     mirror_state = False
@@ -591,7 +614,7 @@ def crop_clip_measure(path: Path, landmarks, min_coverage: float, max_frames: in
     abs_yaw_values: list[float] = []
     eye_values: list[float] = []
     pose_frames = 0
-    for time, bgr in frames(path):
+    for time, bgr in frames(path, section):
         total += 1
         height, width = bgr.shape[:2]
         found = detect_measurements(landmarks, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
@@ -644,7 +667,7 @@ def crop_clip_measure(path: Path, landmarks, min_coverage: float, max_frames: in
         "target_switches": selector.switches if selector is not None else 0,
         "normalization": "canonical-yaw-v1" if policy.canonical_yaw else "similarity-v1",
     }
-    return CropResult(np.stack(out), coverage, crops[0][0], stats)
+    return CropResult(np.stack(out), coverage, base + crops[0][0], stats)
 
 
 def crop_clip(path: Path, landmarks, min_coverage: float, max_frames: int) -> tuple[np.ndarray, float, float]:
@@ -811,7 +834,10 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
             if not text:
                 raise Skip("transcript has no words")
             source = manifest.parent / row["video_path"]  # absolute paths stay absolute
-            result = crop_clip_measure(source, landmarks, min_coverage, max_frames, face_policy)
+            row_section = row.get("section")
+            section = (float(row_section[0]), float(row_section[1])) if row_section else None
+            result = crop_clip_measure(source, landmarks, min_coverage, max_frames, face_policy,
+                                       section=section)
             crops, coverage, start = result.crops, result.coverage, result.start
         except Skip as reason:
             skip = {"clip_id": row["clip_id"], "video_path": row["video_path"], "reason": str(reason)}
@@ -823,7 +849,8 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
         write_video(video, crops)
         audio = "wav"
         try:
-            write_audio(source, video.with_suffix(".wav"), start, len(crops) / 25)
+            audio_source = (manifest.parent / row["audio_path"]) if row.get("audio_path") else source
+            write_audio(audio_source, video.with_suffix(".wav"), start, len(crops) / 25)
         except (subprocess.CalledProcessError, OSError) as reason:
             audio = "none"
             print(f"warning {row['clip_id']}: no audio track ({reason})", file=sys.stderr)
