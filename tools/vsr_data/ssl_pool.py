@@ -294,6 +294,9 @@ BOTCHECK_FETCH = (
     "too many requests",
     "rate limit",
     "rate-limit",
+    "pass cookies",
+    "exporting youtube cookies",
+    "how-do-i-pass-cookies",
 )
 UNAVAILABLE_FETCH = (
     "video unavailable",
@@ -334,7 +337,8 @@ def download_result(video_id: str, work: Path) -> FetchResult:
     for i, url in enumerate(yf.watch_urls(video_id)):
         if i:
             time.sleep(random.uniform(*yf.DEFAULT_SLEEP))
-        done = yf.run_ytdlp(["-f", "b[height<=480]/b", "--max-filesize", "400M",
+        done = yf.run_ytdlp(["-f", "b[height<=480]/bv[height<=480]+ba/b/bv+ba",
+                             "--max-filesize", "400M",
                              "-o", str(work / "%(id)s.%(ext)s"), url], timeout=900)
         matches = [p for p in work.glob("*") if p.name.startswith(f"{video_id}.")
                    and p.suffix in (".mp4", ".mkv", ".webm")]
