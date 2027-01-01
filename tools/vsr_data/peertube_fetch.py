@@ -16,8 +16,9 @@ then ranks survivors on title/description/channel/category heuristics borrowed f
 candidate_filter.py (PeerTube has no transcripts and no durations proxy problem: the
 API carries ``duration`` directly).
 
-Downloads go through the video's own ``fileUrl`` (a direct MP4 on the origin's media
-host), smallest file with audio+video first, capped by --max-duration-s and
+Downloads go through the video's ``fileUrl`` rows (direct progressive or fragmented-HLS
+MP4 on the origin's media host), smallest file with audio+video first, capped by
+--max-duration-s and
 --max-filesize-mb. One instance is processed at a time with jittered sleeps between
 API pages and downloads; the run pauses with exit 75 when WORK_DIR's volume has under
 --min-free-gib free (5 GiB default, same gate as bulk_wave.py).
@@ -176,8 +177,17 @@ def video_detail(instance: str, uuid: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def detail_files(detail: dict) -> list[dict]:
+    """Progressive and fragmented-HLS file rows exposed by one video detail."""
+    files = [f for f in (detail.get("files") or []) if isinstance(f, dict)]
+    for playlist in detail.get("streamingPlaylists") or []:
+        if isinstance(playlist, dict):
+            files.extend(f for f in (playlist.get("files") or []) if isinstance(f, dict))
+    return files
+
+
 def pick_file(files: list[dict], max_height: int) -> dict | None:
-    """Smallest progressive MP4 with audio+video, preferring <= max_height."""
+    """Smallest MP4 with audio+video, preferring <= max_height."""
     usable = [f for f in files
               if isinstance(f, dict) and f.get("fileUrl") and f.get("hasAudio")
               and f.get("hasVideo") and f.get("size")]
@@ -185,7 +195,7 @@ def pick_file(files: list[dict], max_height: int) -> dict | None:
         return None
     def height(f: dict) -> int:
         res = f.get("resolution") or {}
-        return int(res.get("height") or f.get("height") or 0)
+        return int(res.get("height") or res.get("id") or f.get("height") or 0)
     low = [f for f in usable if 0 < height(f) <= max_height]
     pool = low or usable
     return min(pool, key=lambda f: int(f.get("size") or 0))
@@ -248,10 +258,10 @@ def fetch_video(video: dict, detail: dict, instance: str, work: Path, args) -> d
     speaker = slug(f"{channel.get('displayName') or channel.get('name') or 'unknown'}-"
                    f"{(channel.get('host') or instance).split('//')[-1].split('/')[0]}")
     score = score_video(video)
-    files = detail.get("files") or []
+    files = detail_files(detail)
     chosen = pick_file(files, args.max_height)
     if chosen is None:
-        report.update(status="skipped", reason="no progressive file with audio+video")
+        report.update(status="skipped", reason="no MP4 file with audio+video")
         return report
     size = int(chosen.get("size") or 0)
     if size > args.max_filesize_mb * 1024 * 1024:

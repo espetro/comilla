@@ -2104,6 +2104,18 @@ class PeerTubeFetchTest(unittest.TestCase):
         self.assertIsNone(pf.pick_file([files[2]], 480))
         self.assertIsNone(pf.pick_file([], 480))
 
+    def test_detail_files_includes_fragmented_hls_mp4s(self):
+        detail = {"files": [], "streamingPlaylists": [{"files": [
+            {"fileUrl": "https://m/x-720-fragmented.mp4", "hasAudio": True,
+             "hasVideo": True, "size": 500_000_000, "resolution": {"id": 720}},
+            {"fileUrl": "https://m/x-360-fragmented.mp4", "hasAudio": True,
+             "hasVideo": True, "size": 120_000_000, "resolution": {"id": 360}},
+        ]}]}
+        files = pf.detail_files(detail)
+        self.assertEqual(len(files), 2)
+        self.assertEqual(pf.pick_file(files, 480)["fileUrl"],
+                         "https://m/x-360-fragmented.mp4")
+
 
 class PseudoLabelTest(unittest.TestCase):
     def test_segment_cues_reads_transcribe_cli_shape(self):
