@@ -46,6 +46,7 @@ import ingest_grid as ig
 import ingest_ami as ia
 import harvest_queue as hq
 import kaggle_export as ke
+import miner_config as mc
 import refetch_audio as ra
 import ssl_pool as sp_
 import peertube_fetch as pf
@@ -1280,6 +1281,56 @@ class SslPoolMine(unittest.TestCase):
         self.assertAlmostEqual(cv.media_duration(cv.preferred_audio_path(crop)), rows[0]["frames"] / 25, 1)
         self.assertAlmostEqual(report["overlap_s"], 1.0, 1)
         self.assertEqual(sp_.MANIFEST, "pool_manifest.jsonl")  # labeled tools glob manifest.jsonl
+
+
+MINER_CONFIGS = Path(__file__).resolve().parents[2] / "ops" / "miner"
+
+
+def miner_settings(root: Path, **overrides) -> dict:
+    data = {
+        "device": {"name": "fixture"},
+        "paths": {k: str(root / k) for k in ("pool_root", "work_root", "cache_root", "model_cache")},
+        "workers": {"acquire": 1, "segment": 2, "publish": 1},
+        "limits": {"min_free_gib": 1, "max_videos": 0, "max_minutes": 0, "max_staged": 2,
+                   "idle_exit_s": 0},
+        "queue": {"scheduler": "coordinate", "acquire_slot": "yt-fetch",
+                  "segment_slot": "cpu-crop", "publish_slot": "cpu-crop"},
+    }
+    for dotted, value in overrides.items():
+        table, key = dotted.split("__")
+        data.setdefault(table, {})[key] = value
+    return data
+
+
+class MinerConfig(unittest.TestCase):
+    def test_example_configs_load(self):
+        names = {mc.load(path).device for path in MINER_CONFIGS.glob("*.toml")}
+        self.assertEqual(names, {"kinosmac", "kinosmac-pro"})
+
+    def test_bad_values_name_the_key(self):
+        root = Path("/data/miner")
+        for overrides, message in (
+                ({"paths__pool_root": "relative/pool"}, "paths.pool_root"),
+                ({"paths__work_root": "/data/miner/pool_root/work"}, "contain each other"),
+                ({"workers__segment": 0}, "workers.segment"),
+                ({"workers__publish": True}, "workers.publish"),
+                ({"limits__min_free_gib": 0}, "limits.min_free_gib"),
+                ({"limits__min_free_gb": 5}, "unknown key limits.min_free_gb"),
+                ({"queue__scheduler": "cron"}, "queue.scheduler"),
+                ({"queue__segment_slot": ""}, "queue.segment_slot"),
+                ({"device__require_mounts": "/Volumes/x"}, "device.require_mounts")):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(mc.ConfigError, message):
+                mc.parse(miner_settings(root, **overrides))
+        missing = miner_settings(root)
+        del missing["paths"]["model_cache"]
+        with self.assertRaisesRegex(mc.ConfigError, "missing paths.model_cache"):
+            mc.parse(missing)
+        slotless = miner_settings(root)
+        del slotless["queue"]["publish_slot"]
+        with self.assertRaisesRegex(mc.ConfigError, "slot for every stage"):
+            mc.parse(slotless)
+        slotless["queue"] = {"scheduler": "none"}
+        self.assertEqual(mc.parse(slotless).slots, {})
 
 
 class ConsolidateLink(unittest.TestCase):
