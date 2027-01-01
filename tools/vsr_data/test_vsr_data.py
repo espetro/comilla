@@ -57,6 +57,7 @@ import refetch_audio as ra
 import ssl_pool as sp_
 import ssl_wave as sw
 import peertube_fetch as pf
+import peertube_wave as pw
 import pool_merge as pm
 import pseudo_label as pl
 import trim_overhang as to
@@ -2211,6 +2212,134 @@ class PeerTubeFetchTest(unittest.TestCase):
         self.assertEqual(len(files), 2)
         self.assertEqual(pf.pick_file(files, 480)["fileUrl"],
                          "https://m/x-360-fragmented.mp4")
+
+
+class PeerTubeWave(unittest.TestCase):
+    """Offline planner: fixture API payloads, disjoint shards, no harvest."""
+
+    UUID_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    UUID_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    UUID_C = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+
+    def api_video(self, uuid: str, instance: str = "https://tube.example.org", **kw) -> dict:
+        base = {"uuid": uuid, "name": "Interview with a researcher",
+                "description": "a long talk about our new results",
+                "duration": 1800, "licence": {"id": 1, "label": "Attribution"},
+                "category": {"id": 27, "label": "Education"},
+                "language": {"id": "en"},
+                "url": f"{instance}/videos/watch/{uuid}",
+                "instance": instance,
+                "channel": {"name": "lab", "displayName": "The Lab",
+                            "host": "tube.example.org"}}
+        base.update(kw)
+        return base
+
+    def test_scan_rejects_sharealike_and_non_english(self):
+        good = pw.scan_row(self.api_video(self.UUID_A))
+        self.assertIsNotNone(good)
+        self.assertEqual(good["license"], "CC BY (PeerTube 'Attribution')")
+        self.assertEqual(good["provenance_id"], "PeerTube")
+        sa = self.api_video(self.UUID_B, licence={"id": 2, "label": "Attribution - Share Alike"})
+        self.assertIsNone(pw.scan_row(sa))
+        fr = self.api_video(self.UUID_C, language={"id": "fr"})
+        self.assertIsNone(pw.scan_row(fr))
+        dry = {"key": f"https://tube.example.org|{self.UUID_A}",
+               "licence": "CC BY-NC 4.0", "license_ok": False, "language": "en",
+               "duration_s": 600}
+        self.assertIsNone(pw.scan_row(dry))
+
+    def test_fragmented_hls_download_metadata(self):
+        detail = self.api_video(self.UUID_A, files=[], streamingPlaylists=[{
+            "files": [
+                {"fileUrl": "https://m/x-720-fragmented.mp4", "fileDownloadUrl": "https://m/dl-720",
+                 "hasAudio": True, "hasVideo": True, "size": 500_000_000,
+                 "resolution": {"id": 720, "label": "720p"}},
+                {"fileUrl": "https://m/x-360-fragmented.mp4", "fileDownloadUrl": "https://m/dl-360",
+                 "hasAudio": True, "hasVideo": True, "size": 120_000_000,
+                 "resolution": {"id": 360, "label": "360p"}},
+            ]}])
+        meta = pw.download_meta(detail)
+        self.assertEqual(meta["download_kind"], "fragmented-hls")
+        self.assertEqual(meta["file_url"], "https://m/x-360-fragmented.mp4")
+        row = pw.scan_row(detail)
+        self.assertEqual(row["download_kind"], "fragmented-hls")
+        self.assertEqual(row["file_url"], "https://m/x-360-fragmented.mp4")
+
+    def test_federation_dedupes_uuid_across_instances(self):
+        a = self.api_video(self.UUID_A, "https://framatube.org")
+        mirror = self.api_video(self.UUID_A, "https://peertube.opencloud.lu")
+        other = self.api_video(self.UUID_B, "https://peertube.opencloud.lu")
+        kept = pw.dedupe_scans([a, mirror, other])
+        self.assertEqual([r["video_id"] for r in kept], [self.UUID_A, self.UUID_B])
+        self.assertEqual(kept[0]["instance"], "https://framatube.org")
+
+    def test_shards_are_disjoint_and_skip_used(self):
+        scans = pw.dedupe_scans([
+            self.api_video(self.UUID_A),
+            self.api_video(self.UUID_B),
+            self.api_video(self.UUID_C),
+        ])
+        shards = pw.plan(scans, {self.UUID_B}, 2, 10)
+        flat = [r["video_id"] for shard in shards for r in shard]
+        self.assertEqual(sorted(flat), [self.UUID_A, self.UUID_C])
+        self.assertEqual(len(flat), len(set(flat)))
+        for row in shards[0] + shards[1]:
+            self.assertEqual(row["provenance_id"], "PeerTube")
+            self.assertEqual(row["license"], "CC BY (PeerTube 'Attribution')")
+            self.assertNotIn("video_path", row)
+
+    def test_plan_and_emit_and_sources_glue(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scans = root / "scans.jsonl"
+            scans.write_text("".join(json.dumps(self.api_video(u)) + "\n"
+                                     for u in (self.UUID_A, self.UUID_B, self.UUID_C)))
+            out = root / "wave-1"
+            (root / "pool").mkdir()
+            args = argparse.Namespace(scans=scans, out_dir=out, seats=2, per_seat=2,
+                                      lang="en", min_score=0.0, pool=root / "pool",
+                                      work_root=root / "nowork")
+            self.assertEqual(pw.cmd_plan(args), 0)
+            seat0 = [json.loads(l) for l in (out / "sources-seat0.jsonl").read_text().splitlines() if l]
+            seat1 = [json.loads(l) for l in (out / "sources-seat1.jsonl").read_text().splitlines() if l]
+            self.assertTrue(seat0 and seat1)
+            self.assertFalse({r["video_id"] for r in seat0} & {r["video_id"] for r in seat1})
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = pw.cmd_emit(argparse.Namespace(
+                    out_dir=out, pool=root / "pool", lang="en",
+                    max_minutes=720.0, max_runtime=14400))
+            self.assertEqual(code, 0)
+            text = buf.getvalue()
+            self.assertIn("coordinate enqueue --lane batch", text)
+            self.assertIn("peertube_fetch.py", text)
+            self.assertIn("--only", text)
+            self.assertIn("ssl_pool.py mine", text)
+            self.assertNotIn("--slot yt-fetch", text)
+            self.assertNotIn("youtube.com", text)
+            self.assertIn("candidate", text)
+            self.assertEqual(pw.cmd_plan(args), 75)
+            manifest = root / "manifest.jsonl"
+            manifest.write_text(json.dumps({
+                "video_path": f"videos/{self.UUID_A}.mp4",
+                "speaker_id": "The-Lab-tube.example.org",
+                "license": "CC BY (PeerTube 'Attribution')",
+                "provenance_id": "PeerTube",
+                "video_id": self.UUID_A,
+                "instance": "https://tube.example.org",
+                "language": "en",
+                "duration_s": 1800,
+            }) + "\n")
+            mine = root / "mine.jsonl"
+            self.assertEqual(pw.cmd_sources(argparse.Namespace(manifest=manifest, out=mine)), 0)
+            mined = [json.loads(mine.read_text())]
+            self.assertEqual(mined[0]["video_path"], f"videos/{self.UUID_A}.mp4")
+            self.assertEqual(mined[0]["provenance_id"], "PeerTube")
+            self.assertEqual(sp_.usable(mined[0], {"PeerTube": "candidate"}),
+                             "provenance is not accepted")
+            self.assertIsNone(sp_.usable(mined[0], {"PeerTube": "accepted"}))
 
 
 class PseudoLabelTest(unittest.TestCase):

@@ -272,13 +272,14 @@ def cmd_plan(args: argparse.Namespace) -> int:
         return 75
     with fd:
         used = load_used(args.pool, args.work_root)
+        already = len(used)
         scans = dedupe_scans(jsonl(args.scans), lang=args.lang, min_score=args.min_score)
         shards = plan(scans, used, args.seats, args.per_seat)
         for index, shard in enumerate(shards):
             seat = out_dir / f"sources-seat{index}.jsonl"
             seat.write_text("".join(json.dumps(r) + "\n" for r in shard))
             print(f"seat {index}: {len(shard)} sources -> {seat}")
-        print(f"excluded {len(used)} used/in-flight ids; catalog kept {len(scans)}")
+        print(f"excluded {already} used/in-flight ids; catalog kept {len(scans)}")
     return 0
 
 
@@ -304,7 +305,7 @@ def cmd_emit(args: argparse.Namespace) -> int:
         print(f"coordinate enqueue --lane batch --repo {name} --max-runtime {args.max_runtime} -- "
               f"uv run tools/vsr_data/peertube_fetch.py {seat} {work} "
               f"--only {seat} --max-videos {n} --lang {args.lang} --resume")
-        print(f"# {n} catalog videos; do not use yt-fetch (PeerTube HTTP, not youtube.com)")
+        print(f"# {n} catalog videos; PeerTube HTTP, do not take a YouTube fetch seat")
         print(f"# after fetch: uv run tools/vsr_data/peertube_wave.py sources {work}/manifest.jsonl {mine_sources}")
         print(f"coordinate enqueue --lane batch --slot cpu-crop --repo {name}-mine "
               f"--max-runtime {args.max_runtime} -- "
