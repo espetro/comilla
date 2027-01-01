@@ -250,7 +250,7 @@ uv run tools/vsr_data/consolidate.py "$DATA" /Volumes/Sandisk/agents/tmp/comilla
   --captions "$ROOT"/work*
 ```
 
-`youtube_fetch.py` extracts each video once, asks for all its sections in one `yt-dlp` call, and with `--cache-dir DIR` keeps the sections so a later run does not download them again. A bot check or 429 tries Invidious then Piped (`watch_urls`) before exiting 75 and leaving the video untried.
+`youtube_fetch.py` extracts each video once, asks for all its sections in one `yt-dlp` call, and with `--cache-dir DIR` keeps the sections so a later run does not download them again. Fetches use youtube.com only; public Invidious/Piped instances are not a programmatic fallback. A bot check or 429 exits 75 and leaves the video untried.
 
 `crop_video.py` appends each accepted row to `manifest.jsonl` (flock + fsync) and takes `--shard I/N` so several `cpu-crop` workers share one OUT_DIR. Do not rewrite the file from a shard.
 

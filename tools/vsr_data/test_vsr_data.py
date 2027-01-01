@@ -2328,27 +2328,22 @@ class HarvestDurability(unittest.TestCase):
         out = sp_.new_sources(rows, {"id0"}, 0)
         self.assertEqual([r["video_id"] for r in out], [f"id{i}" for i in range(1, 12)])
 
-    def test_watch_urls_try_youtube_then_frontends(self):
-        urls = yf.watch_urls("abc123")
-        self.assertEqual(urls[0], "https://www.youtube.com/watch?v=abc123")
-        self.assertIn("watch?v=abc123", urls[1])
-        self.assertEqual(len(urls), len(set(urls)))
+    def test_watch_urls_use_only_youtube(self):
+        self.assertEqual(yf.watch_urls("abc123"), ["https://www.youtube.com/watch?v=abc123"])
 
-    def test_video_info_any_uses_the_first_url_that_works(self):
+    def test_video_info_youtube_uses_the_sanctioned_watch_url(self):
         tried = []
 
         def fake_info(url, path):
             tried.append(url)
-            if "youtube.com" in url:
-                raise yf.Blocked("bot_check", "confirm you are not a bot")
             return {"id": "abc123", "duration": 12}
 
         with tempfile.TemporaryDirectory() as tmp:
             with unittest.mock.patch.object(yf, "video_info", side_effect=fake_info):
-                info, url = yf.video_info_any("abc123", Path(tmp) / "info.json")
+                info, url = yf.video_info_youtube("abc123", Path(tmp) / "info.json")
         self.assertEqual(info["duration"], 12)
-        self.assertNotIn("youtube.com", url)
-        self.assertGreaterEqual(len(tried), 2)
+        self.assertEqual(url, "https://www.youtube.com/watch?v=abc123")
+        self.assertEqual(tried, [url])
 
     def test_hours_count_unique_clip_ids(self):
         folder = Path(tempfile.mkdtemp())
