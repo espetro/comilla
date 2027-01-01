@@ -101,3 +101,32 @@ Until a `hours_en.py` tool exists, regenerate with a one-shot script after each 
 7. At 50 / 100 / 200 / 300 / 400, freeze and run the training column in the gate table.
 
 Harvest is the critical path. Apache weights are accelerators at the gates, not a substitute for hours.
+
+## State as of 2027-01-01 evening CET
+
+Steps 1-5 are done. Step 6 (unlabeled harvest) is running as wave 8.
+
+Done:
+
+- Fingerprint sidecar on the SSL pool (20,042 clips, crop + audio sha256) and on v4 (460 clips). Old rows carry `source_fingerprint: unavailable`.
+- English used-id index: 5,490 ids, covers pool + v4 + all fetch reports.
+- GRID ingested (28,950 clips, 24.0 h) with s1/s2/s4/s29 held out; AMI ingested (1,363 clips, 1.8 h).
+- Apache VSR smoke loaded RecoVox/autoavsr-lrs3-checkpoint (apache-2.0, 767 tensors).
+- 50 h gate: SSL-RAVEN pilot ran (freeze-50h-20270101T052411Z, exp-ssl-raven-s1).
+
+Fixed this session:
+
+- `hours_en.py` counted the SSL pool and v4 labeled tree as additive even where both cover the same audio. It now subtracts the shared labeled spans (section-level) from the unlabeled side before summing the pool. Pool dropped from a double-counted 89.6 h to a true 88.3 h.
+- `sha256_file` returned `bytes.hex()` and raised on every file; now `hexdigest()`.
+- `hours_en.py` now folds each wave's `skipped.jsonl` into the append-only `english-drop-ledger.jsonl` and writes the v4 fingerprint sidecar.
+- `ssl_pool.py` dropped videos whose only stream was above 480p or separate av; added `bv[height<=480]+ba` and `bv+ba` fallbacks to the format selector.
+- `ssl_pool.py` restored the cookie-hint botcheck patterns (safe now that `UNAVAILABLE_FETCH` is checked first, so private videos stay terminal-unavailable, not a lane threat).
+
+Running:
+
+- Wave 8 (`vsr-en-ssl-w8`), two seats sharded 0/2 and 1/2 over 500 fresh candidates from `ranked-rest3-a.jsonl`. AV1+FLAC crops, captions kept, drop ledger on.
+
+Next:
+
+- Keep wave 8 to its 500-video budget, then wave 9 from the remaining ~2,800 unused ids in `ranked-rest3`.
+- At 100 h: first Apache talking-head batch (weight card MIT/Apache), mix <= 8:1 synth:real.
