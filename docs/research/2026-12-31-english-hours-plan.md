@@ -212,7 +212,7 @@ Next:
 - The 200 h gate needs open-vocab labeled hours, and those come from the clip-level labels the pilot is producing, not from the corpus transcripts.
 - The first Apache talking-head batch is still not runnable: no talking-head generator is in the repo, so the weight card and the generation pipeline have to come first.
 
-## State as of 2027-01-01 23:35 CET
+## State as of 2027-01-01 23:07 CET
 
 Totals (`hours-en.json`, recount at 22:07Z):
 
@@ -245,3 +245,37 @@ Next:
 
 - The 200 h gate needs open-vocab labeled hours, and those come from the clip-level labels the pilot is producing, not from the corpus transcripts.
 - The first Apache talking-head batch is still not runnable: no talking-head generator is in the repo, so the weight card and the generation pipeline have to come first.
+
+## State as of 2027-01-01 23:25 CET
+
+Recount at 22:12:20Z (`hours-en.json`):
+
+| Band | Hours |
+| --- | --- |
+| Pool | 107.46 |
+| Unlabeled SSL, unique | 79.74 |
+| Open-vocab labeled (v4 1.53 + archive.gov 0.03) | 1.56 |
+| Bootstrap labeled (GRID 24.04 + AMI 1.76) | 25.81 |
+| PeerTube SSL staging | 0.35 |
+| Synth | 0 |
+
+Ladder: 50 h and 100 h are done, 200 / 300 / 400 h are open. The pool moved from 107.17 h at 22:07Z to 107.46 h at 22:12Z, so the rate is about 3.4 h per wall-clock hour with two seats mining. That puts 200 h about 27 wall-clock hours away, 300 h about 56 hours and 400 h about 85 hours.
+
+Harvest is healthy and needs no fix. Wave 8 seat 0 (job 1322) and wave 9 seat 1 (job 1324) are both alive and were writing crops seconds before the check. The pool manifest holds 26,411 rows over 1,020 videos, the fingerprint sidecar was refreshed with the recount and holds the same 26,411 rows, and the used-id index holds 5,719 ids. Both seats have the drop ledger on.
+
+Hardened the 100 h SSL stage before it starts, because the first version of it would have failed the same way as the run it replaces:
+
+- `train_local.py` takes `max(longest clip in the pool, --max-frames)`, so the frame count cannot be lowered to save memory. The encoder depth can, so the stage runs with 8 blocks instead of 12, which is the one recipe deviation and is recorded in the script header.
+- The checkpoint callback monitors a training metric, so a run that is cut short before an epoch ends writes no `epoch=0.ckpt`. `save_last` stays on, so a run stopped by the time cap still leaves `last.ckpt` and the exported `ssl_encoder.pth`.
+- `--limit-train-batches 300` and `--limit-val-batches 50` bound the epoch and the validation pass. The validation file falls back to the training list, so an unbounded validation would have been the whole 23,922-clip set.
+- The memory gate now also reads the swap (2,200 MiB used) and allows a load average under 45, and it waits three hours instead of four. The box is at 0.7 GiB of free pages with 3.1 GiB of swap used, which is why the stage has to wait rather than start.
+
+The stage is job 1345 (`mps:gpu`, priority 15, 12 hour cap). It replaces job 1343, which was cancelled because its 6 hour cap could not cover both the wait for the GPU slot and the wait for memory. The 100 h stage reports to `bot:marc` when it finishes or when it gives up on the memory gate.
+
+The kinosmac-pro seat is idle and stays idle. It stopped at 21:46 on a YouTube 403 refusal, it keeps its pool in its own home directory because `/Volumes/sddhub` is not mounted there, and its 374 mined clips are not in the local pool, so its hours never reached the ladder. Restarting it would be a new YouTube lane against an IP that is already refusing, and there is no transfer path for its output, so it was left alone.
+
+Next:
+
+- The harvest is the only critical path. 200 h needs about 92.5 more pool hours.
+- The 200 h gate needs open-vocab labeled hours, and those come from the clip-level labels the caption lane is producing, not from the corpus transcripts.
+- The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
