@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Internet Archive pilot fetcher: item metadata -> SubRip timings -> section download -> manifest.
+"""Internet Archive pilot fetcher: item metadata -> SubRip timings -> source download -> manifest.
 
     uv run tools/vsr_data/archive_fetch.py candidates.jsonl WORK_DIR [--lang en]
 
@@ -11,9 +11,14 @@ title, language. licenseurl must pass permissive_license() (CC0/PDM/CC-BY family
 NC/SA/ND rejected). Per item the fetcher reads the metadata API, picks the smallest
 playable video file (prefers .ogv, then .mp4), picks a SubRip/VTT caption (prefers
 non-ASR files; *.asr.* captions are still used but flagged caption_kind "auto"),
-parses cues with the YouTube fetcher's parser, cuts the chosen window with
-ffmpeg -ss/-t over HTTP range requests, and appends manifest rows that
-crop_video.py consumes unchanged.
+parses cues with the YouTube fetcher's parser, downloads the whole source to
+WORK_DIR/downloads/ and appends one manifest row per window with
+`video_kind: "source"`; crop_video.py decodes each window straight from that
+file, so no H.264/AAC section intermediate is written. archive_wave.py deletes a
+source once all its rows are settled; a standalone run keeps it.
+
+Only a source above --max-source-mb (or --no-whole-file) is cut into
+WORK_DIR/videos/ over HTTP range requests (`video_kind: "section"`).
 
 Provenance caveat: licenseurl is uploader-asserted. Rows are emitted for review;
 the register gate still decides whether crop_video.py accepts them.
@@ -205,6 +210,10 @@ def _download_single(url: str, dest: Path, timeout: int) -> bool:
     return done.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
 
 
+class DiskPause(RuntimeError):
+    """Downloading the next source would eat into --min-free-gib."""
+
+
 def slug(text: str) -> str:
     folded = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text)).strip("-.")
     return (folded or "unknown")[:60]
@@ -263,6 +272,7 @@ def fetch_item(row: dict, work: Path, args) -> dict:
                      (PROVENANCE_GOV if ident.startswith("gov.") or collections & GOV_COLLECTIONS
                       else PROVENANCE_DEFAULT))
     video_url = f"{IA_DOWNLOAD}/{ident}/{video['name']}"
+    work.mkdir(parents=True, exist_ok=True)
     video_dir = work / "videos"
     video_dir.mkdir(parents=True, exist_ok=True)
     source_bytes = int(video.get("size") or 0)
@@ -272,48 +282,45 @@ def fetch_item(row: dict, work: Path, args) -> dict:
     if whole:
         suffix = Path(str(video["name"])).suffix or ".bin"
         local_source = work / "downloads" / f"{ident}{suffix}"
-        if not (local_source.is_file()
-                and local_source.stat().st_size == source_bytes):
+        if not (local_source.is_file() and local_source.stat().st_size == source_bytes):
+            free = shutil.disk_usage(work).free
+            if args.min_free_gib > 0 and free - source_bytes < args.min_free_gib * 1024 ** 3:
+                raise DiskPause(f"disk pause: {free / 1024 ** 3:.2f} GiB free at {work}, "
+                                f"{ident} needs {source_bytes / 1024 ** 3:.2f} GiB above the "
+                                f"{args.min_free_gib:.2f} GiB reserve")
             if not download_source(video_url, local_source):
-                report.update(status="failed",
-                              reason="whole-file source download failed")
-                local_source = None
+                local_source.unlink(missing_ok=True)
+                report.update(status="failed", reason="whole-file source download failed")
+                return report
+    report["source_download"] = "whole" if whole else "range"
+    for index, window in enumerate(windows[: args.windows_per_item], 1):
+        clip_id = f"{speaker}-{ident}-{index}"
         if local_source is not None:
-            report["source_download"] = "whole"
-            cut_base = str(local_source)
+            video_path = f"downloads/{local_source.name}"
         else:
-            report["source_download"] = "range"
-            cut_base = video_url
-    else:
-        report["source_download"] = "range"
-        cut_base = video_url
-    try:
-        for index, window in enumerate(windows[: args.windows_per_item], 1):
-            clip_id = f"{speaker}-{ident}-{index}"
             out = video_dir / f"{clip_id}.mp4"
-            if not cut_section(cut_base, window.start, window.end, out):
+            if not cut_section(video_url, window.start, window.end, out):
                 report.setdefault("failed_sections", []).append(
                     {"start": round(window.start, 2), "end": round(window.end, 2)})
                 continue
-            manifest_row = {
-                "video_path": f"videos/{out.name}",
-                "transcript": window.text,
-                "language": args.lang,
-                "speaker_id": speaker,
-                "license": meta_license,
-                "provenance_id": provenance,
-                "split": args.split,
-                "clip_id": clip_id,
-                "video_id": ident,
-                "section": [round(window.start, 2), round(window.end, 2)],
-                "caption_kind": report["caption_kind"],
-                "source_file": video["name"],
-            }
-            report["clips"] += 1
-            report.setdefault("manifest", []).append(manifest_row)
-    finally:
-        if local_source is not None:
-            local_source.unlink(missing_ok=True)
+            video_path = f"videos/{out.name}"
+        manifest_row = {
+            "video_path": video_path,
+            "video_kind": "source" if local_source is not None else "section",
+            "transcript": window.text,
+            "language": args.lang,
+            "speaker_id": speaker,
+            "license": meta_license,
+            "provenance_id": provenance,
+            "split": args.split,
+            "clip_id": clip_id,
+            "video_id": ident,
+            "section": [round(window.start, 2), round(window.end, 2)],
+            "caption_kind": report["caption_kind"],
+            "source_file": video["name"],
+        }
+        report["clips"] += 1
+        report.setdefault("manifest", []).append(manifest_row)
     report["status"] = "done" if report["clips"] else "failed"
     if report["status"] == "failed":
         report["reason"] = "all section downloads failed"
@@ -358,12 +365,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="drop caption windows longer than this; they cannot crop")
     parser.add_argument("--whole-file", action=argparse.BooleanOptionalAction,
                         default=True,
-                        help="download the whole source video and cut sections locally "
-                             "(default); HTTP range cuts degenerate to a from-start "
-                             "scan on ogg and crawl on mp4")
+                        help="download the whole source video and let crop_video.py read "
+                             "the sections from it (default); HTTP range cuts degenerate "
+                             "to a from-start scan on ogg and crawl on mp4")
     parser.add_argument("--max-source-mb", type=float, default=1536.0,
                         help="whole-file downloads above this many MiB fall back to "
                              "per-section HTTP range cuts")
+    parser.add_argument("--min-free-gib", type=float, default=0.0,
+                        help="exit 75 before a download that would leave less than this free")
     parser.add_argument("--split", default="train", choices=["train", "val", "test"])
     parser.add_argument("--sleep", type=float, nargs=2, default=list(DEFAULT_SLEEP),
                         metavar=("MIN", "MAX"), help="jittered sleep range between items")
@@ -409,26 +418,39 @@ def main(argv: list[str] | None = None) -> int:
     work.mkdir(parents=True, exist_ok=True)
     rng = random.Random()
     new_rows = 0
-    # Reports and manifest rows are appended per item so an interrupted or
-    # killed run loses at most the in-flight item; --resume picks up from
-    # fetch_report.jsonl.
+    # Manifest rows are written before the item's report row, so a killed run
+    # repeats the in-flight item on --resume instead of losing its rows; the
+    # clip_id check keeps that repeat from duplicating them.
+    written = {json.loads(line)["clip_id"]
+               for line in manifest_path.read_text(encoding="utf-8").split("\n")
+               if line.strip()} if manifest_path.exists() else set()
+    paused = False
     with report_path.open("a", encoding="utf-8") as report_file, \
             manifest_path.open("a", encoding="utf-8") as manifest_file:
         for row in pending:
             if args.sleep[1] > 0:
                 time.sleep(rng.uniform(*args.sleep))
-            report = fetch_item(row, work, args)
-            manifest_rows = report.pop("manifest", [])
-            report_file.write(json.dumps(report, ensure_ascii=False) + "\n")
-            report_file.flush()
+            try:
+                report = fetch_item(row, work, args)
+            except DiskPause as pause:
+                print(str(pause), file=sys.stderr)
+                paused = True
+                break
+            manifest_rows = [r for r in report.pop("manifest", [])
+                             if r["clip_id"] not in written]
             for manifest_row in manifest_rows:
                 manifest_file.write(json.dumps(manifest_row, ensure_ascii=False) + "\n")
+                written.add(manifest_row["clip_id"])
             manifest_file.flush()
+            report_file.write(json.dumps(report, ensure_ascii=False) + "\n")
+            report_file.flush()
             new_rows += len(manifest_rows)
             print(json.dumps({k: report[k] for k in ("identifier", "status", "clips")
                               if k in report}), file=sys.stderr)
     total = sum(1 for _ in manifest_path.open(encoding="utf-8"))
     print(f"{new_rows} new manifest rows ({total} total), {len(pending)} items -> {work}")
+    if paused:
+        return 75
     return 0 if total else 1
 
 

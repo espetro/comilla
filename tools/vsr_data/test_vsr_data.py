@@ -317,6 +317,38 @@ class Converter(unittest.TestCase):
         self.assertEqual(rows[0]["frames"], 25)
         self.assertGreaterEqual(rows[0]["face_coverage"], 0.9)
 
+    def test_cut_section_rows_do_not_apply_the_source_span_again(self):
+        (self.folder / "videos").mkdir(exist_ok=True)
+        encode(self.folder / "videos" / "precut.mp4",
+               [drawn_face(i % 3, 5 + i % 4) for i in range(25)], 25)
+        shutil.copyfile(self.folder / "videos" / "precut.mp4", self.folder / "videos" / "named.mp4")
+        # One row as the fetchers wrote it before video_kind, one explicit.
+        manifest = self.manifest(
+            "precut.jsonl",
+            {"clip_id": "precut", "video_path": "videos/precut.mp4", "section": [4156.85, 4157.85]},
+            {"clip_id": "other", "video_path": "videos/named.mp4", "video_kind": "section",
+             "section": [4156.85, 4157.85]})
+        out = self.folder / "out-precut"
+        self.assertEqual(cv.convert(manifest, out, landmarks=self.landmarks, register=self.register),
+                         (2, 0))
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual([r["frames"] for r in rows], [25, 25])
+        self.assertEqual(rows[0]["section"], [4156.85, 4157.85])  # kept as provenance
+
+    def test_source_rows_share_one_file_and_decode_their_own_spans(self):
+        (self.folder / "downloads").mkdir(exist_ok=True)
+        encode(self.folder / "downloads" / "hearing.mp4",
+               [drawn_face(i % 3, 5 + i % 4) for i in range(100)], 25)
+        base = {"video_path": "downloads/hearing.mp4", "video_kind": "source"}
+        manifest = self.manifest("shared.jsonl",
+                                 {**base, "clip_id": "first", "section": [0.0, 1.0]},
+                                 {**base, "clip_id": "second", "section": [2.0, 3.5]})
+        out = self.folder / "out-shared"
+        self.assertEqual(cv.convert(manifest, out, landmarks=self.landmarks, register=self.register),
+                         (2, 0))
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual([r["frames"] for r in rows], [25, 38])
+
     def test_section_audio_can_come_from_a_separate_aligned_wav(self):
         section = self.folder / "sectioned-video.mp4"
         encode(section, [drawn_face(i % 3, 5 + i % 4) for i in range(75)], 25)
@@ -1094,6 +1126,138 @@ class ArchiveWave(unittest.TestCase):
             first = aw.staging_register(work)
             second = aw.staging_register(work)
             self.assertEqual(first, second)
+
+
+class SectionContract(unittest.TestCase):
+    def test_video_kind_wins_and_legacy_cut_names_are_recognised(self):
+        row = {"clip_id": "spk-item-1", "section": [10, 20]}
+        for path in ("videos/spk-item-1.mp4", "sections/spk-item-1.mkv"):
+            self.assertIsNone(cv.section_span({**row, "video_path": path}))
+        for path in ("downloads/item.mp4", "/ami/ES2002a.Closeup1.avi", "videos/item.mp4"):
+            self.assertEqual(cv.section_span({**row, "video_path": path}), (10.0, 20.0))
+        self.assertIsNone(cv.section_span({**row, "video_path": "a.mp4", "video_kind": "section"}))
+        self.assertEqual(cv.section_span({**row, "video_path": "videos/spk-item-1.mp4",
+                                          "video_kind": "source"}), (10.0, 20.0))
+        self.assertIsNone(cv.section_span({"video_path": "a.mp4"}))
+
+
+class ArchiveWholeSource(unittest.TestCase):
+    """archive_fetch/archive_wave read sections from whole sources; no network."""
+
+    LICENSE = "http://creativecommons.org/licenses/publicdomain/"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.candidates = self.root / "candidates.jsonl"
+        self.candidates.write_text(json.dumps(
+            {"identifier": "gov.house.test", "licenseurl": self.LICENSE}) + "\n")
+
+    def fetch(self, *extra: str, size: int = 10) -> int:
+        def download(url, dest, *_args, **_kwargs):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"x" * size)
+            return True
+
+        metadata = {"metadata": {"licenseurl": self.LICENSE},
+                    "files": [{"name": "h.mp4", "size": str(size)},
+                              {"name": "h.asr.srt", "size": "1"}]}
+        windows = [argparse.Namespace(start=s, end=s + 8, text="the committee will come to order")
+                   for s in (100.0, 200.0)]
+        with unittest.mock.patch.object(af, "http_json", return_value=metadata), \
+                unittest.mock.patch.object(af, "fetch_text", return_value=""), \
+                unittest.mock.patch.object(af, "windows_from_cues", return_value=windows), \
+                unittest.mock.patch.object(af, "download_source", side_effect=download), \
+                unittest.mock.patch.object(af, "cut_section",
+                                           side_effect=AssertionError("no intermediate")), \
+                unittest.mock.patch.object(af.shutil, "which", return_value="ffmpeg"):
+            return af.main([str(self.candidates), str(self.work), "--windows-per-item", "2",
+                            "--sleep", "0", "0", *extra])
+
+    def test_fetch_emits_source_rows_and_keeps_the_download(self):
+        self.assertEqual(self.fetch(), 0)
+        rows = aw.jsonl(self.work / "manifest.jsonl")
+        self.assertEqual([r["video_path"] for r in rows], ["downloads/gov.house.test.mp4"] * 2)
+        self.assertEqual([r["video_kind"] for r in rows], ["source"] * 2)
+        self.assertEqual(cv.section_span(rows[1]), (200.0, 208.0))
+        self.assertTrue((self.work / "downloads" / "gov.house.test.mp4").is_file())
+        self.assertFalse(list((self.work / "videos").iterdir()))
+
+    def test_resume_after_a_lost_report_does_not_duplicate_rows(self):
+        self.fetch()
+        (self.work / "fetch_report.jsonl").write_text("")  # killed before the report row
+        self.assertEqual(self.fetch("--resume"), 0)
+        self.assertEqual(len(aw.jsonl(self.work / "manifest.jsonl")), 2)
+        self.assertEqual(len(aw.jsonl(self.work / "fetch_report.jsonl")), 1)
+
+    def test_disk_pause_leaves_the_item_for_the_next_run(self):
+        self.assertEqual(self.fetch("--min-free-gib", str(1024 * 1024)), 75)
+        self.assertEqual(aw.jsonl(self.work / "fetch_report.jsonl"), [])
+        self.assertFalse((self.work / "downloads").exists())
+
+    def shared_source(self) -> Path:
+        source = self.work / "downloads" / "item.mp4"
+        source.parent.mkdir()
+        source.write_bytes(b"x")
+        (self.work / "manifest.jsonl").write_text("".join(json.dumps(
+            {"clip_id": c, "video_path": "downloads/item.mp4", "video_kind": "source"}) + "\n"
+            for c in ("a", "b", "c")))
+        return source
+
+    def test_shared_source_is_released_only_when_every_row_is_settled(self):
+        source = self.shared_source()
+        out = self.root / "data" / "batch"
+        out.mkdir(parents=True)
+        (out / "manifest.jsonl").write_text(json.dumps({"clip_id": "a"}) + "\n")
+        (out / "skipped.jsonl").write_text(json.dumps({"clip_id": "b"}) + "\n")
+        aw.release_sources(self.work, self.root / "data", "batch")
+        self.assertTrue(source.is_file())
+        (self.work / "prefilter-skipped.jsonl").write_text(json.dumps({"clip_id": "c"}) + "\n")
+        aw.release_sources(self.work, self.root / "data", "batch")
+        self.assertFalse(source.exists())
+
+    def test_failed_crop_keeps_the_source_and_stops_before_fetching(self):
+        source = self.shared_source()
+        args = argparse.Namespace(work=self.work, data_root=self.root / "data", batch="batch",
+                                  min_free_gib=0, min_eye_frac=0.0, max_items=1, chunk=1,
+                                  windows_per_item=1, sleep=[0, 0], candidates=self.candidates)
+        pending = self.work / "crop-pending.jsonl"
+        with unittest.mock.patch.object(aw, "prefilter_pending", return_value=(pending, 0)), \
+                unittest.mock.patch.object(aw, "crop_pending", return_value=3), \
+                unittest.mock.patch.object(aw.subprocess, "run",
+                                           side_effect=AssertionError("fetched")):
+            self.assertEqual(aw.wave(args), 3)
+        self.assertTrue(source.is_file())
+
+    def test_a_chunk_where_every_row_is_skipped_does_not_wedge_the_wave(self):
+        source = self.shared_source()
+        pending = self.work / "crop-pending.jsonl"
+        shutil.copyfile(self.work / "manifest.jsonl", pending)
+        out = self.root / "data" / "batch"
+        out.mkdir(parents=True)
+        (out / "skipped.jsonl").write_text(
+            "".join(json.dumps({"clip_id": c}) + "\n" for c in ("a", "b", "c")))
+        with unittest.mock.patch.object(aw.subprocess, "run",
+                                        return_value=subprocess.CompletedProcess([], 1)):
+            self.assertEqual(aw.crop_pending(self.work, self.root / "data", "batch", 0,
+                                             self.root / "register.md"), 0)
+        aw.release_sources(self.work, self.root / "data", "batch")
+        self.assertFalse(source.exists())
+
+    def test_face_gate_samples_only_the_section(self):
+        video = self.root / "v.mp4"
+        # 2 s of black, then 2 s of a face.
+        encode(video, [np.zeros_like(drawn_face(0, 5))] * 50 + [drawn_face(0, 5)] * 50, 25)
+        seen = []
+
+        def landmarks(rgb):
+            seen.append(float(rgb.mean()))
+
+        self.assertEqual(aw.face_metrics(video, landmarks, span=(2.0, 4.0))["samples"], 6)
+        self.assertGreater(min(seen), 10)
 
 
 class CandidateFilter(unittest.TestCase):

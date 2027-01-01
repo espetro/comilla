@@ -292,6 +292,7 @@ def build_manifest(dst: Path, meetings: list[str]) -> list[dict]:
                     audio = headset_wav(dst, meeting, letter)
                     rows.append({
                         "video_path": str(video.resolve()),
+                        "video_kind": "source",
                         "audio_path": str(audio.resolve()),
                         "transcript": text,
                         "language": "en",
@@ -340,7 +341,7 @@ def cut_row(row: dict, dst: Path) -> dict | None:
         except subprocess.CalledProcessError as err:
             print(f"skip {row['clip_id']}: ffmpeg {err}", file=sys.stderr)
             return None
-    cut = {k: v for k, v in row.items() if k != "section"}
+    cut = {k: v for k, v in row.items() if k not in ("section", "video_kind")}
     cut["video_path"] = str(out.resolve())
     return cut
 

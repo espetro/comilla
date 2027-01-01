@@ -266,9 +266,18 @@ uv run tools/vsr_data/harvest_queue.py report WORK
 
 `report` totals fetch, crop and STT outcomes by reason; per-item rows, with transcripts and errors, are in the `events` table of `WORK/harvest.sqlite`. Candidate filtering, caption windowing and dataset builds are not in that ledger.
 
+## What `section` means in a crop manifest
+
+`section` is `[start, end]` in seconds of the original recording. `video_kind` says what `video_path` is:
+
+- `"source"`: the full recording. `crop_video.py` decodes only the span, resampled to 25 fps (AMI closeups, Internet Archive).
+- `"section"`: a file already cut to the span. It is read whole and `section` is only provenance (YouTube, pseudo-labels, the oversize Internet Archive fallback).
+
+Rows without `video_kind` are read as `section` when the file is `videos/<clip_id>.*` or `sections/<clip_id>.*`, which is how the fetchers named cut files, and as `source` otherwise.
+
 ## Internet Archive fetch (2026-12-24)
 
-`archive_fetch.py` is the same pilot shape for archive.org items: candidates JSONL in, SubRip-captioned section videos plus `manifest.jsonl` out. It exists because `format:"SubRip"` items with permissive `licenseurl` values number in the tens of thousands, and the `gov.*` film collections (`gov.house.*` hearings, `usgovfilms`, `fedflix`) are US federal works — public domain under 17 U.S.C. 105. Source survey and license analysis: `docs/research/2026-12-24-permissive-video-sources.md`.
+`archive_fetch.py` is the same pilot shape for archive.org items: candidates JSONL in, SubRip-captioned whole sources plus `manifest.jsonl` out. It exists because `format:"SubRip"` items with permissive `licenseurl` values number in the tens of thousands, and the `gov.*` film collections (`gov.house.*` hearings, `usgovfilms`, `fedflix`) are US federal works — public domain under 17 U.S.C. 105. Source survey and license analysis: `docs/research/2026-12-24-permissive-video-sources.md`.
 
 ```bash
 # candidates.jsonl: one archive.org row per line (identifier, licenseurl, title)
@@ -277,7 +286,9 @@ uv run tools/vsr_data/archive_fetch.py candidates.jsonl WORK_DIR --max-items 8
 uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.jsonl OUT_DIR
 ```
 
-Per item it reads `archive.org/metadata/<id>`, picks the smallest playable video (prefers `.ogv`), picks a SubRip/VTT caption (prefers non-`asr` files), parses cues with the YouTube fetcher's parser, and cuts the window with `ffmpeg -ss/-t` over HTTP range requests — no full-file download. Manifest rows carry `video_id`, `section`, `caption_kind` (`subs` for uploaded captions, `auto` for `*.asr.srt` machine captions) and `source_file`; `provenance_id` is `Internet Archive gov.us film collections` for `gov.*`/congress items and `Internet Archive permissive uploads` otherwise. Both register rows are `candidate`, so `crop_video.py` refuses the manifest until a row is promoted — that gate is intentional; the gov.* subset needs the third-party-content legal read recorded in the research doc first.
+Per item it reads `archive.org/metadata/<id>`, picks the smallest playable video (prefers `.ogv`), picks a SubRip/VTT caption (prefers non-`asr` files), parses cues with the YouTube fetcher's parser, and downloads the whole source to `WORK_DIR/downloads/`. No H.264/AAC section is cut: every window is a manifest row pointing at that file with `video_kind: "source"`, and `crop_video.py` decodes the span from it. Only a source above `--max-source-mb` (1536 MiB), or a run with `--no-whole-file`, is cut into `videos/` over HTTP range requests (`video_kind: "section"`). `--min-free-gib` exits 75 before a download that would eat into the reserve. Manifest rows carry `video_id`, `section`, `caption_kind` (`subs` for uploaded captions, `auto` for `*.asr.srt` machine captions) and `source_file`; `provenance_id` is `Internet Archive gov.us film collections` for `gov.*`/congress items and `Internet Archive permissive uploads` otherwise. Both register rows are `candidate`, so `crop_video.py` refuses the manifest until a row is promoted — that gate is intentional; the gov.* subset needs the third-party-content legal read recorded in the research doc first.
+
+`archive_wave.py CANDIDATES WORK_DIR DATA_ROOT BATCH` runs fetch, face-size gate and crop in bounded chunks. At most one chunk of sources is on disk: a source is deleted once every row that reads it is accepted (`manifest.jsonl`), skipped (`skipped.jsonl`) or gated (`prefilter-skipped.jsonl`), a failed crop keeps them all, and the next run crops leftovers before it downloads anything. A standalone `archive_fetch.py` run keeps its sources. It still uses the staging register described in its docstring; the real register is untouched.
 
 Proof run 2026-12-24: 8 `gov.house.*`/House-hearing items, 8 clips of 13-15 s each, all `caption_kind: "auto"` (archive.org captions are ASR-generated; none of the sampled items had official captions).
 
