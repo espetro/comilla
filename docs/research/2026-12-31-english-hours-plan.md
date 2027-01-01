@@ -211,3 +211,37 @@ Next:
 
 - The 200 h gate needs open-vocab labeled hours, and those come from the clip-level labels the pilot is producing, not from the corpus transcripts.
 - The first Apache talking-head batch is still not runnable: no talking-head generator is in the repo, so the weight card and the generation pipeline have to come first.
+
+## State as of 2027-01-01 23:35 CET
+
+Totals (`hours-en.json`, recount at 22:07Z):
+
+| Band | Hours |
+| --- | --- |
+| Pool | 107.17 |
+| Unlabeled SSL, unique | 79.45 |
+| Open-vocab labeled (v4 1.53 + archive.gov 0.03) | 1.56 |
+| Bootstrap labeled (GRID 24.04 + AMI 1.76) | 25.81 |
+| PeerTube SSL staging | 0.35 |
+| Synth | 0 |
+
+Ladder: 50 h and 100 h are done, 200 / 300 / 400 h are open. The pool grew 0.60 h in the 12 minutes between the 21:55Z and the 22:07Z recounts, which is the same about 3 h per wall-clock hour as before, so 200 h is roughly 31 hours away with two seats mining.
+
+Steps 1 to 5 of the plan are still done and were re-verified this session: the fingerprint sidecar covers the pool and the v4 tree with no missing row on the labeled side, the used-id index holds 5,715 ids, `hours-en.json` regenerates from the tool, GRID is ingested with 29 speakers and s1, s2, s4 and s29 absent, and the Apache smoke still loads `RecoVox/autoavsr-lrs3-checkpoint` (apache-2.0, 767 tensors).
+
+Fixed this session:
+
+- The 100 h SSL-RAVEN run (`ssl-raven-100h-s2`, job 1327) was killed at step 272 of 19,500 with no stderr and no checkpoint, while the machine had about 0.4 GiB of free pages and a full 4 GiB swap. The MPS run and the miners plus the ASR pilots do not fit in 24 GiB at the same time, and the run was writing nothing but a metrics CSV because 19,500 steps at 0.06 it/s is about 88 hours for one epoch.
+- Restarted the stage as `ssl-raven-100h-s3` (job 1343, slot `mps:gpu`). It waits until at least 6 GiB of pages are free and the load average is under 25 before it starts, it sets `--limit-train-batches 500` so epoch 0 ends and Lightning writes the checkpoint instead of only a CSV, and it keeps one 6 GB checkpoint with `--no-save-last`. The recipe is otherwise the 50 h shape: 400 frames, bf16-mixed, lr 2e-4, top-k 1.
+- The fingerprint sidecar is refreshed by every recount, so it lags the live manifest by whatever the miners wrote since the last recount: 26,308 of 26,409 pool clips at 23:07Z.
+
+Running:
+
+- Two miner seats: wave 8 seat 0 and wave 9 seat 1, AV1 (SVT) + FLAC crops, captions kept, drop ledger on. The ledger holds 1,172 rows, 148 of them from waves 8 and 9.
+- Two seats parked by YouTube refusals and both already owned by a queued job: job 1340 restarts wave 9 seat 0 after its cooldown and a load gate, job 1341 starts wave 8 seat 1 only after wave 9 seat 0 has mined a video. No stall to fix by hand.
+- Two caption labelers on Parakeet, one on metal and one on cpu, writing `labels/asr.jsonl`. The first 24 clip run accepted nothing because the speaker check had too few clips to calibrate a threshold, so the open-vocab labeled band is still 1.56 h.
+
+Next:
+
+- The 200 h gate needs open-vocab labeled hours, and those come from the clip-level labels the pilot is producing, not from the corpus transcripts.
+- The first Apache talking-head batch is still not runnable: no talking-head generator is in the repo, so the weight card and the generation pipeline have to come first.
