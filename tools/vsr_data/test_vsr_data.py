@@ -1260,7 +1260,7 @@ class SslPoolSegments(unittest.TestCase):
 class SslPoolMine(unittest.TestCase):
     """A local video goes through the real crop chain; the face model is faked."""
 
-    def test_rows_are_unlabeled_pairs_the_ssl_reader_takes(self):
+    def full_video(self) -> Path:
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder)
         encode(folder / "silent.mp4", [drawn_face(0, 6) for _ in range(100)], 25)
@@ -1268,6 +1268,11 @@ class SslPoolMine(unittest.TestCase):
         subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(folder / "silent.mp4"),
                         "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "copy", "-shortest",
                         str(source)], check=True)
+        return source
+
+    def test_rows_are_unlabeled_pairs_the_ssl_reader_takes(self):
+        source = self.full_video()
+        folder = source.parent
         face = np.array([[100.0, 100.0], [150.0, 100.0], [125.0, 160.0]])
         row = {"video_id": "vid", "speaker_id": "spk", "license": "CC", "labeled": [[0, 1]],
                "provenance_id": "Fixture"}
@@ -1280,6 +1285,31 @@ class SslPoolMine(unittest.TestCase):
         self.assertAlmostEqual(cv.media_duration(cv.preferred_audio_path(crop)), rows[0]["frames"] / 25, 1)
         self.assertAlmostEqual(report["overlap_s"], 1.0, 1)
         self.assertEqual(sp_.MANIFEST, "pool_manifest.jsonl")  # labeled tools glob manifest.jsonl
+
+    def test_crop_executor_keeps_serial_order_rows_and_files(self):
+        source = self.full_video()
+        face = np.array([[100.0, 100.0], [150.0, 100.0], [125.0, 160.0]])
+        row = {"video_id": "vid", "speaker_id": "spk", "license": "CC", "provenance_id": "Fixture"}
+        spans = [(0.0, 1.5), (9.0, 11.0), (1.5, 2.0), (2.0, 4.0)]  # the second is past the end
+        results = []
+        with unittest.mock.patch.object(sp_, "segments", return_value=spans), \
+                unittest.mock.patch.object(sp_, "_worker_landmarks", lambda rgb: face), \
+                concurrent.futures.ThreadPoolExecutor(4) as executor:
+            for name, pool in (("serial", None), ("parallel", executor)):
+                root = source.parent / name
+                rows, report = sp_.mine_video(row, source, root, lambda rgb: face, executor=pool)
+                files = {p.relative_to(root).as_posix(): p.read_bytes()
+                         for p in root.rglob("*") if p.is_file()}
+                results.append((rows, report, files))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual([r["clip_id"][-7:] for r in results[0][0]], ["ssl0001", "ssl0003", "ssl0004"])
+        self.assertEqual(sum(results[0][1]["rejected"].values()), 1)
+
+    def test_crop_workers_is_bounded(self):
+        self.assertEqual(sp_.crop_workers("4"), 4)
+        for text in ("0", "5", "-1", "two"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                sp_.crop_workers(text)
 
 
 class ConsolidateLink(unittest.TestCase):

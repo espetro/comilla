@@ -21,10 +21,12 @@ import contextlib
 import fcntl
 import json
 import math
+import multiprocessing
 import random
 import subprocess
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +49,7 @@ MAX_SEGMENT_S = 15.9  # keeps the 25 fps resample within auto_avsr's 400 frames
 MAX_FRAMES = 400
 MIN_CORRELATION = 0.6  # between consecutive probes' colour histograms; below is a shot change
 EMPTY_ABORT_S = 90.0  # stop probing when the first 90 s have no talking face
+MAX_CROP_WORKERS = 4
 
 
 @dataclass(frozen=True)
@@ -148,32 +151,76 @@ def probe_video(path: Path, landmarks, interval: float = PROBE_S,
     return probes
 
 
+def crop_segment(source: Path, video: Path, span: tuple[float, float], landmarks,
+                 min_coverage: float) -> tuple[float, int, float] | str:
+    """Writes one segment's AV1 and FLAC. Returns (first second, frames, coverage), or why
+    the segment was rejected."""
+    try:
+        result = cv.crop_clip_measure(source, landmarks, min_coverage, MAX_FRAMES, section=span)
+        crops = result.crops
+        cv.write_audio(source, cv.preferred_audio_path(video), result.start, len(crops) / 25)
+        cv.write_video(video, crops)
+    except (cv.Skip, subprocess.CalledProcessError, OSError) as reason:
+        video.with_suffix(".flac").unlink(missing_ok=True)
+        video.with_suffix(".wav").unlink(missing_ok=True)
+        return "face lost" if str(reason).startswith("face lost") else (
+            "low coverage" if "one face found" in str(reason) else type(reason).__name__)
+    return result.start, len(crops), result.coverage
+
+
+_worker_landmarks = None  # one MediaPipe instance per crop worker process
+
+
+def _start_crop_worker(model: str) -> None:
+    global _worker_landmarks
+    _worker_landmarks = cv.Landmarks(Path(model))
+
+
+def _crop_in_worker(job: tuple[Path, Path, tuple[float, float], float]):
+    source, video, span, min_coverage = job
+    return crop_segment(source, video, span, _worker_landmarks, min_coverage)
+
+
+def crop_pool(workers: int, model: Path) -> ProcessPoolExecutor:
+    """Crop workers. Spawned, because a forked MediaPipe graph is not safe to use."""
+    return ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"),
+                               initializer=_start_crop_worker, initargs=(str(model),))
+
+
+def crop_workers(text: str) -> int:
+    if not (text.isdigit() and 1 <= int(text) <= MAX_CROP_WORKERS):
+        raise argparse.ArgumentTypeError(f"expected 1 to {MAX_CROP_WORKERS}")
+    return int(text)
+
+
 def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: float = 0.9,
-               work: Path | None = None) -> tuple[list[dict], dict]:
-    """Segments one full video into the pool. Returns (manifest rows, report)."""
+               work: Path | None = None,
+               executor: ProcessPoolExecutor | None = None) -> tuple[list[dict], dict]:
+    """Segments one full video into the pool. Returns (manifest rows, report).
+
+    With an executor from crop_pool the segments are cropped concurrently; rows and
+    rejections are still collected in segment order.
+    """
     dataset = dataset_name(row["provenance_id"])
     folder = pool / dataset / f"{dataset}_ssl_video"
     spans = segments(probe_video(source, landmarks))
     rows, kept, rejected = [], [], {}
     pool.mkdir(parents=True, exist_ok=True)
-    for index, (start, end) in enumerate(spans, 1):
-        clip_id = f"{row['speaker_id']}-{row['video_id']}-ssl{index:04d}"
-        video = folder / f"{clip_id}.mp4"
-        try:
-            result = cv.crop_clip_measure(source, landmarks, min_coverage, MAX_FRAMES,
-                                          section=(start, end))
-            crops, coverage = result.crops, result.coverage
-            cv.write_audio(source, cv.preferred_audio_path(video), result.start, len(crops) / 25)
-            cv.write_video(video, crops)
-        except (cv.Skip, subprocess.CalledProcessError, OSError) as reason:
-            video.with_suffix(".flac").unlink(missing_ok=True)
-            video.with_suffix(".wav").unlink(missing_ok=True)
-            key = "face lost" if str(reason).startswith("face lost") else (
-                "low coverage" if "one face found" in str(reason) else type(reason).__name__)
-            rejected[key] = rejected.get(key, 0) + 1
+    ids = [f"{row['speaker_id']}-{row['video_id']}-ssl{index:04d}"
+           for index in range(1, len(spans) + 1)]
+    videos = [folder / f"{clip_id}.mp4" for clip_id in ids]
+    if executor is None:
+        outcomes = (crop_segment(source, video, span, landmarks, min_coverage)
+                    for video, span in zip(videos, spans))
+    else:
+        outcomes = executor.map(_crop_in_worker, [(source, video, span, min_coverage)
+                                                  for video, span in zip(videos, spans)])
+    for clip_id, video, outcome in zip(ids, videos, outcomes):
+        if isinstance(outcome, str):
+            rejected[outcome] = rejected.get(outcome, 0) + 1
             continue
-        first = result.start
-        kept.append((first, first + len(crops) / 25))
+        first, frames, coverage = outcome
+        kept.append((first, first + frames / 25))
         rows.append({
             "clip_id": clip_id,
             "video_path": video.relative_to(pool).as_posix(),
@@ -182,8 +229,8 @@ def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: 
             "speaker_id": row["speaker_id"],
             "license": row["license"],
             "provenance_id": row["provenance_id"],
-            "section": [round(first, 2), round(first + len(crops) / 25, 2)],
-            "frames": len(crops),
+            "section": [round(first, 2), round(first + frames / 25, 2)],
+            "frames": frames,
             "face_coverage": round(coverage, 4),
             "audio": "flac",
         })
@@ -278,7 +325,15 @@ def mine(args: argparse.Namespace) -> int:
     pool.mkdir(parents=True, exist_ok=True)
     work = (args.work or pool / "downloads").resolve()
     statuses = corpus_statuses(args.register)
-    landmarks = cv.Landmarks(cv.model_path(args.model_cache))
+    model = cv.model_path(args.model_cache)
+    landmarks = cv.Landmarks(model)
+    with (crop_pool(args.crop_workers, model) if args.crop_workers > 1
+          else contextlib.nullcontext()) as executor:
+        return mine_sources(args, pool, work, statuses, landmarks, executor)
+
+
+def mine_sources(args: argparse.Namespace, pool: Path, work: Path, statuses: dict[str, str],
+                 landmarks, executor: ProcessPoolExecutor | None) -> int:
     with locked(pool):
         reports = jsonl(pool / REPORT)
     seen = {r["video_id"] for r in reports if r["status"] == "done"}
@@ -308,7 +363,8 @@ def mine(args: argparse.Namespace) -> int:
         new = []
         try:
             if source is not None and source.is_file():
-                new, report = mine_video(row, source, pool, landmarks, work=work)
+                new, report = mine_video(row, source, pool, landmarks, work=work,
+                                         executor=executor)
         except (cv.Skip, subprocess.CalledProcessError) as error:
             report["reason"] = str(error)[:200]
         finally:
@@ -437,6 +493,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="videos this process may start; 0 means no count cap")
     p.add_argument("--max-minutes", type=float, default=720.0,
                    help="minutes after which no new video is started; 0 means no time cap")
+    p.add_argument("--crop-workers", type=crop_workers, default=1,
+                   help=f"processes cropping one video's segments, up to {MAX_CROP_WORKERS}; "
+                        "1 crops serially")
     p.add_argument("--min-free-gib", type=float, default=5.0)
     p.add_argument("--model-cache", type=Path, default=Path.home() / ".cache" / "comilla")
     p.add_argument("--register", type=Path, default=REGISTER)
