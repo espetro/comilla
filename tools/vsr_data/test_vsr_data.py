@@ -56,6 +56,7 @@ import refetch_audio as ra
 import ssl_pool as sp_
 import ssl_wave as sw
 import peertube_fetch as pf
+import pool_merge as pm
 import pseudo_label as pl
 import trim_overhang as to
 import youtube_fetch as yf
@@ -1395,6 +1396,59 @@ class SslPoolMine(unittest.TestCase):
         for text in ("0", "5", "-1", "two"):
             with self.assertRaises(argparse.ArgumentTypeError):
                 sp_.crop_workers(text)
+
+
+class PoolMerge(unittest.TestCase):
+    """Remote pool batches merge once, media included, without overwriting target bytes."""
+
+    def make_batch(self, root: Path, clip: str = "spk-vid-ssl0001", video: str = "vid") -> dict:
+        row = {"clip_id": clip, "video_id": video, "speaker_id": "spk", "unlabeled": True,
+               "license": "CC", "provenance_id": "Fixture", "frames": 100,
+               "video_path": f"fixture/fixture_ssl_video/{clip}.mp4", "audio": "flac"}
+        media = root / row["video_path"]
+        media.parent.mkdir(parents=True, exist_ok=True)
+        media.write_bytes(b"video" + clip.encode())
+        media.with_suffix(".flac").write_bytes(b"audio" + clip.encode())
+        cv.atomic_jsonl(root / sp_.MANIFEST, [row])
+        cv.atomic_jsonl(root / sp_.REPORT, [{"video_id": video, "status": "done",
+                                             "pool_s": 4.0, "segments": 1}])
+        return row
+
+    def test_merge_copies_rows_media_and_report_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "remote"
+            target = Path(tmp) / "target"
+            source.mkdir()
+            target.mkdir()
+            row = self.make_batch(source)
+            result = pm.merge_pool(source, target)
+            self.assertEqual(result["rows_imported"], 1)
+            self.assertEqual(result["seconds_imported"], 4.0)
+            self.assertTrue((target / row["video_path"]).is_file())
+            self.assertTrue((target / row["video_path"]).with_suffix(".flac").is_file())
+            merged = sp_.jsonl(target / sp_.MANIFEST)
+            self.assertEqual([r["clip_id"] for r in merged], [row["clip_id"]])
+            reports = sp_.jsonl(target / sp_.REPORT)
+            self.assertEqual(reports[0]["merge_source"], str(source.resolve()))
+            second = pm.merge_pool(source, target)
+            self.assertEqual(second["rows_imported"], 0)
+            self.assertEqual(second["rows_skipped"], 1)
+            self.assertEqual(len(sp_.jsonl(target / sp_.MANIFEST)), 1)
+
+    def test_missing_audio_and_unsafe_paths_do_not_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "remote"
+            target = Path(tmp) / "target"
+            source.mkdir()
+            target.mkdir()
+            row = self.make_batch(source)
+            (source / row["video_path"]).with_suffix(".flac").unlink()
+            result = pm.merge_pool(source, target)
+            self.assertEqual(result["rows_imported"], 0)
+            self.assertIn("missing audio", result["skipped"][0]["reason"])
+            self.assertEqual(sp_.jsonl(target / sp_.MANIFEST), [])
+            with self.assertRaises(ValueError):
+                pm.safe_relative("../escape.mp4")
 
 
 class SslWave(unittest.TestCase):
