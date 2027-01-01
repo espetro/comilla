@@ -18,6 +18,7 @@ model_cache = "/Volumes/sddhub/agents/cache/comilla"
 acquire = 2  # the yt-fetch cap; do not raise it to chase hours
 segment = 2
 publish = 2
+crop_workers = 1  # two publish workers already run in parallel on this host
 
 [limits]
 min_free_gib = 8

@@ -20,11 +20,13 @@ once publish has recorded the video. Probing, cropping and pool writes are ssl_p
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import random
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -135,7 +137,7 @@ def segment(item: Path, landmarks) -> None:
     write_json(item / "spans.json", result)
 
 
-def publish(item: Path, config: Config, register: Path, landmarks) -> dict:
+def publish(item: Path, config: Config, register: Path, landmarks, executor=None) -> dict:
     """Crop/publish: canonical crops and audio into the pool, then drops the work item."""
     row, probed = read_json(item / "row.json"), read_json(item / "spans.json")
     report = {"video_id": row["video_id"], "status": "failed"}
@@ -151,7 +153,8 @@ def publish(item: Path, config: Config, register: Path, landmarks) -> dict:
     else:
         try:
             new, report = sp.mine_video(row, Path(row["source"]), config.pool_root, landmarks,
-                                        spans=[(a, b) for a, b in probed["spans"]])
+                                        spans=[(a, b) for a, b in probed["spans"]],
+                                        executor=executor)
         except (cv.Skip, subprocess.CalledProcessError) as error:
             report["reason"] = str(error)[:200]
     finish(config, item, new, report)
@@ -183,24 +186,36 @@ class Failures:
             raise Pause(f"{self.limit} downloads failed in a row (rate limit?)")
 
 
+@contextlib.contextmanager
+def crop_executor(config: Config):
+    """One crop worker pool per miner process when nested cropping is configured."""
+    if config.crop_workers <= 1:
+        yield None
+        return
+    signal.signal(signal.SIGINT, sp._interrupt_once)
+    with sp.crop_pool(config.crop_workers, cv.model_path(config.model_cache)) as executor:
+        yield executor
+
+
 def run(config: Config, sources: Path, register: Path, shard: tuple[int, int], landmarks) -> None:
     failures, started = Failures(config.max_fetch_failures), time.monotonic()
-    for attempted, row in enumerate(pending(sources, register, config, shard)):
-        if sp.mine_budget_hit(attempted, config.max_videos, started, config.max_minutes):
-            return
-        check_space(config)
-        item = config.work_root / "run" / row["video_id"]
-        ok, kind, error = acquire_result(row, sources, item)
-        if ok:
-            segment(item, landmarks)
-            publish(item, config, register, landmarks)
-        else:
-            report = {"video_id": row["video_id"], "status": "failed"}
-            if kind:
-                report["fetch"] = kind
-                report["reason"] = f"fetch {kind}: {error}"[:200]
-            finish(config, item, [], report)
-        failures.count(ok, kind)
+    with crop_executor(config) as executor:
+        for attempted, row in enumerate(pending(sources, register, config, shard)):
+            if sp.mine_budget_hit(attempted, config.max_videos, started, config.max_minutes):
+                return
+            check_space(config)
+            item = config.work_root / "run" / row["video_id"]
+            ok, kind, error = acquire_result(row, sources, item)
+            if ok:
+                segment(item, landmarks)
+                publish(item, config, register, landmarks, executor=executor)
+            else:
+                report = {"video_id": row["video_id"], "status": "failed"}
+                if kind:
+                    report["fetch"] = kind
+                    report["reason"] = f"fetch {kind}: {error}"[:200]
+                finish(config, item, [], report)
+            failures.count(ok, kind)
 
 
 def acquire_stage(config: Config, sources: Path, register: Path, shard: tuple[int, int]) -> None:
@@ -237,7 +252,7 @@ def ready(config: Config, stage: str, shard: tuple[int, int]) -> list[Path]:
             and not (stage == "segment" and (item / "spans.json").is_file())]
 
 
-def consume(config: Config, stage: str, register: Path, shard: tuple[int, int], landmarks) -> None:
+def consume(config: Config, stage: str, register: Path, shard: tuple[int, int], landmarks, executor=None) -> None:
     """segment or publish: works through ready items, exits after idle_exit_s with none."""
     idle_since = time.monotonic()
     while True:
@@ -247,7 +262,7 @@ def consume(config: Config, stage: str, register: Path, shard: tuple[int, int], 
                 segment(item, landmarks)
             else:
                 check_space(config)
-                publish(item, config, register, landmarks)
+                publish(item, config, register, landmarks, executor=executor)
         if items:
             idle_since = time.monotonic()
         elif time.monotonic() - idle_since >= config.idle_exit_s:
@@ -314,6 +329,10 @@ def main(argv: list[str] | None = None) -> int:
             acquire_stage(config, args.sources, args.register, args.shard)
         elif args.command == "run":
             run(config, args.sources, args.register, args.shard, load_landmarks(config))
+        elif args.command == "publish":
+            with crop_executor(config) as executor:
+                consume(config, args.command, args.register, args.shard, load_landmarks(config),
+                        executor=executor)
         else:
             landmarks = load_landmarks(config)
             consume(config, args.command, args.register, args.shard, landmarks)

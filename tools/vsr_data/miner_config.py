@@ -29,6 +29,7 @@ class Config:
     require_mounts: tuple[Path, ...]
     path_prepend: tuple[Path, ...]
     workers: dict[str, int]
+    crop_workers: int
     min_free_gib: float
     max_videos: int
     max_minutes: float
@@ -92,7 +93,7 @@ def parse(data: dict) -> Config:
         raise ConfigError(f"unknown table or key {unknown[0]}")
     device = _table(data, "device", ("name",), ("require_mounts", "path_prepend"))
     paths = _table(data, "paths", ("pool_root", "work_root", "cache_root", "model_cache"))
-    workers = _table(data, "workers", STAGES)
+    workers = _table(data, "workers", STAGES, ("crop_workers",))
     limits = _table(data, "limits", ("min_free_gib", "max_videos", "max_minutes", "max_staged",
                                      "idle_exit_s"), ("max_fetch_failures",))
     queue = _table(data, "queue", ("scheduler",), tuple(f"{s}_slot" for s in STAGES))
@@ -112,6 +113,7 @@ def parse(data: dict) -> Config:
         require_mounts=_paths(device.get("require_mounts", []), "device.require_mounts"),
         path_prepend=_paths(device.get("path_prepend", []), "device.path_prepend"),
         workers={s: _int(workers[s], f"workers.{s}", 1) for s in STAGES},
+        crop_workers=_int(workers.get("crop_workers", 1), "workers.crop_workers", 1),
         min_free_gib=_number(limits["min_free_gib"], "limits.min_free_gib", 1),
         max_videos=_int(limits["max_videos"], "limits.max_videos", 0),
         max_minutes=_number(limits["max_minutes"], "limits.max_minutes", 0),
@@ -123,6 +125,8 @@ def parse(data: dict) -> Config:
         outbox=_path(transfer["outbox"], "transfer.outbox") if "outbox" in transfer else None,
         inbox=_text(transfer["inbox"], "transfer.inbox") if "inbox" in transfer else None,
     )
+    if config.crop_workers > 4:
+        raise ConfigError("workers.crop_workers must be at most 4")
     # Work items are deleted after publishing, so the two trees must not contain each other.
     pool, work = config.pool_root, config.work_root
     if pool.is_relative_to(work) or work.is_relative_to(pool):

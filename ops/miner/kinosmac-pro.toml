@@ -18,6 +18,7 @@ model_cache = "~/comilla-offload/cache/comilla"
 acquire = 1
 segment = 2  # MediaPipe cap on this host (rules/harvest.md)
 publish = 1
+crop_workers = 2  # nested in the single publisher; keep total MediaPipe work near the host cap
 
 [limits]
 min_free_gib = 15

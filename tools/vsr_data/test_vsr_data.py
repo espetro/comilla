@@ -1577,8 +1577,13 @@ class MinerConfig(unittest.TestCase):
     def test_plan_takes_counts_and_slots_from_the_config(self):
         config = mc.parse(miner_settings(Path("/data/miner")))
         self.assertEqual(config.max_fetch_failures, 5)
+        self.assertEqual(config.crop_workers, 1)
         self.assertEqual(mc.parse(miner_settings(Path("/data/miner"), limits__max_fetch_failures=3))
                          .max_fetch_failures, 3)
+        self.assertEqual(mc.parse(miner_settings(Path("/data/miner"), workers__crop_workers=2))
+                         .crop_workers, 2)
+        with self.assertRaisesRegex(mc.ConfigError, "workers.crop_workers"):
+            mc.parse(miner_settings(Path("/data/miner"), workers__crop_workers=5))
         lines = miner.plan(config, Path("c.toml"), Path("s.jsonl"), staged=True)
         self.assertEqual(len(lines), 4)
         self.assertIn("--slot yt-fetch", lines[0])
@@ -1654,6 +1659,22 @@ class MinerStages(unittest.TestCase):
         miner.write_json(item / "spans.json", {"spans": [[0, 3.5]]})
         miner.publish(item, staged, self.register, self.landmarks)
         self.assertEqual(len(sp_.jsonl(staged.pool_root / sp_.REPORT)), 1)
+        self.assertFalse(item.exists())
+
+    def test_publish_passes_the_configured_crop_executor_through(self):
+        config = self.config("wired")
+        item = config.work_root / "staged" / "vid"
+        item.mkdir(parents=True)
+        miner.write_json(item / "row.json", {**self.row, "source": str(self.source)})
+        miner.write_json(item / "spans.json", {"spans": [[0, 3.5]]})
+        executor = object()
+        seen = []
+        def fake_mine(*args, **kwargs):
+            seen.append(kwargs.get("executor"))
+            return [], {"video_id": "vid", "status": "done"}
+        with unittest.mock.patch.object(miner.sp, "mine_video", fake_mine):
+            miner.publish(item, config, self.register, self.landmarks, executor=executor)
+        self.assertEqual(seen, [executor])
         self.assertFalse(item.exists())
 
     def test_downloads_stay_in_the_work_item_and_failures_pause(self):
