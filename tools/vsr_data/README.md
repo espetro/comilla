@@ -319,6 +319,18 @@ Downloads and temporary sections are deleted per video. To keep them off the int
 
 The pool is unlabeled only. Its rows carry `unlabeled: true` and live in `pool_manifest.jsonl`; never add them to a labeled, eval or fine-tuning set. Keep its CC BY attribution (`license`, `video_id`, `speaker_id` in each row) with anything trained on it.
 
+### Per-machine configuration (`miner.py`, spike)
+
+`miner.py` runs the same mining code as stages and reads everything machine-specific from one TOML file in `ops/miner/`: pool, work, cache and model paths, volumes that must be mounted, worker counts, limits, free-disk floor and queue slots. Crop geometry, face gates and output formats are not configurable. `ssl_pool.py mine` is unchanged and can share a pool with it.
+
+```bash
+uv run tools/vsr_data/miner.py check --config ops/miner/local.toml
+uv run tools/vsr_data/miner.py plan --config ops/miner/local.toml sources.jsonl   # prints commands, runs nothing
+uv run tools/vsr_data/miner.py plan --staged --config ops/miner/local.toml sources.jsonl
+```
+
+`run` takes one video through every stage, as `mine` does. `acquire`, `segment` and `publish` split it: they hand videos over under `work_root/staged/`, `acquire` waits while `max_staged` videos are unpublished, and each stage exits after `idle_exit_s` without work (`acquire` with exit 75 if its backlog stops draining). In every stage `--shard` splits by a hash of the video id, so it is not the same split as `mine --shard`. Give every concurrent process its own shard. Nothing merges a second machine's pool yet; `[transfer]` only records where it would go.
+
 ## Checking transcripts against the audio
 
 `asr_validate.py` transcribes each section video with a local ASR and marks the clip `pass`, `flag`, `reject` or `no_media`. Run it on a fetch work directory before cropping, while the section videos still exist (`--refetch` downloads them again if not). The ASR text only goes into the verdict file. Method, thresholds, build steps and results are in `docs/research/2026-12-24-asr-validation.md`.
