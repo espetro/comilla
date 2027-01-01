@@ -22,9 +22,12 @@ import fcntl
 import json
 import math
 import multiprocessing
+import os
 import random
+import signal
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -173,7 +176,18 @@ _worker_landmarks = None  # one MediaPipe instance per crop worker process
 
 def _start_crop_worker(model: str) -> None:
     global _worker_landmarks
+    # Ctrl-C is the miner's to handle: a worker interrupted while it holds the job queue's
+    # lock hangs the pool. A killed miner cannot shut the pool down, so workers watch it.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    threading.Thread(target=_exit_with_parent, daemon=True).start()
     _worker_landmarks = cv.Landmarks(Path(model))
+
+
+def _exit_with_parent() -> None:
+    parent = multiprocessing.parent_process()
+    if parent is not None:
+        parent.join()
+        os._exit(1)
 
 
 def _crop_in_worker(job: tuple[Path, Path, tuple[float, float], float]):
@@ -191,6 +205,11 @@ def crop_workers(text: str) -> int:
     if not (text.isdigit() and 1 <= int(text) <= MAX_CROP_WORKERS):
         raise argparse.ArgumentTypeError(f"expected 1 to {MAX_CROP_WORKERS}")
     return int(text)
+
+
+def _interrupt_once(signum, frame) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise KeyboardInterrupt
 
 
 def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: float = 0.9,
@@ -327,6 +346,10 @@ def mine(args: argparse.Namespace) -> int:
     statuses = corpus_statuses(args.register)
     model = cv.model_path(args.model_cache)
     landmarks = cv.Landmarks(model)
+    if args.crop_workers > 1:
+        # A second Ctrl-C (uv forwards one on top of the terminal's) would cut the pool's
+        # shutdown short and leave this process waiting on idle workers for good.
+        signal.signal(signal.SIGINT, _interrupt_once)
     with (crop_pool(args.crop_workers, model) if args.crop_workers > 1
           else contextlib.nullcontext()) as executor:
         return mine_sources(args, pool, work, statuses, landmarks, executor)

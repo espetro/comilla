@@ -16,6 +16,9 @@ import errno
 import importlib.util
 import json
 import math
+import time
+import signal
+import os
 import shutil
 import subprocess
 import sys
@@ -1304,6 +1307,27 @@ class SslPoolMine(unittest.TestCase):
         self.assertEqual(results[0], results[1])
         self.assertEqual([r["clip_id"][-7:] for r in results[0][0]], ["ssl0001", "ssl0003", "ssl0004"])
         self.assertEqual(sum(results[0][1]["rejected"].values()), 1)
+
+    def test_crop_workers_exit_when_the_miner_is_killed(self):
+        model = cv.model_path(Path.home() / ".cache" / "comilla")
+        script = ("import os, sys, time; from pathlib import Path; "
+                  "sys.path.insert(0, sys.argv[1]); import ssl_pool; "
+                  "pool = ssl_pool.crop_pool(1, Path(sys.argv[2])); "
+                  "print(pool.submit(os.getpid).result(), flush=True); time.sleep(60)")
+        miner = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).parent), str(model)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(miner.stdout.close)
+        worker = int(miner.stdout.readline())
+        miner.kill()
+        miner.wait()
+        for _ in range(100):
+            try:
+                os.kill(worker, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(worker, signal.SIGKILL)
+        self.fail("crop worker outlived the miner")
 
     def test_crop_workers_is_bounded(self):
         self.assertEqual(sp_.crop_workers("4"), 4)
