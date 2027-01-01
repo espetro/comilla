@@ -190,13 +190,19 @@ def process(chunk: list[tuple[Path, dict]], args, scratch: Path,
         if not video.is_file() and args.refetch:
             video = fetched = refetch(row, scratch / "media", args, rng)
         wav = scratch / f"{clip_id}.wav"
-        # crop_video.py writes audio as a sibling .wav next to a video-only mp4;
-        # use it directly instead of re-extracting (and never delete the source).
-        sibling = video.with_suffix(".wav") if video and video.is_file() else None
-        if sibling is not None and sibling.is_file():
+        # crop_video.py writes same-stem audio next to a video-only mp4. A legacy
+        # wav can be copied directly; canonical FLAC still decodes through ffmpeg
+        # because the ASR contract is wav input. Never delete the source.
+        sibling = None
+        if video and video.is_file():
+            sibling = next((video.with_suffix(suffix) for suffix in (".flac", ".wav")
+                            if video.with_suffix(suffix).is_file()), None)
+        if sibling is not None and sibling.suffix == ".wav":
             shutil.copyfile(sibling, wav)
             wavs[clip_id] = wav
         elif video and video.is_file() and extract_wav(video, wav):
+            wavs[clip_id] = wav
+        elif sibling is not None and extract_wav(sibling, wav):
             wavs[clip_id] = wav
         if fetched:
             fetched.unlink(missing_ok=True)

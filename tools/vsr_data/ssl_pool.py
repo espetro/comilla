@@ -10,7 +10,7 @@
 
 A video is cut wherever one large enough face is continuously on screen, probed at a
 fixed interval, at most 16 s per segment. Segments go through crop_video.py's 96x96 crop
-and 16 kHz wav extraction. The pool has no transcripts: rows carry unlabeled=true and live
+and 16 kHz FLAC extraction. The pool has no transcripts: rows carry unlabeled=true and live
 in pool_manifest.jsonl, a name the labeled tools never read. Contract: README.md.
 """
 
@@ -173,9 +173,10 @@ def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: 
             try:
                 cut_segment(source, temp, start, end)
                 crops, coverage, offset = cv.crop_clip(temp, landmarks, min_coverage, MAX_FRAMES)
-                cv.write_audio(temp, video.with_suffix(".wav"), offset, len(crops) / 25)
+                cv.write_audio(temp, cv.preferred_audio_path(video), offset, len(crops) / 25)
                 cv.write_video(video, crops)
             except (cv.Skip, subprocess.CalledProcessError, OSError) as reason:
+                video.with_suffix(".flac").unlink(missing_ok=True)
                 video.with_suffix(".wav").unlink(missing_ok=True)
                 key = "face lost" if str(reason).startswith("face lost") else (
                     "low coverage" if "one face found" in str(reason) else type(reason).__name__)
@@ -194,7 +195,7 @@ def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: 
                 "section": [round(first, 2), round(first + len(crops) / 25, 2)],
                 "frames": len(crops),
                 "face_coverage": round(coverage, 4),
-                "audio": "wav",
+                "audio": "flac",
             })
     finally:
         temp.unlink(missing_ok=True)

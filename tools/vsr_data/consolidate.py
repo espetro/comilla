@@ -29,7 +29,6 @@ import os
 import shutil
 import subprocess
 import sys
-import wave
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -38,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dataset_manifest  # noqa: E402
 import trim_overhang as trim  # noqa: E402
 from auto_avsr import MAX_SEGMENT_FRAMES  # noqa: E402
-from crop_video import normalise  # noqa: E402
+from crop_video import existing_audio_path, media_duration, normalise  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
 FPS = 25
@@ -59,15 +58,16 @@ def link(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)  # the batch lives on another volume than the snapshot
 
 
-def wav_seconds(path: Path) -> float | None:
-    """Duration of a 16 kHz mono 16-bit wav, or None when it is anything else."""
-    try:
-        with wave.open(str(path), "rb") as w:
-            if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (16000, 1, 2):
-                return None
-            return w.getnframes() / 16000 or None
-    except (wave.Error, EOFError, OSError):
+def audio_seconds(path: Path) -> float | None:
+    """Duration of canonical 16 kHz mono FLAC or legacy PCM wav, else None."""
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=codec_name,sample_rate,channels",
+         "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    if probe.stdout.strip() not in ("flac,16000,1", "pcm_s16le,16000,1"):
         return None
+    seconds = media_duration(path)
+    return seconds if seconds and seconds > 0 else None
 
 
 def prepare_clip(row: dict, batch: Path, snap: Path, cues: dict) -> str | None:
@@ -79,8 +79,9 @@ def prepare_clip(row: dict, batch: Path, snap: Path, cues: dict) -> str | None:
         return "missing_media"
     link(src, dst)
     link(text, snap / text.relative_to(batch))
-    if src.with_suffix(".wav").is_file():
-        link(src.with_suffix(".wav"), dst.with_suffix(".wav"))
+    src_audio = existing_audio_path(src)
+    if src_audio is not None:
+        link(src_audio, dst.with_suffix(src_audio.suffix))
     frames = trim.count_frames(dst)
     if frames is None or frames != row.get("frames"):
         return "frame_count_mismatch"
@@ -103,21 +104,22 @@ def prepare_clip(row: dict, batch: Path, snap: Path, cues: dict) -> str | None:
             return f"trim_{plan['status']}"
     if frames > MAX_SEGMENT_FRAMES:
         return "over_16s"
-    wav = dst.with_suffix(".wav")
-    if wav.is_file():
-        if wav_seconds(wav) is None:
-            return "bad_wav"
-        seconds = wav_seconds(wav)
+    audio = existing_audio_path(dst)
+    if audio is not None:
+        if audio_seconds(audio) is None:
+            return "bad_audio"
+        seconds = audio_seconds(audio)
         if drop_head or seconds is None or seconds > frames / FPS + 0.001:
             trim.trim_audio(dst, drop_head, frames)
-        if wav_seconds(wav) is None:
-            return "bad_wav"
-    row["audio"] = "wav" if wav.is_file() else "none"
+        audio = existing_audio_path(dst)
+        if audio is None or audio_seconds(audio) is None:
+            return "bad_audio"
+    row["audio"] = audio.suffix.removeprefix(".") if audio is not None else "none"
     return None
 
 
 def drop(snap: Path, rel: str) -> None:
-    for path in (snap / rel, (snap / rel).with_suffix(".wav")):
+    for path in (snap / rel, (snap / rel).with_suffix(".flac"), (snap / rel).with_suffix(".wav")):
         path.unlink(missing_ok=True)
 
 
@@ -186,9 +188,11 @@ def extend_tree(snap: Path, dataset: dict, tree: Path) -> dict:
         kept.add(stem)
         video = tree / name / f"{name}_video_seg16s" / f"{stem}.mp4"
         replace_link(source, video)
-        if source.with_suffix(".wav").is_file():
-            replace_link(source.with_suffix(".wav"), video.with_suffix(".wav"))
+        source_audio = existing_audio_path(source)
+        if source_audio is not None:
+            replace_link(source_audio, video.with_suffix(source_audio.suffix))
         else:
+            video.with_suffix(".flac").unlink(missing_ok=True)
             video.with_suffix(".wav").unlink(missing_ok=True)
         text = source.parent.parent / f"{name}_text" / f"{stem}.txt"
         replace_link(text, tree / name / f"{name}_text_seg16s" / f"{stem}.txt")
@@ -279,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
             path = tree / name / rel
             source = by_id[path.stem]
             clips.append({"split": source["split"], "dataset": name, "rel_path": rel,
-                          "frames": int(frames), "audio": path.with_suffix(".wav").is_file(),
+                          "frames": int(frames), "audio": existing_audio_path(path) is not None,
                           "speaker_id": source["speaker_id"], "bytes": path.stat().st_size,
                           "sha256": dataset_manifest.sha256(path)})
 
@@ -296,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
         "audio_hours": hours(with_audio),
     }
     manifest = {
-        "schema_version": 1, "dataset": tree.name, "format": "auto_avsr seg16s with 16 kHz wav",
+        "schema_version": 1, "dataset": tree.name, "format": "auto_avsr seg16s with 16 kHz FLAC audio",
         "source": str(args.data_root), "source_dataset_version": dataset["version"],
         "source_accepted_clips": sum(per_batch.values()),
         "source_batches": dict(sorted(per_batch.items())), "totals": summary,

@@ -2,16 +2,16 @@
 # requires-python = "==3.12.*"
 # dependencies = ["mediapipe==1.5.0", "numpy>=2,<3"]
 # ///
-"""Re-fetch the same-stem wav for accepted clips whose section videos were deleted.
+"""Re-fetch same-stem FLAC for accepted clips whose section videos were deleted.
 
     uv run tools/vsr_data/refetch_audio.py BATCH_DIR [BATCH_DIR ...]
         --work-dir SCRATCH [--report REPORT.jsonl] [--model-cache DIR]
         [--min-free-gib 4.0] [--skip-jsonl REPORT.jsonl ...]
 
-For every manifest row with a ``crop_path`` whose same-stem ``.wav`` is missing,
+For every manifest row with a ``crop_path`` whose same-stem audio is missing,
 the original section window is downloaded again with yt-dlp (the same
 ``--download-sections`` call ``youtube_fetch.py`` made), the first face frame is
-located with the same landmarker, and the wav is written exactly like
+located with the same landmarker, and the FLAC is written exactly like
 ``backfill_audio.py``. Section files are deleted after each clip, so SCRATCH
 stays small. Rows whose ``trim`` block carries numeric ``head_s``/``tail_s``
 (trim_overhang output) re-download the pre-trim window and offset the wav by
@@ -19,7 +19,7 @@ stays small. Rows whose ``trim`` block carries numeric ``head_s``/``tail_s``
 
 Clips listed with a terminal status in ``--skip-jsonl`` reports (e.g.
 ``no_face`` from backfill_audio.py, where the surviving section already proved
-unusable) are skipped without a download. Safe to rerun: existing wavs are kept.
+unusable) are skipped without a download. Safe to rerun: existing FLAC or legacy wav audio is kept.
 The run pauses with exit 75 when SCRATCH's volume drops under --min-free-gib.
 """
 
@@ -70,11 +70,11 @@ def recover_clip(row: dict, batch: Path, work: Path, landmarks, rng: random.Rand
                  sleep: tuple[float, float]) -> dict:
     clip_id = row["clip_id"]
     crop = batch / str(row["crop_path"])
-    wav = crop.with_suffix(".wav")
+    wav = crop_video.preferred_audio_path(crop)
     entry = {"clip_id": clip_id, "batch": str(batch)}
     if not crop.is_file():
         return {**entry, "status": "missing_crop"}
-    if wav.is_file():
+    if crop_video.existing_audio_path(crop) is not None:
         return {**entry, "status": "present", "wav": str(wav)}
     video_id = str(row.get("video_id", ""))
     if not video_id or not yf.SAFE_ID.fullmatch(video_id):

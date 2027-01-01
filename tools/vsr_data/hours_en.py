@@ -58,18 +58,21 @@ def fingerprint_pool(pool: Path) -> tuple[list[dict], float, set[str]]:
     unique_frames = 0
     for row in jsonl(pool / "pool_manifest.jsonl"):
         crop = pool / str(row.get("video_path") or "")
-        wav = crop.with_suffix(".wav")
+        wav = next((crop.with_suffix(suffix) for suffix in (".flac", ".wav")
+                    if crop.with_suffix(suffix).is_file()), crop.with_suffix(".flac"))
         old = previous.get(row.get("clip_id"))
         reuse = old if old and old.get("sha256_crop") and crop.is_file() else None
         digest = reuse["sha256_crop"] if reuse else (sha256_file(crop) if crop.is_file() else "")
-        wav_digest = reuse.get("sha256_wav", "") if reuse else (sha256_file(wav) if wav.is_file() else "")
+        # Audio encoding may migrate independently of the crop bytes, so do not
+        # reuse an old wav digest for a FLAC sibling.
+        wav_digest = sha256_file(wav) if wav.is_file() else ""
         rec = {
             "clip_id": row.get("clip_id"),
             "video_id": row.get("video_id"),
             "section": row.get("section"),
             "frames": row.get("frames") or 0,
             "sha256_crop": digest,
-            "sha256_wav": wav_digest,
+            "sha256_audio": wav_digest,
             "source_fingerprint": "unavailable",
             "audio": row.get("audio"),
             "provenance_id": row.get("provenance_id"),

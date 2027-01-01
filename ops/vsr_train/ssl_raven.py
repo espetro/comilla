@@ -273,7 +273,7 @@ class SSLModule(LightningModule):
 
 
 class PairDataset(torch.utils.data.Dataset):
-    """Unlabeled video + same-stem 16 kHz wav, listed in auto_avsr's label format."""
+    """Unlabeled video + same-stem 16 kHz FLAC/wav audio, in auto_avsr's label format."""
 
     def __init__(self, root_dir, label_path):
         with open(label_path) as handle:

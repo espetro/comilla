@@ -1,6 +1,6 @@
 """Kaggle batch kernel for the ssl-raven pretraining pilot.
 
-Clone comilla and the pinned auto_avsr, check the prepared (video, wav) pairs
+Clone comilla and the pinned auto_avsr, check the prepared (video, FLAC/wav) pairs
 under ``/kaggle/input``, run a few-batch smoke, then pretrain for one session
 under a wall-clock cap. The 20 epoch pilot does not fit one session, so
 ``last.ckpt`` is exported and a later run resumes from it. Outputs in
@@ -27,8 +27,8 @@ import os
 import shutil
 import struct
 import subprocess
-import sys
 import wave
+import sys
 from pathlib import Path
 
 ON_KAGGLE = Path("/kaggle/working").is_dir()
@@ -122,18 +122,18 @@ def check_pairs(data_root: Path, max_frames: int) -> tuple[list[str], dict]:
             dropped += 1
             continue
         video = data_root / dataset / rel_path
-        audio = video.with_suffix(".wav")
-        if not video.is_file() or not audio.is_file():
-            problems.append(f"{rel_path}: missing video or wav")
+        audio = next((video.with_suffix(suffix) for suffix in (".flac", ".wav")
+                      if video.with_suffix(suffix).is_file()), None)
+        if not video.is_file() or audio is None:
+            problems.append(f"{rel_path}: missing video or audio")
             continue
-        try:
-            with wave.open(str(audio), "rb") as handle:
-                shape = (handle.getframerate(), handle.getnchannels())
-        except (wave.Error, EOFError) as error:
-            problems.append(f"{rel_path}: unreadable wav ({error})")
-            continue
-        if shape != (16000, 1):
-            problems.append(f"{rel_path}: wav is {shape[0]} Hz x{shape[1]}, need 16000 Hz mono")
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=codec_name,sample_rate,channels",
+             "-of", "csv=p=0", str(audio)], capture_output=True, text=True)
+        shape = probe.stdout.strip()
+        if shape not in ("flac,16000,1", "pcm_s16le,16000,1"):
+            problems.append(f"{rel_path}: audio is {shape or 'unreadable'}, need 16 kHz mono FLAC/wav")
             continue
         rows.append(line)
         frames_total += frames

@@ -115,10 +115,7 @@ def encode(path: Path, images: list[np.ndarray], fps: int) -> None:
 
 
 def read_gray(path: Path) -> np.ndarray:
-    capture, out = cv2.VideoCapture(str(path)), []
-    while (result := capture.read())[0]:
-        out.append(result[1][..., 0])
-    return np.stack(out)
+    return np.stack([frame[..., 0] for _, frame in cv.frames(path)])
 
 
 class Geometry(unittest.TestCase):
@@ -278,7 +275,7 @@ class Converter(unittest.TestCase):
             "clip_id": "sectioned", "video_path": "sectioned.mp4", "section": [1.0, 2.0],
         })
         out = self.folder / "out-sectioned"
-        done, skipped = cv.convert(manifest, out, landmarks=self.landmarks)
+        done, skipped = cv.convert(manifest, out, landmarks=self.landmarks, register=self.register)
         self.assertEqual((done, skipped), (1, 0))
         rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
         self.assertEqual(rows[0]["frames"], 25)
@@ -295,22 +292,22 @@ class Converter(unittest.TestCase):
             "audio_path": "aligned.wav", "section": [1.0, 2.0],
         })
         out = self.folder / "out-separate-audio"
-        done, skipped = cv.convert(manifest, out, landmarks=self.landmarks)
+        done, skipped = cv.convert(manifest, out, landmarks=self.landmarks, register=self.register)
         self.assertEqual((done, skipped), (1, 0))
         rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
-        self.assertEqual(rows[0]["audio"], "wav")
-        wav = out / "fixture/fixture_video/separate-audio.wav"
+        self.assertEqual(rows[0]["audio"], "flac")
+        wav = out / "fixture/fixture_video/separate-audio.flac"
         self.assertTrue(wav.is_file())
         probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                                 "-of", "csv=p=0", str(wav)], capture_output=True, text=True, check=True)
         self.assertAlmostEqual(float(probe.stdout.strip()), 1.0, delta=0.08)
 
-    def test_audio_track_is_kept_as_same_stem_wav(self):
+    def test_audio_track_is_kept_as_same_stem_flac(self):
         manifest = self.manifest("audio.jsonl", {"clip_id": "talk", "video_path": "face_audio.mp4"})
         out = self.folder / "out-audio"
         self.assertEqual(cv.convert(manifest, out, landmarks=self.landmarks, register=self.register),
                          (1, 0))
-        wav = out / "fixture/fixture_video/talk.wav"
+        wav = out / "fixture/fixture_video/talk.flac"
         self.assertTrue(wav.is_file())
         probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
                                 "-show_entries", "stream=sample_rate,channels",
@@ -322,12 +319,23 @@ class Converter(unittest.TestCase):
              "-of", "csv=p=0", str(wav)], capture_output=True, text=True, check=True).stdout)
         self.assertAlmostEqual(duration, 25 / 25, delta=0.1)  # 25 frames at 25 fps
         row = json.loads((out / "manifest.jsonl").read_text())
-        self.assertEqual(row["audio"], "wav")
+        self.assertEqual(row["audio"], "flac")
 
-    def test_lossless_round_trip(self):
-        crops = np.random.default_rng(3).integers(0, 256, (5, 96, 96)).astype(np.uint8)
-        cv.write_video(self.folder / "lossless.mp4", crops)
-        np.testing.assert_array_equal(read_gray(self.folder / "lossless.mp4"), crops)
+    def test_av1_round_trip_is_decodable_and_compact(self):
+        base = np.linspace(30, 220, 96, dtype=np.uint8)[None, :]
+        frame = np.repeat(base, 96, axis=0)
+        crops = np.stack([np.roll(frame, index, axis=1) for index in range(5)])
+        out = self.folder / "av1.mp4"
+        cv.write_video(out, crops)
+        decoded = read_gray(out)
+        self.assertEqual(decoded.shape, crops.shape)
+        self.assertLess(np.abs(decoded.astype(int) - crops.astype(int)).mean(), 2.0)
+        self.assertLess(out.stat().st_size, crops.nbytes // 10)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(out)],
+                               capture_output=True, text=True, check=True)
+        self.assertEqual(probe.stdout.strip(), "av1")
+        self.assertTrue(cv.is_pre_cropped(out))
 
     def test_provenance_gate(self):
         for row in ({"provenance_id": "Maybe"}, {"provenance_id": "Unknown"},
@@ -534,16 +542,21 @@ class SslPrepare(unittest.TestCase):
         self.assertEqual(coverage, 1.0)
         self.assertEqual(out.shape[1:], (96, 96))
         self.assertEqual(len(out), 50)
-        np.testing.assert_array_equal(out, self.crops)
+        difference = np.abs(out.astype(int) - self.crops.astype(int))
+        self.assertLess(difference.mean(), 0.5)  # canonical AV1 q30 is lossy but visually close
+        self.assertLessEqual(difference.max(), 4)
 
-    def test_pair_audio_copies_a_matching_sibling_wav(self):
-        target = self.folder / "out" / "clip.wav"
+    def test_pair_audio_reencodes_a_matching_legacy_sibling_wav_to_flac(self):
+        target = self.folder / "out" / "clip.flac"
         self.sp.pair_audio(self.folder / "crop.mp4", target, 0.0, 2.0, True)
-        self.assertEqual(target.read_bytes(), (self.folder / "crop.wav").read_bytes())
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                                "-show_entries", "stream=codec_name,sample_rate,channels",
+                                "-of", "csv=p=0", str(target)], capture_output=True, text=True, check=True)
+        self.assertEqual(probe.stdout.strip(), "flac,16000,1")
 
     def test_pair_audio_rejects_a_duration_mismatch(self):
         with self.assertRaises(cv.Skip):
-            self.sp.pair_audio(self.folder / "crop.mp4", self.folder / "out" / "clip.wav",
+            self.sp.pair_audio(self.folder / "crop.mp4", self.folder / "out" / "clip.flac",
                                0.0, 3.0, True)
 
     def test_pair_audio_without_sibling_extracts_from_the_video(self):
@@ -551,7 +564,7 @@ class SslPrepare(unittest.TestCase):
         clip.write_bytes((self.folder / "crop.mp4").read_bytes())
         # crop.mp4 has no audio stream, so extraction must fail loudly, not silently.
         with self.assertRaises(OSError):
-            self.sp.pair_audio(clip, self.folder / "out" / "nosib.wav", 0.0, 2.0, True)
+            self.sp.pair_audio(clip, self.folder / "out" / "nosib.flac", 0.0, 2.0, True)
 
 
 class BackfillAudio(unittest.TestCase):
@@ -590,19 +603,19 @@ class BackfillAudio(unittest.TestCase):
                 "language": "en", "speaker_id": "s1", "license": "self-generated",
                 "provenance_id": "Fixture", "split": "train"}
 
-    def test_pending_section_gets_speculative_wav(self):
+    def test_pending_section_gets_speculative_flac(self):
         work, batch = self.pair("pend", [self.work_row("pend-1")], [])
         report: list[dict] = []
         counts = ba.backfill_pair(work, batch, self.landmarks, report)
         self.assertEqual(counts["pending"], 1)
-        wav = batch / "fixture/fixture_video/pend-1.wav"
+        wav = batch / "fixture/fixture_video/pend-1.flac"
         self.assertTrue(wav.is_file())
         self.assertEqual(report[0]["status"], "written")
         # Rerun is a no-op.
         counts = ba.backfill_pair(work, batch, self.landmarks, [])
         self.assertEqual(counts["present"], 1)
 
-    def test_accepted_crop_gets_exact_length_wav(self):
+    def test_accepted_crop_gets_exact_length_flac(self):
         work, batch = self.pair(
             "acc",
             [self.work_row("acc-1"), self.work_row("mute-1", "videos/face_only.mp4")],
@@ -619,10 +632,10 @@ class BackfillAudio(unittest.TestCase):
         self.assertEqual(counts["no_audio"], 1)
         duration = float(subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "csv=p=0", str(crops / "acc-1.wav")],
+             "-of", "csv=p=0", str(crops / "acc-1.flac")],
             capture_output=True, text=True, check=True).stdout)
         self.assertAlmostEqual(duration, 1.0, delta=0.1)
-        self.assertFalse((crops / "mute-1.wav").exists())
+        self.assertFalse((crops / "mute-1.flac").exists())
 
     def test_no_face_section_is_marked_not_fatal(self):
         work, batch = self.pair("noface", [self.work_row("nf-1", "videos/missing.mp4")], [])
@@ -1195,7 +1208,7 @@ class SslPoolMine(unittest.TestCase):
         self.assertNotIn("transcript", rows[0])
         crop = folder / "pool" / rows[0]["video_path"]
         self.assertTrue(cv.is_pre_cropped(crop))
-        self.assertAlmostEqual(cv.media_duration(crop.with_suffix(".wav")), rows[0]["frames"] / 25, 1)
+        self.assertAlmostEqual(cv.media_duration(cv.preferred_audio_path(crop)), rows[0]["frames"] / 25, 1)
         self.assertAlmostEqual(report["overlap_s"], 1.0, 1)
         self.assertEqual(sp_.MANIFEST, "pool_manifest.jsonl")  # labeled tools glob manifest.jsonl
 
@@ -1330,7 +1343,8 @@ class DatasetManifest(unittest.TestCase):
         self.assertEqual(data["status"], "ready")
         self.assertEqual(data["clips"], ["fixture--a", "fixture--b"])
         clips = path.parent / "../datasets/shipping-permissive-v1/clips"
-        centre = self.pixels("a", 3)[:, 4:92, 4:92]
+        stored = np.stack([frame[..., 0] for _, frame in cv.frames(self.root / "out/fixture/fixture_video/a.mp4")])
+        centre = stored[:, 4:92, 4:92]
         self.assertEqual((clips / "fixture--a.gray").read_bytes(), centre.tobytes())
 
         self.rows.pop()
@@ -1548,7 +1562,7 @@ class TrimOverhangTest(unittest.TestCase):
 
 
 class KaggleExportTest(unittest.TestCase):
-    def test_export_links_same_stem_wavs(self):
+    def test_export_links_same_stem_audio(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             batch = root / "batch"
@@ -1558,10 +1572,10 @@ class KaggleExportTest(unittest.TestCase):
             video_dir.mkdir(parents=True)
             text_dir.mkdir(parents=True)
             rows = []
-            for clip_id, has_wav in (("clip-a", True), ("clip-b", False)):
+            for clip_id, has_audio in (("clip-a", True), ("clip-b", False)):
                 (video_dir / f"{clip_id}.mp4").write_bytes(b"mp4")
-                if has_wav:
-                    (video_dir / f"{clip_id}.wav").write_bytes(b"wav")
+                if has_audio:
+                    (video_dir / f"{clip_id}.flac").write_bytes(b"flac")
                 (text_dir / f"{clip_id}.txt").write_text("HELLO WORLD\n")
                 rows.append({"clip_id": clip_id,
                              "crop_path": f"{dataset}/{dataset}_video/{clip_id}.mp4",
@@ -1576,8 +1590,8 @@ class KaggleExportTest(unittest.TestCase):
             rc = ke.main(["--batch", str(batch), "--splits", str(splits),
                           "--export-dir", str(export), "--spm-dir", str(root / "spm")])
             self.assertEqual(rc, 0)
-            self.assertTrue((export / dataset / f"{dataset}_video" / "clip-a.wav").is_file())
-            self.assertFalse((export / dataset / f"{dataset}_video" / "clip-b.wav").exists())
+            self.assertTrue((export / dataset / f"{dataset}_video" / "clip-a.flac").is_file())
+            self.assertFalse((export / dataset / f"{dataset}_video" / "clip-b.flac").exists())
 
 
 class RefetchAudioTest(unittest.TestCase):

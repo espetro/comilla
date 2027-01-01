@@ -16,7 +16,7 @@ row still maps back to its cues in the saved caption files, so the correct windo
 is recomputed here with no network. The tail is cut to the frame count
 round((new_end - section_start) * 25) and up to 0.3 s is cut from the head where the
 lead pad reached into the previous line; input_length in labels/*.csv and `frames`
-in manifest.jsonl are updated to match, and a same-stem .wav is cut the same way.
+in manifest.jsonl are updated to match, and a same-stem .flac or legacy .wav is cut the same way.
 
 --batch trims the crops of one crop_video.py output dir (manifest.jsonl plus
 crop_path files, labels/ optional) in place; pass a copy when the batch is live.
@@ -194,12 +194,12 @@ def plan_trim(row: dict, cues: dict[str, list[yf.Cue]], frames: int | None) -> d
 # --- media -----------------------------------------------------------------------------------
 
 def trim_video(src: Path, dst: Path, drop_head: int, keep_end: int) -> None:
-    """Keep frames [drop_head, keep_end) of a 25 fps crop, lossless like crop_video."""
+    """Keep frames [drop_head, keep_end) of a 25 fps crop at the canonical AV1 q30 storage point."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.parent / f".{dst.stem}.{os.getpid()}.tmp{dst.suffix}"
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src),
            "-vf", f"trim=start_frame={drop_head}:end_frame={keep_end},setpts=PTS-STARTPTS",
-           "-an", "-c:v", "libx264", "-qp", "0", "-pix_fmt", "gray", str(tmp)]
+           "-an", "-c:v", "libsvtav1", "-crf", "30", "-preset", "8", "-pix_fmt", "gray", str(tmp)]
     try:
         subprocess.run(cmd, check=True)
         tmp.replace(dst)
@@ -208,20 +208,23 @@ def trim_video(src: Path, dst: Path, drop_head: int, keep_end: int) -> None:
 
 
 def trim_audio(video: Path, drop_head: int, frames: int) -> None:
-    """Cut the same-stem wav to match a trimmed crop. No wav, nothing to do.
+    """Cut same-stem audio to match a trimmed crop. No audio, nothing to do.
 
-    A wav starts at the crop's first frame and may run past its end, so this drops
-    the same head as the video and caps the length at `frames` / 25 s."""
-    wav = video.with_suffix(".wav")
-    if not wav.is_file():
+    Canonical FLAC stays FLAC; a legacy wav stays PCM wav. Audio starts at the
+    crop's first frame and may run past its end, so this drops the same head as
+    the video and caps the length at `frames` / 25 s."""
+    audio = next((video.with_suffix(suffix) for suffix in (".flac", ".wav")
+                  if video.with_suffix(suffix).is_file()), None)
+    if audio is None:
         return
-    tmp = wav.with_name(f".{wav.stem}.{os.getpid()}.tmp.wav")
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(wav),
+    tmp = audio.with_name(f".{audio.stem}.{os.getpid()}.tmp{audio.suffix}")
+    codec = "flac" if audio.suffix == ".flac" else "pcm_s16le"
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(audio),
            "-ss", f"{drop_head / FPS:.3f}", "-t", f"{frames / FPS:.3f}",
-           "-c:a", "pcm_s16le", str(tmp)]
+           "-c:a", codec, str(tmp)]
     try:
         subprocess.run(cmd, check=True)
-        tmp.replace(wav)
+        tmp.replace(audio)
     finally:
         tmp.unlink(missing_ok=True)
 

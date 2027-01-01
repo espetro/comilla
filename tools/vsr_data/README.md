@@ -46,15 +46,15 @@ The gate trusts the `provenance_id` you write. It cannot tell whether a file rea
 
 ```
 OUT_DIR/
-  <dataset>/<dataset>_video/<clip_id>.mp4   96x96 grayscale, 25 fps, lossless H.264
-  <dataset>/<dataset>_video/<clip_id>.wav   16 kHz mono PCM, aligned to the first crop frame
+  <dataset>/<dataset>_video/<clip_id>.mp4   96x96 grayscale, 25 fps, AV1 (SVT q30) in mp4
+  <dataset>/<dataset>_video/<clip_id>.flac  16 kHz mono FLAC, aligned to the first crop frame
   <dataset>/<dataset>_text/<clip_id>.txt    normalised transcript
   labels/<split>.csv                        dataset,<dataset>_video/<clip_id>.mp4,frames,token ids
   manifest.jsonl                            input fields plus crop_path, text, frames, face_coverage, audio
   skipped.jsonl                             clip_id, video_path, reason
 ```
 
-Every accepted clip also gets a same-stem `.wav` next to its `.mp4`, extracted before the source section can be deleted: 16 kHz mono `pcm_s16le` starting at the first cropped frame and spanning `frames`/25 s, the layout `ops/vsr_train/ssl_prepare.py` and auto_avsr's `load_audio` read. A section with no audio stream keeps its crop and is marked `"audio": "none"` in `manifest.jsonl` instead of failing the clip. `backfill_audio.py` writes the same wavs for sections that still exist under a fetch work dir after the fact; `refetch_audio.py` re-downloads the section window for accepted clips whose section was already deleted, then writes the wav the same way.
+Every accepted clip also gets same-stem `.flac` audio next to its `.mp4`, extracted before the source section can be deleted: 16 kHz mono FLAC starting at the first cropped frame and spanning `frames`/25 s. The training driver patches auto_avsr's `load_audio` to prefer FLAC and fall back to legacy `.wav`; existing legacy batches remain readable without rewrites. A section with no audio stream keeps its crop and is marked `"audio": "none"` in `manifest.jsonl` instead of failing the clip. `backfill_audio.py` writes canonical FLAC for sections that still exist under a fetch work dir after the fact; `refetch_audio.py` re-downloads the section window for accepted clips whose section was already deleted, then writes FLAC the same way.
 
 `<dataset>` is a slug of `provenance_id`, so each source stays separable. `OUT_DIR` must be empty. Keep it out of git.
 
@@ -210,7 +210,7 @@ The runner intentionally has no persistent disk-wait loop: on a low-disk exit, f
 
 ### Trimming pre-fix caption windows
 
-Crops made before the window fix carry the next caption line's speech at the tail (median ~2 s) and up to 0.3 s of the previous line at the head. `trim_overhang.py` recomputes each row's correct window from the saved caption files (no network), cuts the head and tail frames with lossless ffmpeg, and updates `frames`, `section` and `labels/*.csv` to match. Pass a copy of a live batch; the tool marks clips it cannot verify (`offset_unknown`, `too_short`, `no_captions`, `unmatched`) instead of touching them.
+Crops made before the window fix carry the next caption line's speech at the tail (median ~2 s) and up to 0.3 s of the previous line at the head. `trim_overhang.py` recomputes each row's correct window from the saved caption files (no network), cuts the head and tail frames at the canonical AV1 q30 storage point, and updates `frames`, `section` and `labels/*.csv` to match. Pass a copy of a live batch; the tool marks clips it cannot verify (`offset_unknown`, `too_short`, `no_captions`, `unmatched`) instead of touching them.
 
 ```bash
 CAPTIONS="/Volumes/Sandisk/agents/tmp/comilla-yt-bulk/work /Volumes/Sandisk/agents/tmp/comilla-yt-bulk/work-b ..."
@@ -223,7 +223,7 @@ uv run tools/vsr_data/trim_overhang.py --captions $CAPTIONS --tree TREE_DIR --re
 
 ### Merging accepted crops into auto_avsr
 
-`dataset_manifest.py` scans crop batches, checks the provenance register and assigns stable speaker-disjoint splits. It does not fill or run eval suites here. `kaggle_export.py` combines batches without copying media on the same APFS volume and writes tokenized export CSVs; `to_auto_avsr.py` converts and verifies the training tree. The export carries each clip's same-stem `.wav` when the batch has one, and the converted tree keeps it beside the mp4 in `<dataset>_video_seg16s/`, which is where `ssl_prepare.py`'s output and auto_avsr's `load_audio` look for it. Start from the accepted `bulk-s0` and `bulk-s1` crops, not the 46-clip initial `comilla-vsr-autoavsr` tree.
+`dataset_manifest.py` scans crop batches, checks the provenance register and assigns stable speaker-disjoint splits. It does not fill or run eval suites here. `kaggle_export.py` combines batches without copying media on the same APFS volume and writes tokenized export CSVs; `to_auto_avsr.py` converts and verifies the training tree. The export carries each clip's same-stem `.flac` (or legacy `.wav`) when the batch has one, and the converted tree keeps it beside the mp4 in `<dataset>_video_seg16s/`, which is where `ssl_prepare.py`'s output and the patched auto_avsr `load_audio` look for it. Start from the accepted `bulk-s0` and `bulk-s1` crops, not the 46-clip initial `comilla-vsr-autoavsr` tree.
 
 ```bash
 python3 tools/vsr_data/dataset_manifest.py "$DATA" \
@@ -243,7 +243,7 @@ For a new export, also copy `labels/unigram5000.model` and `labels/unigram5000_u
 
 ### One-shot consolidation
 
-`consolidate.py` runs the steps above over every `DATA_ROOT/*/manifest.jsonl` at once. It hardlinks the batches into a snapshot, trims the snapshot (video and wav), drops any clip that fails validation or whose caption window cannot be verified, then exports, converts and verifies a fresh tree with `manifest.json` counts. The live batches are not modified. `--extend TREE` updates an existing tree in place with that tree's tokenizer, and `--exclude-batch` skips batches a fetch job is still writing.
+`consolidate.py` runs the steps above over every `DATA_ROOT/*/manifest.jsonl` at once. It hardlinks the batches into a snapshot, trims the snapshot (video and audio), drops any clip that fails validation or whose caption window cannot be verified, then exports, converts and verifies a fresh tree with `manifest.json` counts. The live batches are not modified. `--extend TREE` updates an existing tree in place with that tree's tokenizer, and `--exclude-batch` skips batches a fetch job is still writing.
 
 ```bash
 uv run tools/vsr_data/consolidate.py "$DATA" /Volumes/Sandisk/agents/tmp/comilla-vsr-v4 \
@@ -300,11 +300,11 @@ uv run tools/vsr_data/pseudo_label.py WORK_DIR \
 uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.pseudo.jsonl OUT_DIR
 ```
 
-Pseudo-labels are training data, never references: `caption_kind: "auto"` keeps them out of the M3.5 held-out suite, and the `PeerTube` register row stays `candidate` until per-instance review, so `crop_video.py` refuses the batch until promotion — the intended gate. Every accepted clip gets the same-stem 16 kHz mono wav beside its crop mp4 (aligned to the first cropped frame), the layout `ops/vsr_train/ssl_prepare.py` consumes for SSL pretraining. WER implications of ASR pseudo-labels vs manual captions are in `docs/research/2026-12-24-vsr-scaling-plan.md` §1c (auto_avsr: teacher choice mattered less than volume).
+Pseudo-labels are training data, never references: `caption_kind: "auto"` keeps them out of the M3.5 held-out suite, and the `PeerTube` register row stays `candidate` until per-instance review, so `crop_video.py` refuses the batch until promotion — the intended gate. Every accepted clip gets the same-stem 16 kHz mono FLAC beside its crop mp4 (aligned to the first cropped frame), the layout `ops/vsr_train/ssl_prepare.py` consumes for SSL pretraining. WER implications of ASR pseudo-labels vs manual captions are in `docs/research/2026-12-24-vsr-scaling-plan.md` §1c (auto_avsr: teacher choice mattered less than volume).
 
 ## Unlabeled SSL pool
 
-SSL pretraining needs video and audio only, so `ssl_pool.py` ignores captions. It probes a whole video every 0.5 s, keeps spans where exactly one face with an eye distance of 20 px or more is on screen, ends a span when the face goes or the shot changes, cuts spans into parts of at most 16 s and drops those under 2 s. Each part then goes through the same crop and wav extraction as the labeled chain. A part where the face is lost between two probes fails the crop check and is counted under `rejected`.
+SSL pretraining needs video and audio only, so `ssl_pool.py` ignores captions. It probes a whole video every 0.5 s, keeps spans where exactly one face with an eye distance of 20 px or more is on screen, ends a span when the face goes or the shot changes, cuts spans into parts of at most 16 s and drops those under 2 s. Each part then goes through the same crop and FLAC extraction as the labeled chain. A part where the face is lost between two probes fails the crop check and is counted under `rejected`.
 
 ```bash
 uv run tools/vsr_data/ssl_pool.py sources DATA_ROOT BULK_DIR sources.jsonl --max-duration 1200

@@ -8,13 +8,13 @@
 
 Manifests are the bulk harvest's section manifests; only rows whose section file
 still exists are used. Sources are read, never modified. Output is an auto_avsr
-data root: 96x96 25 fps gray crops, a same-stem 16 kHz mono wav aligned to the
-first cropped frame, and a label list with an empty token column.
+data root: 96x96 25 fps gray AV1 crops, a same-stem 16 kHz mono FLAC aligned
+to the first cropped frame, and a label list with an empty token column.
 
 Clips that are already mouth crops (a square frame of at most 256 px, such as
 the consolidated dataset's 96x96 seg16s videos) skip face detection entirely:
-their frames are re-encoded as-is and paired with the same-stem .wav beside the
-source when one exists, after a duration check against the video length.
+their frames are re-encoded as-is and paired with the same-stem .flac or legacy
+.wav beside the source when one exists, after a duration check against the video length.
 """
 
 from __future__ import annotations
@@ -38,26 +38,26 @@ AUDIO_TOLERANCE_S = 0.1  # wav vs video length slack before a pair counts as mis
 
 def pair_audio(source: Path, target: Path, start: float, seconds: float,
                pre_cropped: bool) -> None:
-    """Write the clip's 16 kHz wav beside its mp4.
+    """Write the clip's aligned 16 kHz mono FLAC beside its mp4.
 
-    A pre-cropped clip's same-stem wav is already aligned to its first frame,
-    so it is reused after a duration check (copied when it is already 16 kHz
-    mono PCM, re-encoded otherwise). Anything else extracts audio from the
-    source video at the crop's start offset.
+    A pre-cropped clip's same-stem audio is already aligned to its first frame,
+    so it is reused after a duration check (copied when it is already canonical
+    FLAC, re-encoded otherwise). Anything else extracts audio from the source
+    video at the crop's start offset.
     """
-    sibling = source.with_suffix(".wav")
-    if pre_cropped and sibling.is_file():
+    sibling = crop_video.existing_audio_path(source)
+    if pre_cropped and sibling is not None:
         duration = crop_video.media_duration(sibling)
         if duration is None:
-            raise crop_video.Skip(f"unreadable wav {sibling.name}")
+            raise crop_video.Skip(f"unreadable audio {sibling.name}")
         if abs(duration - seconds) > AUDIO_TOLERANCE_S:
             raise crop_video.Skip(
-                f"wav is {duration:.2f}s but video is {seconds:.2f}s")
+                f"audio is {duration:.2f}s but video is {seconds:.2f}s")
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "a:0",
              "-show_entries", "stream=codec_name,sample_rate,channels",
              "-of", "csv=p=0", str(sibling)], capture_output=True, text=True)
-        if probe.stdout.strip() == "pcm_s16le,16000,1":
+        if probe.stdout.strip() == "flac,16000,1":
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(sibling, target)
         else:
@@ -96,7 +96,7 @@ def main() -> int:
                     if landmarks is None:
                         landmarks = crop_video.Landmarks(crop_video.model_path(args.model_cache))
                     crops, _, start = crop_video.crop_clip(source, landmarks, 0.9, args.max_frames)
-                pair_audio(source, target.with_suffix(".wav"), start, len(crops) / 25, pre_cropped)
+                pair_audio(source, crop_video.preferred_audio_path(target), start, len(crops) / 25, pre_cropped)
                 crop_video.write_video(target, crops)
             except (crop_video.Skip, subprocess.CalledProcessError, OSError) as reason:
                 print(f"skip {row['clip_id']}: {reason}", file=sys.stderr)

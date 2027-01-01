@@ -53,6 +53,9 @@ LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0
 
 FIELDS = ("video_path", "transcript", "language", "speaker_id", "license", "provenance_id", "split")
 SPLITS = ("train", "val", "test")
+AUDIO_SUFFIX = ".flac"
+LEGACY_AUDIO_SUFFIX = ".wav"
+AUDIO_SUFFIXES = (AUDIO_SUFFIX, LEGACY_AUDIO_SUFFIX)
 
 
 @dataclass
@@ -687,19 +690,17 @@ def first_face_time(path: Path, landmarks) -> float:
 
 
 def is_pre_cropped(path: Path) -> bool:
-    """True when the clip already is a small square mouth crop, not a full frame."""
-    import cv2
+    """True when the clip already is a small square mouth crop, not a full frame.
 
+    Uses ffprobe dimensions rather than OpenCV so canonical AV1 crops are
+    recognised on hosts whose OpenCV build cannot decode them.
+    """
     if not path.is_file():
         return False
-    capture = cv2.VideoCapture(str(path))
-    try:
-        ok, frame = capture.read()
-    finally:
-        capture.release()
-    if not ok:
+    probed = probe_video(path)
+    if probed is None:
         return False
-    height, width = frame.shape[:2]
+    width, height, _fps = probed
     return width == height and 0 < width <= PRE_CROP_MAX_SIDE
 
 
@@ -743,17 +744,40 @@ def media_duration(path: Path) -> float | None:
         return None
 
 
+def preferred_audio_path(video: Path) -> Path:
+    """Where new aligned audio belongs beside a crop video."""
+    return video.with_suffix(AUDIO_SUFFIX)
+
+
+def existing_audio_path(video: Path) -> Path | None:
+    """Canonical FLAC first, then the legacy PCM wav sibling."""
+    for suffix in AUDIO_SUFFIXES:
+        candidate = video.with_suffix(suffix)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def write_video(path: Path, crops: np.ndarray) -> None:
-    """Lossless grayscale H.264, so training sees exactly these bytes."""
+    """Grayscale AV1 at the agreed storage operating point, SVT q30.
+
+    This is intentionally lossy compression, not a byte-exact intermediate:
+    96x96 mouth crops are small and smooth enough that q30 gives about an
+    order-of-magnitude storage saving while torchcodec/ffmpeg decode them
+    directly at training time.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray",
                     "-s", f"{crops.shape[2]}x{crops.shape[1]}", "-r", "25", "-i", "-",
-                    "-c:v", "libx264", "-qp", "0", "-pix_fmt", "gray", str(path)],
+                    "-c:v", "libsvtav1", "-crf", "30", "-preset", "8", "-pix_fmt", "gray", str(path)],
                    input=crops.tobytes(), check=True)
 
 
 def write_audio(source: Path, out: Path, start: float, seconds: float | None) -> None:
-    """16 kHz mono PCM wav aligned to the crop's first frame, beside its mp4.
+    """16 kHz mono audio aligned to the crop's first frame, beside its mp4.
+
+    FLAC is canonical; a `.wav` output name is still accepted for legacy
+    backfill callers and receives PCM.
 
     `seconds=None` runs to the end of the source. Raises NoAudio when the
     section has no audio stream or the span decodes to nothing, and
@@ -765,9 +789,10 @@ def write_audio(source: Path, out: Path, start: float, seconds: float | None) ->
     if "audio" not in probe.stdout:
         raise NoAudio(f"{source}: no audio stream")
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f".{out.stem}.{os.getpid()}.tmp.wav")  # ffmpeg picks the muxer by suffix
+    tmp = out.with_name(f".{out.stem}.{os.getpid()}.tmp{out.suffix}")  # ffmpeg picks the muxer by suffix
     command = ["ffmpeg", "-loglevel", "error", "-y", "-i", str(source),
-               "-ss", f"{start:.3f}", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]
+               "-ss", f"{start:.3f}", "-vn", "-ac", "1", "-ar", "16000",
+               "-c:a", "flac" if out.suffix == AUDIO_SUFFIX else "pcm_s16le"]
     if seconds is not None:
         command += ["-t", f"{seconds:.3f}"]
     try:
@@ -847,10 +872,10 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
             continue
         video = out / dataset / relative
         write_video(video, crops)
-        audio = "wav"
+        audio = AUDIO_SUFFIX.removeprefix(".")
         try:
             audio_source = (manifest.parent / row["audio_path"]) if row.get("audio_path") else source
-            write_audio(audio_source, video.with_suffix(".wav"), start, len(crops) / 25)
+            write_audio(audio_source, preferred_audio_path(video), start, len(crops) / 25)
         except (subprocess.CalledProcessError, OSError) as reason:
             audio = "none"
             print(f"warning {row['clip_id']}: no audio track ({reason})", file=sys.stderr)
