@@ -1249,6 +1249,9 @@ class SslPoolSegments(unittest.TestCase):
         self.assertEqual(sp_.fetch_failure_kind(
             "ERROR: Sign in to confirm you're not a bot. This helps protect our community."), "botcheck")
         self.assertEqual(sp_.fetch_failure_kind("ERROR: HTTP Error 429: Too Many Requests"), "botcheck")
+        self.assertEqual(sp_.fetch_failure_kind(
+            "See https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp"),
+            "botcheck")
         self.assertEqual(sp_.fetch_failure_kind("ERROR: [youtube] x: Video unavailable"), "unavailable")
         self.assertEqual(sp_.fetch_failure_kind("ERROR: The video is no longer available"), "unavailable")
         self.assertEqual(sp_.fetch_failure_kind("ERROR: network unreachable"), "transient")

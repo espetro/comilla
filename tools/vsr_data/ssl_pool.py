@@ -294,6 +294,9 @@ BOTCHECK_FETCH = (
     "too many requests",
     "rate limit",
     "rate-limit",
+    "pass cookies",
+    "exporting youtube cookies",
+    "how-do-i-pass-cookies",
 )
 UNAVAILABLE_FETCH = (
     "video unavailable",
@@ -336,10 +339,11 @@ def download_result(video_id: str, work: Path) -> FetchResult:
                    and p.suffix in (".mp4", ".mkv", ".webm")]
         if not done.returncode and matches:
             return FetchResult(matches[0])
-        err = (done.stderr or "").strip()[-200:]
+        full_error = (done.stderr or "").strip()
+        err = full_error[-200:]
         if err:
             last_error = err
-            kinds.append(fetch_failure_kind(err))
+            kinds.append(fetch_failure_kind(full_error))
         print(f"fetch miss {url}: {err}", file=sys.stderr)
     if last_error:
         print(last_error[-300:], file=sys.stderr)
