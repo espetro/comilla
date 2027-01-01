@@ -15,6 +15,7 @@ import concurrent.futures
 import errno
 import importlib.util
 import json
+import hashlib
 import os
 import math
 import time
@@ -59,7 +60,9 @@ import ssl_wave as sw
 import peertube_fetch as pf
 import peertube_wave as pw
 import pool_merge as pm
+import pool_labels
 import pseudo_label as pl
+import ssl_captions
 import trim_overhang as to
 import youtube_fetch as yf
 
@@ -2701,6 +2704,70 @@ class HarvestDurability(unittest.TestCase):
         align = folder / "bbaf2n.align"
         align.write_text("0 100 sil\n100 200 bin\n200 300 sp\n300 400 blue\n400 500 sil\n")
         self.assertEqual(ig.transcript(align), "bin blue")
+
+    def test_pool_label_list_lists_only_complete_clips(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        pool = folder / "pool"
+        (pool / "youtube-commons" / "youtube-commons_ssl_video").mkdir(parents=True)
+        good = pool / "youtube-commons" / "youtube-commons_ssl_video" / "a-ssl0001.mp4"
+        good.write_bytes(b"crop")
+        good.with_suffix(".flac").write_bytes(b"audio")
+        # A clip whose audio never landed must not be listed: the loader would
+        # fail on a missing file.
+        (pool / "youtube-commons" / "youtube-commons_ssl_video" / "a-ssl0002.mp4").write_bytes(b"crop")
+        (pool / "pool_manifest.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"clip_id": "a-ssl0001", "video_path": "youtube-commons/youtube-commons_ssl_video/a-ssl0001.mp4",
+             "frames": 394},
+            {"clip_id": "a-ssl0002", "video_path": "youtube-commons/youtube-commons_ssl_video/a-ssl0002.mp4",
+             "frames": 100},
+        ]))
+        out = folder / "ssl_train.csv"
+        code = pool_labels.main([str(pool), str(out)])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.read_text().splitlines(),
+                         ["youtube-commons,youtube-commons_ssl_video/a-ssl0001.mp4,394,"])
+
+    def test_corpus_caption_sidecar_and_attach(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        pool = folder / "pool"
+        (pool / "youtube-commons" / "youtube-commons_ssl_video").mkdir(parents=True)
+        crop = pool / "youtube-commons" / "youtube-commons_ssl_video" / "v1-ssl0001.mp4"
+        crop.write_bytes(b"crop")
+        crop.with_suffix(".flac").write_bytes(b"audio")
+        (pool / "pool_manifest.jsonl").write_text(json.dumps({
+            "clip_id": "v1-ssl0001", "video_id": "v1",
+            "video_path": "youtube-commons/youtube-commons_ssl_video/v1-ssl0001.mp4",
+            "frames": 394}) + "\n")
+        corpus = folder / "corpus"
+        corpus.mkdir()
+        (corpus / "ranked-a.jsonl").write_text(json.dumps({
+            "video_id": "v1", "text": "HELLO THERE", "word_count": 2,
+            "transcription_language": "en", "channel_id": "UC1",
+            "license": "Creative Commons Attribution license (reuse allowed)"}) + "\n")
+        code = ssl_captions.main(["corpus", "--pool", str(pool), "--corpus-dir", str(corpus),
+                                   "--corpus-glob", "ranked-*.jsonl"])
+        self.assertEqual(code, 0)
+        sidecar = [json.loads(line) for line in
+                   (pool / "captions-by-video.jsonl").read_text().splitlines()]
+        self.assertEqual(len(sidecar), 1)
+        self.assertEqual(sidecar[0]["caption_kind"], "corpus-transcript")
+        self.assertEqual(sidecar[0]["caption_chars"], len("HELLO THERE"))
+        self.assertEqual(sidecar[0]["caption_sha256"],
+                         hashlib.sha256(b"HELLO THERE").hexdigest())
+        code = ssl_captions.main(["attach", "--pool", str(pool)])
+        self.assertEqual(code, 0)
+        row = json.loads((pool / "pool_manifest.jsonl").read_text().splitlines()[0])
+        self.assertEqual(row["caption_kind"], "corpus-transcript")
+        self.assertEqual(row["caption_sha256"], sidecar[0]["caption_sha256"])
+
+    def test_pool_jsonl_skips_a_half_written_last_line(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        path = folder / "rows.jsonl"
+        path.write_text(json.dumps({"a": 1}) + "\n" + '{"b": 2')
+        self.assertEqual([r for r in hours_en.jsonl(path)], [{"a": 1}])
 
 
 if __name__ == "__main__":
