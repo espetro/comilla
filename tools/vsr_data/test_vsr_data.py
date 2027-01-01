@@ -488,6 +488,13 @@ class AmiIngest(unittest.TestCase):
 
 
 class AmiFaceResegmentation(unittest.TestCase):
+    def test_scan_shards_are_round_robin_not_hash_clustered(self):
+        units = [{"meeting": f"m{i // 4}", "speaker": letter}
+                 for i, letter in enumerate("ABCD" * 4)]
+        shards = [amif.shard_units(units, (i, 4)) for i in range(4)]
+        self.assertEqual([len(shard) for shard in shards], [4, 4, 4, 4])
+        self.assertEqual([unit["speaker"] for unit in shards[0]], list("AAAA"))
+
     def test_close_holes_only_bridges_short_internal_dropouts(self):
         times = np.arange(20, dtype=np.float32) * 0.04
         valid = np.ones(20, dtype=bool)

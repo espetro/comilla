@@ -65,6 +65,12 @@ def scan_units(dst: Path, meetings: list[str]) -> list[dict]:
     return units
 
 
+def shard_units(units: list[dict], shard: tuple[int, int]) -> list[dict]:
+    """Round-robin speaker shards; hashing correlated AMI ids clusters whole meetings."""
+    index, count = shard
+    return units[index::count]
+
+
 def scan_unit(unit: dict, dst: Path, landmarks: cv.Landmarks, *, force: bool = False) -> dict:
     """Scan one correct closeup once and atomically cache target-face measurements."""
     meeting, letter = unit["meeting"], unit["speaker"]
@@ -366,7 +372,7 @@ def main() -> int:
     if args.command == "scan":
         units = scan_units(args.dst, args.meetings)
         index, count = args.shard
-        picked = [u for u in units if cv.clip_shard(f"{u['meeting']}_{u['speaker']}", count) == index]
+        picked = shard_units(units, (index, count))
         if not picked:
             print(json.dumps({"units": 0, "shard": f"{index}/{count}"}))
             return 0
