@@ -41,6 +41,7 @@ import dataset_manifest as dm
 import export_history
 import hours_en
 import ingest_grid as ig
+import ingest_ami as ia
 import harvest_queue as hq
 import kaggle_export as ke
 import refetch_audio as ra
@@ -265,6 +266,71 @@ class Converter(unittest.TestCase):
         for name in ("GRID", "AMI Meeting Corpus", "Lombard GRID", "DeepLips"):
             self.assertTrue(statuses[name].startswith("accepted"), name)
         self.assertEqual(statuses[export_history.PROVENANCE_ID], "candidate")
+
+
+class AmiIngest(unittest.TestCase):
+    def fixture_tree(self, folder: Path) -> Path:
+        annot = folder / "annotations" / "manual"
+        (annot / "corpusResources").mkdir(parents=True)
+        (annot / "words").mkdir()
+        (annot / "segments").mkdir()
+        (annot / "movement").mkdir()
+        (annot / "corpusResources" / "meetings.xml").write_text("""<root>
+          <meeting observation="ES2002a">
+            <speaker nxt_agent="A" camera="Closeup1"/>
+            <speaker nxt_agent="B" camera="Closeup4"/>
+            <speaker nxt_agent="C" camera="Closeup2"/>
+            <speaker nxt_agent="D" camera="Closeup3"/>
+          </meeting>
+          <meeting observation="ES2002d">
+            <speaker nxt_agent="A" camera="Closeup3"/>
+            <speaker nxt_agent="B" camera="Closeup4"/>
+            <speaker nxt_agent="C" camera="Closeup1"/>
+            <speaker nxt_agent="D" camera="Closeup2"/>
+          </meeting>
+        </root>""", encoding="utf-8")
+        for meeting in ("ES2002a", "ES2002d"):
+            for camera in range(1, 5):
+                video = folder / "video" / meeting / f"{meeting}.Closeup{camera}.avi"
+                video.parent.mkdir(parents=True, exist_ok=True)
+                video.write_bytes(b"video")
+            for letter in "ABCD":
+                (annot / "words" / f"{meeting}.{letter}.words.xml").write_text(
+                    '<root><w starttime="1.0" endtime="1.4">hello</w>'
+                    '<w starttime="1.4" endtime="1.9">there</w></root>', encoding="utf-8")
+                (annot / "segments" / f"{meeting}.{letter}.segments.xml").write_text(
+                    '<root><segment transcriber_start="1.0" transcriber_end="1.9"/></root>',
+                    encoding="utf-8")
+        return annot
+
+    def test_parse_camera_map_uses_meeting_specific_assignments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            annot = self.fixture_tree(Path(tmp))
+            mapping = ia.parse_camera_map(annot / "corpusResources" / "meetings.xml")
+        self.assertEqual(mapping["ES2002a"]["B"], 4)
+        self.assertEqual(mapping["ES2002a"]["C"], 2)
+        self.assertEqual(mapping["ES2002d"]["A"], 3)
+        self.assertEqual(mapping["ES2002d"]["C"], 1)
+
+    def test_build_manifest_points_each_speaker_at_the_metadata_camera(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.fixture_tree(folder)
+            rows = ia.build_manifest(folder, ["ES2002a", "ES2002d"])
+        by_speaker = {row["speaker_id"]: row["video_path"] for row in rows}
+        self.assertIn("ES2002a.Closeup4.avi", by_speaker["ES2002a_B"])
+        self.assertIn("ES2002a.Closeup2.avi", by_speaker["ES2002a_C"])
+        self.assertIn("ES2002d.Closeup3.avi", by_speaker["ES2002d_A"])
+        self.assertIn("ES2002d.Closeup1.avi", by_speaker["ES2002d_C"])
+        self.assertTrue(all(row["transcript"] == "hello there" for row in rows))
+
+    def test_parse_movements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.xml"
+            path.write_text('<root><movement starttime="2" endtime="5" type="off_camera"/>'
+                            '<movement starttime="5" endtime="8" type="sit"/></root>', encoding="utf-8")
+            rows = ia.parse_movements(path)
+        self.assertEqual([(r["start"], r["end"], r["type"]) for r in rows], [(2.0, 5.0, "off_camera"), (5.0, 8.0, "sit")])
 
 
 class SslPrepare(unittest.TestCase):
