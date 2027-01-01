@@ -131,38 +131,38 @@ Next:
 - Keep wave 8 to its 500-video budget, then wave 9 from the remaining ~2,800 unused ids in `ranked-rest3`.
 - At 100 h: first Apache talking-head batch (weight card MIT/Apache), mix <= 8:1 synth:real.
 
-## State as of 2027-01-01 20:50 CET
+## State as of 2027-01-01 20:55 CET
 
 Steps 1-5 are done. Step 6 (unlabeled harvest) is running on four local seats, one remote seat group and the archive.org lane.
 
-Totals (`hours-en.json`, as of 19:47Z):
+Totals (`hours-en.json`, as of 19:53Z):
 
 | Band | Hours |
 | --- | --- |
-| Pool | 96.59 |
-| Unlabeled SSL, unique | 68.90 |
-| Open-vocab labeled (v4) | 1.53 |
+| Pool | 97.61 |
+| Unlabeled SSL, unique | 69.89 |
+| Open-vocab labeled (v4 1.53 + archive.gov 0.03) | 1.56 |
 | Bootstrap labeled (GRID 24.04 + AMI 1.76) | 25.81 |
 | PeerTube SSL staging | 0.35 |
 | Synth | 0 |
 
-Milestones: 50 h reached, 100 h is 3.4 h away. 1,278 pool videos touched, 1,180 done, 98 failed; fetch failures are rare, so the lane is not under a bot check.
+Milestones: 50 h reached, 100 h is 2.4 h away at the current crop rate. 1,280 pool videos touched, fetch failures are rare, so the lane is not under a bot check.
 
 Done this session:
 
-- Captions are on the SSL rows. All 928 pool videos carry a corpus transcript, and `ssl_captions.py attach` copied `caption_kind` and `caption_sha256` onto every pool manifest row under the pool lock. The fetch contract's "caption_kind + caption hash if any" now holds for the unlabeled pool.
-- New `tools/vsr_data/ssl_captions.py`: a caption lane for the pool. `fetch` pulls the English track subs-only into its own sidecar (`captions-youtube.jsonl`) and stops the lane on a bot check instead of retrying into a block. `attach` copies caption metadata onto the pool rows.
-- `hours_en.py` counts the PeerTube staging pools, which were on disk but not in the totals.
+- Captions are on the SSL rows. All 931 pool videos carry a corpus transcript, and `ssl_captions.py attach` copied `caption_kind` and `caption_sha256` onto every pool manifest row under the pool lock. The fetch contract's "caption_kind + caption hash if any" now holds for the unlabeled pool, and the 200 h pseudo-label stage has text for every row.
+- New `tools/vsr_data/ssl_captions.py`. `corpus` rebuilds the corpus-transcript sidecar from the candidate files (the transcript is already there, so it costs the mining lane no request). `fetch` pulls the English track subs-only into its own sidecar (`captions-youtube.jsonl`) and stops the lane on a bot check instead of retrying into a block. `attach` copies caption metadata onto the pool rows.
+- `hours_en.py` counts the PeerTube staging pools and the archive.org gov crops, which were on disk but not in the totals.
 - `hours_en.py` no longer dies on the half-written last line of a live pool manifest, reuses an unchanged audio digest instead of re-hashing every FLAC, and reports `captioned_videos` and `captioned_hours`.
 
 Running:
 
 - Wave 8 (`vsr-en-ssl-w8`) and wave 9 (`vsr-en-ssl-w9`), two coordinate seats each, AV1 (SVT) + FLAC crops, drop ledger on. The seats re-run `hours_en.py` and report to `bot:marc` when they finish.
 - Wave 10 on kinosmac-pro (`vsr-en-ssl-w10-pro`, VPN exit) with a large candidate file.
-- The archive.org lane (`vsr-ia-realmedia`) is fetching three public-domain `gov.house.*` hearings with their transcripts. One item is done (4 clips), one is downloading, one is pending. The crops are not in the pool yet, so `archive-gov` is still 0 h.
+- The archive.org lane (`vsr-ia-realmedia`) is fetching three public-domain `gov.house.*` hearings with their transcripts. The fetch was started outside the queue, so a coordinate job (1325) waits for it and then runs the crop wave on the same work dir.
 
 Next:
 
 - The 100 h gate: first Apache talking-head batch (weight card MIT/Apache), mix <= 8:1 synth:real.
-- Crop and count the archive.org clips so `archive-gov` stops being 0 h.
-- Two Orca sessions on this machine are running the same "continue the English hours pipeline" prompt. Only one should own the pool writes at a time; the caption sidecars are shared, so a second session attaching captions can rewrite the pool manifest under the same lock.
+- The gov.* hearings are wide shots and the face gate drops most sections, so archive.org adds hours slowly. The ladder moves on the YouTube-Commons SSL waves.
+- Two Orca sessions on this machine are running the same "continue the English hours pipeline" prompt, in the same worktree. Only one should own the pool writes at a time.
