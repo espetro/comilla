@@ -77,7 +77,7 @@ def overlap_seconds(spans: list[tuple[float, float]], others: list[tuple[float, 
     return sum(max(0.0, min(b, d) - max(a, c)) for a, b in spans for c, d in merged)
 
 
-def fingerprint_pool(pool: Path) -> tuple[list[dict], float, set[str], dict[str, list[tuple[float, float]]]]:
+def fingerprint_pool(pool: Path) -> tuple[list[dict], float, set[str], dict[str, list[tuple[float, float]]], float, set[str]]:
     previous = {r.get("clip_id"): r for r in jsonl(pool / "fingerprint.jsonl") if r.get("clip_id")}
     rows = []
     videos: set[str] = set()
