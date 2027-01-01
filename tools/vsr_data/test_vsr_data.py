@@ -15,6 +15,7 @@ import concurrent.futures
 import errno
 import importlib.util
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ import sentencepiece
 sys.path.insert(0, str(Path(__file__).parent))
 import asr_validate as av
 import archive_fetch as af
+import ami_faces as amif
 import archive_wave as aw
 import backfill_audio as ba
 import bulk_wave as bw
@@ -157,6 +159,46 @@ class Geometry(unittest.TestCase):
             cv.resample(crops[:10] + crops[30:])
 
 
+class FaceMeasurementGeometry(unittest.TestCase):
+    def measurement(self, x: float, size: float, yaw: float | None = 0.0) -> cv.FaceMeasurement:
+        anchors = np.array([[x - size / 2, 100.0], [x + size / 2, 100.0], [x, 180.0]])
+        return cv.FaceMeasurement(anchors=anchors, center=np.array([x, 140.0]), size=size,
+                                  eye_distance=size, yaw=yaw, pitch=0.0, roll=0.0, valid=True)
+
+    def test_rotation_pose_extracts_yaw_pitch_roll(self):
+        angle = math.radians(20)
+        yaw_matrix = np.array([[math.cos(angle), 0, math.sin(angle), 0], [0, 1, 0, 0],
+                               [-math.sin(angle), 0, math.cos(angle), 0], [0, 0, 0, 1]])
+        yaw, pitch, roll = cv.rotation_pose(yaw_matrix)
+        self.assertAlmostEqual(yaw, 20, places=5)
+        self.assertAlmostEqual(pitch, 0, places=5)
+        self.assertAlmostEqual(roll, 0, places=5)
+
+    def test_target_selector_tracks_by_proximity_instead_of_face_count(self):
+        selector = cv.TargetSelector()
+        target = self.measurement(100, 80)
+        background = self.measurement(400, 30)
+        self.assertIs(selector.select([target, background], 0.0), target)
+        moved = self.measurement(112, 80)
+        self.assertIs(selector.select([background, moved], 0.04), moved)
+        self.assertIsNone(selector.select([background], 0.08))
+        self.assertIs(selector.select([background], 1.2), background)
+        self.assertEqual(selector.switches, 1)
+
+    def test_mirrored_measurement_flips_image_x_eye_order_and_yaw(self):
+        original = self.measurement(100, 80, yaw=-15)
+        mirrored = cv.mirrored_measurement(original, 640)
+        self.assertLess(mirrored.anchors[0, 0], mirrored.anchors[1, 0])
+        self.assertAlmostEqual(mirrored.yaw, 15)
+        self.assertAlmostEqual(mirrored.center[0], 639 - original.center[0])
+
+    def test_pose_gate_only_rejects_when_configured(self):
+        measurement = self.measurement(100, 80, yaw=30)
+        self.assertTrue(cv.pose_acceptable(measurement, cv.FacePolicy()))
+        self.assertFalse(cv.pose_acceptable(measurement, cv.FacePolicy(max_yaw=20)))
+        self.assertTrue(cv.pose_acceptable(measurement, cv.FacePolicy(max_yaw=40)))
+
+
 class Converter(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -208,6 +250,26 @@ class Converter(unittest.TestCase):
         rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
         self.assertEqual(rows[0]["audio"], "none")  # face.mp4 has no audio stream
         self.assertFalse((out / "fixture/fixture_video/good.wav").exists())
+
+    def test_frames_falls_back_to_ffmpeg_when_opencv_cannot_open(self):
+        class DeadCapture:
+            def isOpened(self):
+                return False
+
+            def get(self, _prop):
+                return 0.0
+
+            def read(self):
+                return False, None
+
+            def release(self):
+                pass
+
+        with unittest.mock.patch("cv2.VideoCapture", return_value=DeadCapture()):
+            decoded = list(cv.frames(self.folder / "face.mp4"))
+        self.assertEqual(len(decoded), 30)
+        self.assertEqual(decoded[0][1].shape, (480, 640, 3))
+        self.assertAlmostEqual(decoded[1][0] - decoded[0][0], 1 / 30, places=3)
 
     def test_audio_track_is_kept_as_same_stem_wav(self):
         manifest = self.manifest("audio.jsonl", {"clip_id": "talk", "video_path": "face_audio.mp4"})
@@ -331,6 +393,54 @@ class AmiIngest(unittest.TestCase):
                             '<movement starttime="5" endtime="8" type="sit"/></root>', encoding="utf-8")
             rows = ia.parse_movements(path)
         self.assertEqual([(r["start"], r["end"], r["type"]) for r in rows], [(2.0, 5.0, "off_camera"), (5.0, 8.0, "sit")])
+
+
+class AmiFaceResegmentation(unittest.TestCase):
+    def test_close_holes_only_bridges_short_internal_dropouts(self):
+        times = np.arange(20, dtype=np.float32) * 0.04
+        valid = np.ones(20, dtype=bool)
+        valid[3:7] = False  # 0.16 s between surrounding valid frames
+        valid[12:19] = False  # long hole at the end
+        closed = amif.close_holes(times, valid)
+        self.assertTrue(closed[3:7].all())
+        self.assertFalse(closed[12:19].any())
+
+    def test_pose_gate_uses_hard_movement_exclusions_and_stricter_notes(self):
+        times = np.arange(4, dtype=np.float32)
+        trace = {
+            "time": times,
+            "target_valid": np.ones(4, dtype=bool),
+            "yaw": np.array([10.0, 30.0, 10.0, 30.0], dtype=np.float32),
+            "pitch": np.zeros(4, dtype=np.float32),
+            "eye_distance": np.full(4, 20.0, dtype=np.float32),
+        }
+        movements = [
+            {"start": 0.0, "end": 1.0, "type": "sit"},
+            {"start": 1.0, "end": 2.0, "type": "take_notes"},
+            {"start": 2.0, "end": 4.0, "type": "off_camera"},
+        ]
+        valid = amif.pose_gate(trace, movements, max_yaw=40, max_pitch=35, min_eye_px=12)
+        self.assertEqual(valid.tolist(), [True, False, False, False])
+        self.assertFalse(valid[2])  # off_camera wins even when the detector sees a face
+
+    def test_scan_and_resegment_one_generated_closeup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            annot = AmiIngest().fixture_tree(folder)
+            video = folder / "video" / "ES2002a" / "ES2002a.Closeup1.avi"
+            video.unlink()
+            encode(video, [drawn_face(i % 3, 5 + i % 4) for i in range(50)], 25)
+            unit = {"meeting": "ES2002a", "speaker": "A", "camera": 1, "video": video}
+            landmarks = cv.Landmarks(cv.model_path(Path.home() / ".cache" / "comilla"))
+            result = amif.scan_unit(unit, folder, landmarks)
+            self.assertEqual(result["status"], "scanned", result)
+            rows, stats = amif.resegment(folder, ["ES2002a"], min_eye_px=12, min_clip_s=0.8)
+            self.assertTrue(rows, stats)
+            row = next(row for row in rows if row["speaker_id"] == "ES2002a_A")
+            self.assertEqual(row["transcript"], "hello there")
+            self.assertEqual(row["section"], [1.0, 1.9])
+            self.assertIn("ES2002a.Closeup1.avi", row["video_path"])
+            self.assertIn("trace_yaw_median", row)
 
 
 class SslPrepare(unittest.TestCase):

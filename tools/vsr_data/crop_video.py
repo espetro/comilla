@@ -17,12 +17,14 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import unicodedata
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -51,6 +53,40 @@ LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0
 
 FIELDS = ("video_path", "transcript", "language", "speaker_id", "license", "provenance_id", "split")
 SPLITS = ("train", "val", "test")
+
+
+@dataclass
+class FaceMeasurement:
+    """One detector result, whether or not it is usable as a crop anchor."""
+
+    anchors: np.ndarray | None
+    center: np.ndarray
+    size: float
+    eye_distance: float
+    yaw: float | None
+    pitch: float | None
+    roll: float | None
+    valid: bool
+
+
+@dataclass(frozen=True)
+class FacePolicy:
+    """Opt-in face selection and pose gates. Defaults preserve the old exact-one-face gate."""
+
+    target: str = "exactly-one"  # exactly-one | track-largest
+    max_yaw: float | None = None
+    max_pitch: float | None = None
+    min_eye_distance: float = 0.0
+    canonical_yaw: bool = False
+    yaw_deadband: float = 8.0
+
+
+@dataclass
+class CropResult:
+    crops: np.ndarray
+    coverage: float
+    start: float
+    stats: dict
 
 
 class Skip(Exception):
@@ -263,64 +299,328 @@ def model_path(cache: Path) -> Path:
     return path
 
 
+def ordered_anchors(points: np.ndarray, width: int, height: int) -> np.ndarray | None:
+    """[image-left eye, image-right eye, mouth] in pixels, or None when geometry is unusable."""
+    left, right, mouth = (points[i].mean(axis=0) for i in (EYE_A, EYE_B, LIPS))
+    eyes, down = right - left, mouth - left
+    if eyes[0] * down[1] - eyes[1] * down[0] < 0:  # the mouth lies below the eye line
+        left, right = right, left
+    eye_distance = float(np.linalg.norm(right - left))
+    if not (0 <= mouth[0] <= width and 0 <= mouth[1] <= height) or eye_distance < 1:
+        return None
+    return np.stack([left, right, mouth])
+
+
+def rotation_pose(matrix: np.ndarray) -> tuple[float, float, float] | None:
+    """Yaw, pitch and roll in degrees from MediaPipe's 4x4 face transform.
+
+    The sign convention is calibrated so horizontally mirroring the image flips
+    the yaw sign. MediaPipe's matrix is a camera-space pose estimate, not an
+    anatomical truth; treat the angles as a relative quality measure.
+    """
+    r = np.asarray(matrix, dtype=float)
+    if r.shape != (4, 4) or not np.isfinite(r[:3, :3]).all():
+        return None
+    yaw_scale = math.hypot(r[0, 0], r[1, 0])
+    if yaw_scale == 0:
+        return None
+    yaw = math.degrees(math.atan2(-r[2, 0], yaw_scale))
+    pitch = math.degrees(math.atan2(r[2, 1], r[2, 2]))
+    roll = math.degrees(math.atan2(r[1, 0], r[0, 0]))
+    return yaw, pitch, roll
+
+
 class Landmarks:
-    def __init__(self, model: Path):
+    def __init__(self, model: Path, num_faces: int = 2):
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
 
         self.mp = mp
         self.detector = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=str(model)), num_faces=2))
+            base_options=BaseOptions(model_asset_path=str(model)), num_faces=num_faces,
+            output_facial_transformation_matrixes=True))
+
+    def measure(self, rgb: np.ndarray) -> list[FaceMeasurement]:
+        """All detected faces with anchors, size and pose, without an exact-one-face policy."""
+        result = self.detector.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
+        height, width = rgb.shape[:2]
+        matrices = list(getattr(result, "facial_transformation_matrixes", []) or [])
+        out = []
+        for index, mesh in enumerate(result.face_landmarks):
+            points = np.array([[p.x * width, p.y * height] for p in mesh])
+            low = points.min(axis=0)
+            high = points.max(axis=0)
+            anchors = ordered_anchors(points, width, height)
+            eye_distance = float(np.linalg.norm(anchors[1] - anchors[0])) if anchors is not None else 0.0
+            pose = rotation_pose(np.asarray(matrices[index])) if index < len(matrices) else None
+            yaw, pitch, roll = pose if pose else (None, None, None)
+            out.append(FaceMeasurement(
+                anchors=anchors,
+                center=(low + high) / 2,
+                size=float(np.linalg.norm(high - low)),
+                eye_distance=eye_distance,
+                yaw=yaw,
+                pitch=pitch,
+                roll=roll,
+                valid=anchors is not None,
+            ))
+        return out
 
     def __call__(self, rgb: np.ndarray) -> np.ndarray | None:
-        """[image-left eye, image-right eye, mouth] in pixels, or None unless exactly one face."""
-        result = self.detector.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
-        if len(result.face_landmarks) != 1:
+        """Legacy gate: anchors only when exactly one valid face is detected."""
+        found = self.measure(rgb)
+        if len(found) != 1 or not found[0].valid:
             return None
-        height, width = rgb.shape[:2]
-        points = np.array([[p.x * width, p.y * height] for p in result.face_landmarks[0]])
-        left, right, mouth = (points[i].mean(axis=0) for i in (EYE_A, EYE_B, LIPS))
-        eyes, down = right - left, mouth - left
-        if eyes[0] * down[1] - eyes[1] * down[0] < 0:  # the mouth lies below the eye line
-            left, right = right, left
-        if not (0 <= mouth[0] <= width and 0 <= mouth[1] <= height) or np.linalg.norm(right - left) < 1:
+        return found[0].anchors
+
+
+def detect_measurements(landmarks, rgb: np.ndarray) -> list[FaceMeasurement]:
+    """Use the measurement API when present, with a callable anchor-only compatibility path."""
+    measure = getattr(landmarks, "measure", None)
+    if callable(measure):
+        return measure(rgb)
+    anchors = landmarks(rgb)
+    if anchors is None:
+        return []
+    eye_distance = float(np.linalg.norm(anchors[1] - anchors[0]))
+    return [FaceMeasurement(
+        anchors=anchors,
+        center=anchors.mean(axis=0),
+        size=eye_distance * 2,
+        eye_distance=eye_distance,
+        yaw=None,
+        pitch=None,
+        roll=None,
+        valid=True,
+    )]
+
+
+class TargetSelector:
+    """Largest-face acquisition plus proximity/size tracking for fixed closeup cameras."""
+
+    def __init__(self, reacquire_after: float = 1.0):
+        self.previous_center: np.ndarray | None = None
+        self.previous_size = 0.0
+        self.previous_time: float | None = None
+        self.reacquire_after = reacquire_after
+        self.switches = 0
+
+    def select(self, measurements: list[FaceMeasurement], time: float) -> FaceMeasurement | None:
+        valid = [m for m in measurements if m.valid]
+        if not valid:
             return None
-        return np.stack([left, right, mouth])
+        expired = (self.previous_center is None or self.previous_time is None or
+                   time - self.previous_time > self.reacquire_after)
+        if expired:
+            chosen = max(valid, key=lambda m: m.size)
+            if self.previous_center is not None:
+                self.switches += 1
+        else:
+            assert self.previous_center is not None
+            scored = []
+            for measurement in valid:
+                distance = float(np.linalg.norm(measurement.center - self.previous_center))
+                scale = max(measurement.size, self.previous_size, 1.0)
+                size_ratio = min(measurement.size, self.previous_size) / scale
+                if distance / scale < 0.8 and size_ratio > 0.45:
+                    scored.append((distance / scale + (1 - size_ratio), measurement))
+            if not scored:
+                return None
+            chosen = min(scored, key=lambda pair: pair[0])[1]
+        self.previous_center = chosen.center.copy()
+        self.previous_size = chosen.size
+        self.previous_time = time
+        return chosen
+
+
+def pose_acceptable(measurement: FaceMeasurement, policy: FacePolicy) -> bool:
+    if not measurement.valid or measurement.eye_distance < policy.min_eye_distance:
+        return False
+    if policy.max_yaw is not None and (measurement.yaw is None or abs(measurement.yaw) > policy.max_yaw):
+        return False
+    if policy.max_pitch is not None and (measurement.pitch is None or abs(measurement.pitch) > policy.max_pitch):
+        return False
+    return True
+
+
+def mirrored_measurement(measurement: FaceMeasurement, width: int) -> FaceMeasurement:
+    """The same detection after a horizontal image flip, including eye order and pose sign."""
+    anchors = None
+    if measurement.anchors is not None:
+        anchors = measurement.anchors.copy()
+        anchors[:, 0] = width - 1 - anchors[:, 0]
+        anchors[[0, 1]] = anchors[[1, 0]]
+    center = measurement.center.copy()
+    center[0] = width - 1 - center[0]
+    return FaceMeasurement(
+        anchors=anchors,
+        center=center,
+        size=measurement.size,
+        eye_distance=measurement.eye_distance,
+        yaw=-measurement.yaw if measurement.yaw is not None else None,
+        pitch=measurement.pitch,
+        roll=-measurement.roll if measurement.roll is not None else None,
+        valid=measurement.valid,
+    )
+
+
+def probe_video(path: Path) -> tuple[int, int, float] | None:
+    """width, height and average fps from ffprobe, or None when unreadable."""
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height,avg_frame_rate", "-of", "json", str(path)],
+        capture_output=True, text=True)
+    if probe.returncode:
+        return None
+    try:
+        stream = json.loads(probe.stdout)["streams"][0]
+        width, height = int(stream["width"]), int(stream["height"])
+        numerator, denominator = (float(part) for part in str(stream["avg_frame_rate"]).split("/", 1))
+        fps = numerator / denominator if denominator else 0.0
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    return (width, height, fps) if width > 0 and height > 0 and 1 <= fps <= 240 else None
+
+
+def frames_ffmpeg(path: Path):
+    """Fallback decoder for containers OpenCV cannot read, including some AVI/AV1 files."""
+    info = probe_video(path)
+    if info is None:
+        raise Skip("cannot open video or read its frame rate")
+    width, height, fps = info
+    command = ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert process.stdout is not None
+    size = width * height * 3
+    index = 0
+
+    def exact(count: int) -> bytes:
+        chunks, remaining = [], count
+        while remaining:
+            chunk = process.stdout.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    try:
+        while True:
+            payload = exact(size)
+            if not payload:
+                break
+            if len(payload) != size:
+                process.kill()
+                raise Skip("truncated video frame while decoding")
+            frame = np.frombuffer(payload, dtype=np.uint8).reshape(height, width, 3)
+            yield index / fps, frame
+            index += 1
+    finally:
+        if process.poll() is None:
+            process.kill()
+        stderr = process.communicate()[1].decode(errors="replace").strip()
+    if index == 0:
+        raise Skip(f"cannot decode video frames{': ' + stderr if stderr else ''}")
 
 
 def frames(path: Path):
-    """Yields (seconds, BGR frame)."""
+    """Yields (seconds, BGR frame). OpenCV first, ffmpeg rawvideo as a container fallback."""
     import cv2
 
     capture = cv2.VideoCapture(str(path))
     fps = capture.get(cv2.CAP_PROP_FPS)
-    if not capture.isOpened() or not 1 <= fps <= 240:
-        raise Skip("cannot open video or read its frame rate")
-    previous, index = -1.0, 0
+    opened = capture.isOpened() and 1 <= fps <= 240
+    previous, index, yielded = -1.0, 0, False
     try:
-        while True:
+        while opened:
             ok, frame = capture.read()
             if not ok:
-                return
+                break
             time = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000
             if time <= previous:  # some containers report no timestamps
                 time = previous + 1 / fps if index else 0.0
             yield time, frame
+            yielded = True
             previous, index = time, index + 1
     finally:
         capture.release()
+    if yielded:
+        return
+    yield from frames_ffmpeg(path)
 
 
-def crop_clip(path: Path, landmarks, min_coverage: float, max_frames: int) -> tuple[np.ndarray, float, float]:
-    """Returns (96x96 crops at 25 fps, face coverage, seconds of the first crop's frame)."""
+def median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def rounded(value: float | None, digits: int = 2) -> float | None:
+    return round(value, digits) if value is not None else None
+
+
+def percentile(values: list[float], fraction: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, math.ceil(fraction * len(ordered)) - 1))
+    return ordered[index]
+
+
+def crop_clip_measure(path: Path, landmarks, min_coverage: float, max_frames: int,
+                      policy: FacePolicy | None = None) -> CropResult:
+    """Crop one clip and retain pose/target measurements in the result metadata."""
     import cv2
 
+    policy = policy or FacePolicy()
+    if policy.target not in ("exactly-one", "track-largest"):
+        raise ValueError(f"unknown face target policy {policy.target!r}")
     if not path.is_file():
         raise Skip("video not found")
     tracker, crops, total = Tracker(), [], 0
+    selector = TargetSelector() if policy.target == "track-largest" else None
+    mirrored = 0
+    mirror_state = False
+    yaw_values: list[float] = []
+    pitch_values: list[float] = []
+    roll_values: list[float] = []
+    abs_yaw_values: list[float] = []
+    eye_values: list[float] = []
+    pose_frames = 0
     for time, bgr in frames(path):
         total += 1
-        anchors = tracker.smooth(time, landmarks(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
+        height, width = bgr.shape[:2]
+        found = detect_measurements(landmarks, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        if policy.target == "exactly-one":
+            measurement = found[0] if len(found) == 1 else None
+        else:
+            assert selector is not None
+            measurement = selector.select(found, time)
+        acceptable = measurement is not None and pose_acceptable(measurement, policy)
+        if measurement is not None and measurement.valid:
+            if measurement.yaw is not None:
+                pose_frames += 1
+                yaw_values.append(measurement.yaw)
+                abs_yaw_values.append(abs(measurement.yaw))
+            if measurement.pitch is not None:
+                pitch_values.append(measurement.pitch)
+            if measurement.roll is not None:
+                roll_values.append(measurement.roll)
+            eye_values.append(measurement.eye_distance)
+        if acceptable and policy.canonical_yaw and measurement is not None and measurement.yaw is not None:
+            if measurement.yaw < -policy.yaw_deadband:
+                mirror_state = True
+            elif measurement.yaw > policy.yaw_deadband:
+                mirror_state = False
+            if mirror_state:
+                bgr = cv2.flip(bgr, 1)
+                measurement = mirrored_measurement(measurement, width)
+                mirrored += 1
+        anchors = tracker.smooth(time, measurement.anchors if acceptable and measurement else None)
         if anchors is not None:
             crops.append((time, cut(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), anchors)))
         if total > max_frames * 10:  # bounds memory for a mistakenly long input
@@ -331,7 +631,26 @@ def crop_clip(path: Path, landmarks, min_coverage: float, max_frames: int) -> tu
     out = resample(crops)
     if len(out) > max_frames:
         raise Skip(f"{len(out)} frames at 25 fps, more than {max_frames}; split the clip")
-    return np.stack(out), coverage, crops[0][0]
+    stats = {
+        "pose_frames": pose_frames,
+        "pose_coverage": round(pose_frames / total, 4) if total else 0.0,
+        "yaw_median": rounded(median(yaw_values)),
+        "yaw_p90_abs": rounded(percentile(abs_yaw_values, 0.9)),
+        "pitch_median": rounded(median(pitch_values)),
+        "roll_median": rounded(median(roll_values)),
+        "eye_distance_median": rounded(median(eye_values)),
+        "mirrored_frames": mirrored,
+        "mirror_fraction": round(mirrored / total, 4) if total else 0.0,
+        "target_switches": selector.switches if selector is not None else 0,
+        "normalization": "canonical-yaw-v1" if policy.canonical_yaw else "similarity-v1",
+    }
+    return CropResult(np.stack(out), coverage, crops[0][0], stats)
+
+
+def crop_clip(path: Path, landmarks, min_coverage: float, max_frames: int) -> tuple[np.ndarray, float, float]:
+    """Returns (96x96 crops at 25 fps, face coverage, seconds of the first crop's frame)."""
+    result = crop_clip_measure(path, landmarks, min_coverage, max_frames)
+    return result.crops, result.coverage, result.start
 
 
 def first_face_time(path: Path, landmarks) -> float:
@@ -458,6 +777,7 @@ class Tokenizer:
 
 def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: Path = REGISTER,
             min_coverage: float = 0.9, max_frames: int = 600,
+            face_policy: FacePolicy | None = None,
             shard: tuple[int, int] = (0, 1)) -> tuple[int, int]:
     """Returns (total accepted clips, skips in this run).
 
@@ -491,7 +811,8 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
             if not text:
                 raise Skip("transcript has no words")
             source = manifest.parent / row["video_path"]  # absolute paths stay absolute
-            crops, coverage, start = crop_clip(source, landmarks, min_coverage, max_frames)
+            result = crop_clip_measure(source, landmarks, min_coverage, max_frames, face_policy)
+            crops, coverage, start = result.crops, result.coverage, result.start
         except Skip as reason:
             skip = {"clip_id": row["clip_id"], "video_path": row["video_path"], "reason": str(reason)}
             skipped.append(skip)
@@ -512,7 +833,8 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
         if tokenizer:
             labels.setdefault(row["split"], []).append(f"{dataset},{relative},{len(crops)},{tokenizer(text)}")
         accepted = {**row, "crop_path": f"{dataset}/{relative}", "text": text,
-                    "frames": len(crops), "face_coverage": round(coverage, 4), "audio": audio}
+                    "frames": len(crops), "face_coverage": round(coverage, 4), "audio": audio,
+                    **result.stats}
         done.append(accepted)
         seen[key] = accepted
         # A timeout loses at most the current clip. Shards append; they do not rewrite.
@@ -547,6 +869,16 @@ def main() -> int:
     parser.add_argument("--spm-model", type=Path, help="SentencePiece model; with --units writes labels/*.csv")
     parser.add_argument("--units", type=Path, help="units file, one '<piece> <id>' per line")
     parser.add_argument("--min-coverage", type=float, default=0.9, help="share of frames with one face")
+    parser.add_argument("--target-face", choices=("exactly-one", "track-largest"), default="exactly-one",
+                        help="face identity policy; track-largest is for fixed closeup cameras")
+    parser.add_argument("--max-yaw", type=float, help="reject frames beyond this absolute yaw in degrees")
+    parser.add_argument("--max-pitch", type=float, help="reject frames beyond this absolute pitch in degrees")
+    parser.add_argument("--min-eye-distance", type=float, default=0.0,
+                        help="reject faces smaller than this inter-eye pixel distance")
+    parser.add_argument("--canonical-yaw", action="store_true",
+                        help="mirror negative-yaw frames into one canonical orientation with hysteresis")
+    parser.add_argument("--yaw-deadband", type=float, default=8.0,
+                        help="degrees around zero where canonical-yaw keeps the previous mirror state")
     parser.add_argument("--max-frames", type=int, default=600, help="longest clip at 25 fps")
     parser.add_argument("--model-cache", type=Path, default=Path.home() / ".cache" / "comilla")
     parser.add_argument("--register", type=Path, default=REGISTER,
@@ -557,10 +889,13 @@ def main() -> int:
     if bool(args.spm_model) != bool(args.units):
         parser.error("--spm-model and --units go together")
     tokenizer = Tokenizer(args.spm_model, args.units) if args.units else None
+    policy = FacePolicy(target=args.target_face, max_yaw=args.max_yaw, max_pitch=args.max_pitch,
+                        min_eye_distance=args.min_eye_distance, canonical_yaw=args.canonical_yaw,
+                        yaw_deadband=args.yaw_deadband)
     done, skipped = convert(args.manifest, args.out, landmarks=Landmarks(model_path(args.model_cache)),
                             tokenizer=tokenizer, register=args.register,
                             min_coverage=args.min_coverage, max_frames=args.max_frames,
-                            shard=args.shard)
+                            face_policy=policy, shard=args.shard)
     print(f"{done} clips written to {args.out}, {skipped} skipped")
     return 0 if done else 1
 
