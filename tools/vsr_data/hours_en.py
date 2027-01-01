@@ -30,11 +30,20 @@ def sha256_file(path: Path) -> str:
 
 
 def jsonl(path: Path):
+    """Yield the JSON rows of a JSONL file, skipping unparsable lines.
+
+    The pool manifest is appended to by live miners, so the last line can be a
+    half-written row. A recount must not die on it.
+    """
     if not path.is_file():
         return
-    for line in path.read_text().splitlines():
-        if line.strip():
+    for line in path.read_text(errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
             yield json.loads(line)
+        except json.JSONDecodeError:
+            continue
 
 
 def dump_jsonl(path: Path, rows: list[dict]) -> None:
@@ -75,6 +84,8 @@ def fingerprint_pool(pool: Path) -> tuple[list[dict], float, set[str], dict[str,
     sections: dict[str, list[tuple[float, float]]] = defaultdict(list)
     seen_hash: set[str] = set()
     unique_frames = 0
+    captioned_frames = 0
+    captioned_videos: set[str] = set()
     for row in jsonl(pool / "pool_manifest.jsonl"):
         crop = pool / str(row.get("video_path") or "")
         wav = next((crop.with_suffix(suffix) for suffix in (".flac", ".wav")
@@ -83,8 +94,18 @@ def fingerprint_pool(pool: Path) -> tuple[list[dict], float, set[str], dict[str,
         reuse = old if old and old.get("sha256_crop") and crop.is_file() else None
         digest = reuse["sha256_crop"] if reuse else (sha256_file(crop) if crop.is_file() else "")
         # Audio encoding may migrate independently of the crop bytes, so do not
-        # reuse an old wav digest for a FLAC sibling.
-        wav_digest = sha256_file(wav) if wav.is_file() else ""
+        # reuse an old wav digest for a FLAC sibling. An unchanged encoding of an
+        # unchanged clip is reused, which keeps a recount from re-hashing every
+        # audio file on the pool while the miners keep writing.
+        audio_kind = "flac" if wav.suffix == ".flac" else ("wav" if wav.suffix == ".wav" else None)
+        if wav.is_file():
+            if (old and old.get("sha256_audio") and old.get("audio") == audio_kind
+                    and old.get("sha256_audio_path") == str(wav)):
+                wav_digest = old["sha256_audio"]
+            else:
+                wav_digest = sha256_file(wav)
+        else:
+            wav_digest = ""
         rec = {
             "clip_id": row.get("clip_id"),
             "video_id": row.get("video_id"),
@@ -92,6 +113,7 @@ def fingerprint_pool(pool: Path) -> tuple[list[dict], float, set[str], dict[str,
             "frames": row.get("frames") or 0,
             "sha256_crop": digest,
             "sha256_audio": wav_digest,
+            "sha256_audio_path": str(wav),
             "source_fingerprint": "unavailable",
             "audio": row.get("audio"),
             "provenance_id": row.get("provenance_id"),
@@ -106,11 +128,19 @@ def fingerprint_pool(pool: Path) -> tuple[list[dict], float, set[str], dict[str,
         if digest and digest not in seen_hash:
             seen_hash.add(digest)
             unique_frames += n
+            if row.get("caption_kind"):
+                captioned_frames += n
+                if row.get("video_id"):
+                    captioned_videos.add(str(row["video_id"]))
         elif not digest:
             unique_frames += n
+            if row.get("caption_kind"):
+                captioned_frames += n
+                if row.get("video_id"):
+                    captioned_videos.add(str(row["video_id"]))
     hours = unique_frames / FPS / 3600
     dump_jsonl(pool / "fingerprint.jsonl", rows)
-    return rows, hours, videos, sections
+    return rows, hours, videos, sections, captioned_frames / FPS / 3600, captioned_videos
 
 
 def crop_batch_hours(manifest: Path) -> tuple[float, int, set[str]]:
@@ -227,11 +257,26 @@ def collect_used_ids(root: Path, extra_videos: set[str]) -> list[dict]:
             vid = str(row.get("video_id") or "")
             if vid:
                 used.setdefault(vid, {"video_id": vid, "status": row.get("status")})
+    # The SSL pool's own report file is the miner's own record of every video it
+    # touched, including ones whose segments the face gate rejected. Without it
+    # those ids stay unclaimed and the next wave re-mines them.
+    for row in jsonl(root / "comilla-ssl-pool" / "videos.jsonl"):
+        vid = str(row.get("video_id") or "")
+        if vid:
+            rec = used.setdefault(vid, {"video_id": vid, "status": row.get("status")})
+            if row.get("status"):
+                rec["status"] = row["status"]
     return sorted(used.values(), key=lambda r: r["video_id"])
 
 
 def merge_drop_ledger(root: Path, bulk: Path = BULK) -> int:
-    """Fold every wave's skipped.jsonl into the append-only drop ledger."""
+    """Fold every wave's skipped.jsonl into the append-only drop ledger.
+
+    A skip row names the dropped item by `video_id` in the miner waves and by
+    `clip_id` in the section-crop waves, so both spellings are read. The id
+    column is `video_id` either way; a `clip_id` row keeps the clip id in
+    `clip_id` so the two kinds never collide on one key.
+    """
     ledger = root / "english-drop-ledger.jsonl"
     known: set[tuple[str, str]] = set()
     for row in jsonl(ledger):
@@ -242,21 +287,26 @@ def merge_drop_ledger(root: Path, bulk: Path = BULK) -> int:
         wave = skipped.parts[-3] if len(skipped.parts) >= 3 else skipped.parent.name
         for row in jsonl(skipped):
             video = str(row.get("video_id") or "")
+            clip = str(row.get("clip_id") or "")
             reason = str(row.get("reason") or "")
-            if not video or not reason:
+            if not reason or not (video or clip):
                 continue
-            if (video, reason) in known:
+            key = (video or clip, reason)
+            if key in known:
                 continue
-            known.add((video, reason))
-            rows.append({
-                "video_id": video,
+            known.add(key)
+            entry = {
+                "video_id": video or clip,
                 "reason": reason,
                 "source_wave": wave,
                 "source_file": str(skipped),
                 "status": row.get("status"),
                 "rejected": row.get("rejected") or {},
                 "segments": row.get("segments"),
-            })
+            }
+            if clip and not video:
+                entry["clip_id"] = clip
+            rows.append(entry)
             added += 1
     if rows:
         ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -264,6 +314,24 @@ def merge_drop_ledger(root: Path, bulk: Path = BULK) -> int:
             for row in rows:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     return added
+
+
+def peertube_pool_hours(bulk: Path) -> tuple[float, int]:
+    """PeerTube SSL crops mined into the per-wave staging pools, not yet merged
+    into the canonical SSL pool. Counted toward Pool so their hours are not lost
+    while the remote-merge lane is pending."""
+    frames = 0
+    clips = 0
+    seen: set[str] = set()
+    for manifest in sorted(bulk.glob("vsr-en-peertube-w*/pool/pool_manifest.jsonl")):
+        for row in jsonl(manifest):
+            cid = str(row.get("clip_id") or "")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            clips += 1
+            frames += int(row.get("frames") or 0)
+    return frames / FPS / 3600, clips
 
 
 def main() -> int:
@@ -280,13 +348,14 @@ def main() -> int:
     pool = root / "comilla-ssl-pool"
     v4 = root / "comilla-vsr-autoavsr-v4" / "dataset-manifest.json"
 
-    _, ssl_hours, ssl_videos, ssl_sections = fingerprint_pool(pool)
+    _, ssl_hours, ssl_videos, ssl_sections, captioned_hours, captioned_videos = fingerprint_pool(pool)
     lab_hours, lab_videos, lab_clips = labeled_hours(v4) if v4.is_file() else (0.0, set(), 0)
     _, labeled_missing = fingerprint_labeled(root, v4, args.labeled_root) if v4.is_file() else ([], 0)
     grid_manifest = root / "comilla-vsr-grid" / "manifest.jsonl"
     ami_manifest = root / "comilla-vsr-ami" / "manifest.jsonl"
     grid_hours, grid_clips, grid_speakers = crop_batch_hours(grid_manifest)
     ami_hours, ami_clips, ami_speakers = crop_batch_hours(ami_manifest)
+    pt_hours, pt_clips = peertube_pool_hours(args.bulk_root)
     if grid_speakers & HOLD_OUT:
         raise SystemExit(f"GRID hold-out speakers leaked into training crops: {sorted(grid_speakers & HOLD_OUT)}")
     overlap = ssl_videos & lab_videos
@@ -299,7 +368,7 @@ def main() -> int:
         shared_seconds += overlap_seconds(ssl_sections.get(video, []), lab_sections.get(video, []))
     shared_hours = shared_seconds / 3600
     ssl_only = max(0.0, ssl_hours - shared_hours)
-    pool_hours = round(ssl_only + lab_hours + bootstrap, 4)
+    pool_hours = round(ssl_only + lab_hours + bootstrap + pt_hours, 4)
     used = collect_used_ids(root, ssl_videos | lab_videos)
     dump_jsonl(root / "english-used-ids.jsonl", used)
     ledger_added = merge_drop_ledger(root, args.bulk_root)
@@ -322,6 +391,9 @@ def main() -> int:
         "labeled_fingerprint_missing": labeled_missing,
         "grid_clips": grid_clips,
         "ami_clips": ami_clips,
+        "peertube_clips": pt_clips,
+        "captioned_videos": len(captioned_videos),
+        "captioned_hours": round(captioned_hours, 4),
         "eval_holdout_speakers": sorted(HOLD_OUT),
         "milestones": milestones,
         "by_source": {
@@ -330,11 +402,11 @@ def main() -> int:
             "grid": round(grid_hours, 4),
             "ami": round(ami_hours, 4),
             "archive-gov": 0.0,
-            "peertube": 0.0,
+            "peertube": round(pt_hours, 4),
             "synth": 0.0,
         },
         "drop_ledger_rows_added": ledger_added,
-        "note": "pool_hours is ssl(unique, shared labeled spans removed)+v4+GRID+AMI",
+        "note": "pool_hours is ssl(unique, shared labeled spans removed)+v4+GRID+AMI+peertube-staging",
     }
     dump_json(root / "hours-en.json", summary)
     print(json.dumps(summary, indent=2))
