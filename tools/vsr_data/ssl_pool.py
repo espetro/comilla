@@ -148,13 +148,6 @@ def probe_video(path: Path, landmarks, interval: float = PROBE_S,
     return probes
 
 
-def cut_segment(source: Path, target: Path, start: float, end: float) -> None:
-    """Near-lossless temporary section with PCM audio, so the labeled chain can read it."""
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-i", str(source),
-                    "-t", f"{end - start:.3f}", "-c:v", "libx264", "-preset", "veryfast",
-                    "-crf", "12", "-c:a", "pcm_s16le", str(target)], check=True)
-
-
 def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: float = 0.9,
                work: Path | None = None) -> tuple[list[dict], dict]:
     """Segments one full video into the pool. Returns (manifest rows, report)."""
@@ -163,42 +156,37 @@ def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: 
     spans = segments(probe_video(source, landmarks))
     rows, kept, rejected = [], [], {}
     pool.mkdir(parents=True, exist_ok=True)
-    scratch = work or pool
-    scratch.mkdir(parents=True, exist_ok=True)
-    temp = scratch / f".segment-{row['video_id']}.mkv"
-    try:
-        for index, (start, end) in enumerate(spans, 1):
-            clip_id = f"{row['speaker_id']}-{row['video_id']}-ssl{index:04d}"
-            video = folder / f"{clip_id}.mp4"
-            try:
-                cut_segment(source, temp, start, end)
-                crops, coverage, offset = cv.crop_clip(temp, landmarks, min_coverage, MAX_FRAMES)
-                cv.write_audio(temp, cv.preferred_audio_path(video), offset, len(crops) / 25)
-                cv.write_video(video, crops)
-            except (cv.Skip, subprocess.CalledProcessError, OSError) as reason:
-                video.with_suffix(".flac").unlink(missing_ok=True)
-                video.with_suffix(".wav").unlink(missing_ok=True)
-                key = "face lost" if str(reason).startswith("face lost") else (
-                    "low coverage" if "one face found" in str(reason) else type(reason).__name__)
-                rejected[key] = rejected.get(key, 0) + 1
-                continue
-            first = start + offset
-            kept.append((first, first + len(crops) / 25))
-            rows.append({
-                "clip_id": clip_id,
-                "video_path": video.relative_to(pool).as_posix(),
-                "unlabeled": True,
-                "video_id": row["video_id"],
-                "speaker_id": row["speaker_id"],
-                "license": row["license"],
-                "provenance_id": row["provenance_id"],
-                "section": [round(first, 2), round(first + len(crops) / 25, 2)],
-                "frames": len(crops),
-                "face_coverage": round(coverage, 4),
-                "audio": "flac",
-            })
-    finally:
-        temp.unlink(missing_ok=True)
+    for index, (start, end) in enumerate(spans, 1):
+        clip_id = f"{row['speaker_id']}-{row['video_id']}-ssl{index:04d}"
+        video = folder / f"{clip_id}.mp4"
+        try:
+            result = cv.crop_clip_measure(source, landmarks, min_coverage, MAX_FRAMES,
+                                          section=(start, end))
+            crops, coverage = result.crops, result.coverage
+            cv.write_audio(source, cv.preferred_audio_path(video), result.start, len(crops) / 25)
+            cv.write_video(video, crops)
+        except (cv.Skip, subprocess.CalledProcessError, OSError) as reason:
+            video.with_suffix(".flac").unlink(missing_ok=True)
+            video.with_suffix(".wav").unlink(missing_ok=True)
+            key = "face lost" if str(reason).startswith("face lost") else (
+                "low coverage" if "one face found" in str(reason) else type(reason).__name__)
+            rejected[key] = rejected.get(key, 0) + 1
+            continue
+        first = result.start
+        kept.append((first, first + len(crops) / 25))
+        rows.append({
+            "clip_id": clip_id,
+            "video_path": video.relative_to(pool).as_posix(),
+            "unlabeled": True,
+            "video_id": row["video_id"],
+            "speaker_id": row["speaker_id"],
+            "license": row["license"],
+            "provenance_id": row["provenance_id"],
+            "section": [round(first, 2), round(first + len(crops) / 25, 2)],
+            "frames": len(crops),
+            "face_coverage": round(coverage, 4),
+            "audio": "flac",
+        })
     labeled = [tuple(span) for span in row.get("labeled", [])]
     seconds = sum(r["frames"] for r in rows) / 25
     report = {
