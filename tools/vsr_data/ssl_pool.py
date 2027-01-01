@@ -149,11 +149,14 @@ def probe_video(path: Path, landmarks, interval: float = PROBE_S,
 
 
 def mine_video(row: dict, source: Path, pool: Path, landmarks, *, min_coverage: float = 0.9,
-               work: Path | None = None) -> tuple[list[dict], dict]:
-    """Segments one full video into the pool. Returns (manifest rows, report)."""
+               work: Path | None = None,
+               spans: list[tuple[float, float]] | None = None) -> tuple[list[dict], dict]:
+    """Segments one full video into the pool. Returns (manifest rows, report).
+    `spans` from an earlier probe of the same file skips probing here."""
     dataset = dataset_name(row["provenance_id"])
     folder = pool / dataset / f"{dataset}_ssl_video"
-    spans = segments(probe_video(source, landmarks))
+    if spans is None:
+        spans = segments(probe_video(source, landmarks))
     rows, kept, rejected = [], [], {}
     pool.mkdir(parents=True, exist_ok=True)
     for index, (start, end) in enumerate(spans, 1):
@@ -256,6 +259,21 @@ def record(pool: Path, new: list[dict], report: dict) -> list[dict]:
     return reports
 
 
+def log_drop(work: Path, report: dict, new: list[dict]) -> None:
+    """Appends to work/skipped.jsonl when a video, or some of its segments, gave nothing."""
+    drop = {
+        "video_id": report["video_id"],
+        "status": report.get("status"),
+        "reason": report.get("reason") or (
+            "no_face_segments" if report.get("status") == "done" and not new else
+            "rejected_segments" if report.get("rejected") else None),
+        "rejected": report.get("rejected") or {},
+        "segments": report.get("segments", len(new)),
+    }
+    if drop["reason"]:
+        cv.append_jsonl(work / "skipped.jsonl", drop)
+
+
 def shard(text: str) -> tuple[int, int]:
     index, _, count = text.partition("/")
     if not (index.isdigit() and count.isdigit() and int(index) < int(count)):
@@ -318,17 +336,7 @@ def mine(args: argparse.Namespace) -> int:
                         partial.unlink()
         failures = failures + 1 if source is None else 0
         reports = record(pool, new, report)
-        drop = {
-            "video_id": report["video_id"],
-            "status": report.get("status"),
-            "reason": report.get("reason") or (
-                "no_face_segments" if report.get("status") == "done" and not new else
-                "rejected_segments" if report.get("rejected") else None),
-            "rejected": report.get("rejected") or {},
-            "segments": report.get("segments", len(new)),
-        }
-        if drop["reason"]:
-            cv.append_jsonl(work / "skipped.jsonl", drop)
+        log_drop(work, report, new)
         print(json.dumps(report), file=sys.stderr, flush=True)
         if failures >= 5:
             print("5 downloads failed in a row (rate limit?); stopping", file=sys.stderr)
