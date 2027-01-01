@@ -1,0 +1,33 @@
+# Main Mac (kinosmac). Run from a checkout of this repo: see tools/vsr_data/README.md.
+# pool_root is a scratch pool. To feed the real one, point it at
+# /Volumes/sddhub/agents/comilla-datasets/comilla-ssl-pool (miners share it under a lock).
+
+[device]
+name = "kinosmac"
+require_mounts = ["/Volumes/sddhub"]
+# coordinate jobs do not inherit an interactive shell's PATH.
+path_prepend = ["~/.local/share/mise/shims"]
+
+[paths]
+pool_root = "/Volumes/sddhub/agents/tmp/miner/pool"
+work_root = "/Volumes/sddhub/agents/tmp/miner/work"
+cache_root = "/Volumes/sddhub/agents/cache"
+model_cache = "/Volumes/sddhub/agents/cache/comilla"
+
+[workers]
+acquire = 2  # the yt-fetch cap; do not raise it to chase hours
+segment = 2
+publish = 2
+
+[limits]
+min_free_gib = 8
+max_videos = 500   # 0: no cap
+max_minutes = 720  # 0: no cap
+max_staged = 8     # videos downloaded and not yet published (400 MB each at most)
+idle_exit_s = 900
+
+[queue]
+scheduler = "coordinate"
+acquire_slot = "yt-fetch"
+segment_slot = "cpu-crop"
+publish_slot = "cpu-crop"

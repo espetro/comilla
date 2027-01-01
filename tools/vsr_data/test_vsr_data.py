@@ -15,6 +15,7 @@ import concurrent.futures
 import errno
 import importlib.util
 import json
+import os
 import math
 import shutil
 import subprocess
@@ -46,6 +47,8 @@ import ingest_grid as ig
 import ingest_ami as ia
 import harvest_queue as hq
 import kaggle_export as ke
+import miner
+import miner_config as mc
 import refetch_audio as ra
 import ssl_pool as sp_
 import ssl_wave as sw
@@ -1364,6 +1367,156 @@ class SslWave(unittest.TestCase):
             self.assertIn("coordinate enqueue --slot yt-fetch --lane batch", commands)
             self.assertIn("--max-videos 0", commands)
             self.assertIn("ssl_pool.py mine", commands)
+
+
+MINER_CONFIGS = Path(__file__).resolve().parents[2] / "ops" / "miner"
+
+
+def miner_settings(root: Path, **overrides) -> dict:
+    data = {
+        "device": {"name": "fixture"},
+        "paths": {k: str(root / k) for k in ("pool_root", "work_root", "cache_root", "model_cache")},
+        "workers": {"acquire": 1, "segment": 2, "publish": 1},
+        "limits": {"min_free_gib": 1, "max_videos": 0, "max_minutes": 0, "max_staged": 2,
+                   "idle_exit_s": 0},
+        "queue": {"scheduler": "coordinate", "acquire_slot": "yt-fetch",
+                  "segment_slot": "cpu-crop", "publish_slot": "cpu-crop"},
+    }
+    for dotted, value in overrides.items():
+        table, key = dotted.split("__")
+        data.setdefault(table, {})[key] = value
+    return data
+
+
+class MinerConfig(unittest.TestCase):
+    def test_example_configs_load(self):
+        names = {mc.load(path).device for path in MINER_CONFIGS.glob("*.toml")}
+        self.assertEqual(names, {"kinosmac", "kinosmac-pro"})
+
+    def test_bad_values_name_the_key(self):
+        root = Path("/data/miner")
+        for overrides, message in (
+                ({"paths__pool_root": "relative/pool"}, "paths.pool_root"),
+                ({"paths__work_root": "/data/miner/pool_root/work"}, "contain each other"),
+                ({"workers__segment": 0}, "workers.segment"),
+                ({"workers__publish": True}, "workers.publish"),
+                ({"limits__min_free_gib": 0}, "limits.min_free_gib"),
+                ({"limits__min_free_gb": 5}, "unknown key limits.min_free_gb"),
+                ({"queue__scheduler": "cron"}, "queue.scheduler"),
+                ({"queue__segment_slot": ""}, "queue.segment_slot"),
+                ({"device__require_mounts": "/Volumes/x"}, "device.require_mounts")):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(mc.ConfigError, message):
+                mc.parse(miner_settings(root, **overrides))
+        missing = miner_settings(root)
+        del missing["paths"]["model_cache"]
+        with self.assertRaisesRegex(mc.ConfigError, "missing paths.model_cache"):
+            mc.parse(missing)
+        slotless = miner_settings(root)
+        del slotless["queue"]["publish_slot"]
+        with self.assertRaisesRegex(mc.ConfigError, "slot for every stage"):
+            mc.parse(slotless)
+        slotless["queue"] = {"scheduler": "none"}
+        self.assertEqual(mc.parse(slotless).slots, {})
+
+    def test_plan_takes_counts_and_slots_from_the_config(self):
+        config = mc.parse(miner_settings(Path("/data/miner")))
+        lines = miner.plan(config, Path("c.toml"), Path("s.jsonl"), staged=True)
+        self.assertEqual(len(lines), 4)
+        self.assertIn("--slot yt-fetch", lines[0])
+        self.assertIn("miner.py segment", lines[2])
+        self.assertIn("--shard 1/2", lines[2])
+        self.assertIn(str(Path("s.jsonl").resolve()), lines[0])
+        combined = miner.plan(config, Path("c.toml"), Path("s.jsonl"), staged=False)
+        self.assertEqual(len(combined), 1)
+        self.assertIn("--slot yt-fetch", combined[0])
+        bare = mc.parse(miner_settings(Path("/data/miner"), queue__scheduler="none"))
+        self.assertTrue(miner.plan(bare, Path("c.toml"), Path("s.jsonl"), False)[0].startswith("uv run"))
+
+    def test_an_unmounted_volume_pauses_before_creating_anything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = mc.parse(miner_settings(Path(tmp), device__require_mounts=[str(Path(tmp, "no"))]))
+            with self.assertRaisesRegex(miner.Pause, "not mounted"):
+                miner.prepare(config)
+            self.assertFalse(config.pool_root.exists())
+
+
+class MinerStages(unittest.TestCase):
+    """Local fixture video through the real probe and crop; only the face model is faked."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.folder)
+        encode(self.folder / "silent.mp4", [drawn_face(0, 6) for _ in range(100)], 25)
+        self.source = self.folder / "full.mp4"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(self.folder / "silent.mp4"),
+                        "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "copy", "-shortest",
+                        str(self.source)], check=True)
+        face = np.array([[100.0, 100.0], [150.0, 100.0], [125.0, 160.0]])
+        self.landmarks = lambda rgb: face
+        self.register = self.folder / "register.md"
+        self.register.write_text(REGISTER, encoding="utf-8")
+        self.row = {"video_id": "vid", "speaker_id": "spk", "license": "CC",
+                    "provenance_id": "Fixture", "video_path": "full.mp4"}
+        self.sources = self.folder / "sources.jsonl"
+        cv.atomic_jsonl(self.sources, [self.row, {**self.row, "video_id": ".."},
+                                       {**self.row, "video_id": "no", "provenance_id": "Maybe"}])
+
+    def config(self, name: str):
+        config = mc.parse(miner_settings(self.folder / name))
+        miner.prepare(config)
+        return config
+
+    def test_staged_run_and_ssl_pool_write_the_same_rows(self):
+        expected, _ = sp_.mine_video(self.row, self.source, self.folder / "old", self.landmarks)
+        staged, whole = self.config("staged"), self.config("whole")
+        everything = (0, 1)
+        with unittest.mock.patch.dict(os.environ):
+            miner.acquire_stage(staged, self.sources, self.register, everything)
+            items = [p.name for p in (staged.work_root / "staged").iterdir()]
+            self.assertEqual(items, ["vid"])
+            miner.consume(staged, "publish", self.register, everything, self.landmarks)
+            self.assertEqual(sp_.jsonl(staged.pool_root / sp_.MANIFEST), [])  # not probed yet
+            miner.consume(staged, "segment", self.register, everything, self.landmarks)
+            miner.consume(staged, "publish", self.register, everything, self.landmarks)
+            miner.run(whole, self.sources, self.register, everything, self.landmarks)
+        for config in (staged, whole):
+            self.assertEqual(sp_.jsonl(config.pool_root / sp_.MANIFEST), expected)
+            report, = sp_.jsonl(config.pool_root / sp_.REPORT)
+            self.assertEqual(report["status"], "done")
+            crop = config.pool_root / expected[0]["video_path"]
+            self.assertTrue(cv.preferred_audio_path(crop).is_file())
+            self.assertEqual(list(config.work_root.glob("*/vid")), [])
+            self.assertEqual(miner.pending(self.sources, self.register, config, everything), [])
+        self.assertTrue(self.source.is_file())  # a local source is never deleted
+        # A publish repeated after the video was recorded must not count it twice.
+        item = staged.work_root / "staged" / "vid"
+        item.mkdir()
+        miner.write_json(item / "row.json", {**self.row, "source": str(self.source)})
+        miner.write_json(item / "spans.json", {"spans": [[0, 3.5]]})
+        miner.publish(item, staged, self.register, self.landmarks)
+        self.assertEqual(len(sp_.jsonl(staged.pool_root / sp_.REPORT)), 1)
+        self.assertFalse(item.exists())
+
+    def test_downloads_stay_in_the_work_item_and_failures_pause(self):
+        config = self.config("fetch")
+        remote = {k: v for k, v in self.row.items() if k != "video_path"}
+        cv.atomic_jsonl(self.sources, [{**remote, "video_id": f"v{i}"} for i in range(6)])
+        where = []
+        with unittest.mock.patch.object(sp_, "download", lambda video, work: where.append(work)), \
+                unittest.mock.patch.object(miner.time, "sleep"):
+            with self.assertRaisesRegex(miner.Pause, "5 downloads failed"):
+                miner.acquire_stage(config, self.sources, self.register, (0, 1))
+        self.assertEqual(where[0], config.work_root / "staged" / "v0")
+        self.assertEqual([r["status"] for r in sp_.jsonl(config.pool_root / sp_.REPORT)],
+                         ["failed"] * 5)
+        self.assertEqual(list((config.work_root / "staged").iterdir()), [])
+
+    def test_a_full_backlog_stops_acquire(self):
+        config = self.config("full")
+        cv.atomic_jsonl(self.sources, [{**self.row, "video_id": f"v{i}"} for i in range(3)])
+        with self.assertRaisesRegex(miner.Pause, "backlog"):
+            miner.acquire_stage(config, self.sources, self.register, (0, 1))
+        self.assertEqual(len(list((config.work_root / "staged").glob("*/row.json"))), 2)
 
 
 class ConsolidateLink(unittest.TestCase):
