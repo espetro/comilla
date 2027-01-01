@@ -25,9 +25,7 @@ import json
 import math
 import os
 import shutil
-import struct
 import subprocess
-import wave
 import sys
 from pathlib import Path
 
@@ -259,7 +257,7 @@ def export_outputs(exp: Path, working: Path, summary: dict) -> dict:
 
 
 def write_smoke_pairs(root: Path, clips: int = 4, frames: int = 8) -> None:
-    """ssl_prepare's layout with placeholder video and silent 16 kHz wav."""
+    """ssl_prepare's layout with placeholder video and silent canonical 16 kHz FLAC."""
     from training.crops import write_crop
 
     rows = []
@@ -267,11 +265,10 @@ def write_smoke_pairs(root: Path, clips: int = 4, frames: int = 8) -> None:
         rel = f"youtube-commons_video_seg16s/clip_{index:03d}.mp4"
         video = root / "youtube-commons" / rel
         write_crop(video, frames, 96, 96, seed=index)  # not a real mp4
-        with wave.open(str(video.with_suffix(".wav")), "wb") as handle:
-            handle.setnchannels(1)
-            handle.setsampwidth(2)
-            handle.setframerate(16000)
-            handle.writeframes(struct.pack("<h", 0) * (frames * 640))
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ar", "16000", "-ac", "1",
+             "-i", "-", "-c:a", "flac", str(video.with_suffix(".flac"))],
+            input=b"\0\0" * (frames * 640), check=True)
         rows.append(f"youtube-commons,{rel},{frames},")
     label = root / "labels" / LABEL_FILE
     label.parent.mkdir(parents=True, exist_ok=True)
@@ -288,7 +285,7 @@ def build_plan(driver, data_root: Path) -> dict:
     return {
         "on_kaggle": ON_KAGGLE,
         "working": str(WORKING),
-        "data_contract": "/kaggle/input/**/labels/ssl_train.csv plus <dataset>/<rel>.mp4 and .wav (ssl_prepare.py output)",
+        "data_contract": "/kaggle/input/**/labels/ssl_train.csv plus <dataset>/<rel>.mp4 and canonical .flac (legacy .wav fallback)",
         "data_root": str(data_root),
         "data": data,
         "venue_patches": driver.patch_names(config),

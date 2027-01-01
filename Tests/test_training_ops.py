@@ -470,13 +470,13 @@ class SslKernelTests(unittest.TestCase):
         self.assertEqual(summary["returncode"], 0)
         self.assertEqual(summary["data"]["clips"], 4)
 
-    def test_check_pairs_drops_long_clips_and_rejects_missing_wav(self):
+    def test_check_pairs_drops_long_clips_and_rejects_missing_audio(self):
         self.kernel.write_smoke_pairs(self.tmp, clips=2, frames=8)
         label = self.tmp / "labels" / "ssl_train.csv"
         label.write_text(label.read_text() + "youtube-commons,long.mp4,401,\n")
         rows, stats = self.kernel.check_pairs(self.tmp, 400)
         self.assertEqual((len(rows), stats["dropped_over_max_frames"]), (2, 1))
-        next(self.tmp.rglob("*.wav")).unlink()
+        next(self.tmp.rglob("*.flac")).unlink()
         with self.assertRaises(SystemExit):
             self.kernel.check_pairs(self.tmp, 400)
 
