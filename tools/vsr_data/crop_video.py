@@ -41,6 +41,7 @@ MAX_GAP = 0.5  # a longer gap starts a new track
 UTTERANCE_GAP = 0.32  # Recording.swift ends the utterance here
 STEP = 0.04  # 25 fps
 SIDE = 96  # training crop; its centre 88x88 is the on-device crop
+CORE_SIDE = 88  # the on-device centre crop inside SIDE
 PRE_CROP_MAX_SIDE = 256  # square frames at or under this side are already mouth crops
 
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
@@ -82,6 +83,7 @@ class FacePolicy:
     min_eye_distance: float = 0.0
     canonical_yaw: bool = False
     yaw_deadband: float = 8.0
+    min_crop_inside: float = 0.0
 
 
 @dataclass
@@ -268,6 +270,54 @@ class Tracker:
         self.history = [(t, p) for t, p in self.history if time - t <= WINDOW]
         mean = np.mean([p for _, p in self.history], axis=0)
         return mean + (anchors.mean(axis=0) - mean.mean(axis=0))
+
+
+def crop_inside_fractions(frame_size: tuple[int, int], anchors: np.ndarray, *,
+                          side: int = CORE_SIDE, samples: int = 17) -> np.ndarray:
+    """Approximate share of the centre crop that maps inside the source frame.
+
+    `frame_size` is (width, height). The crop transform is affine, so a uniform
+    output-grid sample is an area estimate of the source parallelogram. Invalid
+    anchor rows score zero; cropping them would only synthesize black padding.
+    """
+    arr = np.asarray(anchors, dtype=float)
+    if arr.ndim == 2:
+        arr = arr[None]
+    if arr.size == 0:
+        return np.zeros(0, dtype=float)
+    if arr.ndim != 3 or arr.shape[1:] != (3, 2):
+        raise ValueError(f"anchors must have shape (n, 3, 2), got {arr.shape}")
+    width, height = frame_size
+    finite = np.isfinite(arr).all(axis=(1, 2))
+    source_mean = arr.mean(axis=1, keepdims=True)
+    target_mean = REFERENCE.mean(axis=0)
+    p = arr - source_mean
+    q = REFERENCE - target_mean
+    norm = (p * p).sum(axis=(1, 2))
+    usable = finite & (norm > 0)
+    a = np.zeros(len(arr), dtype=float)
+    b = np.zeros(len(arr), dtype=float)
+    a[usable] = (p[usable] * q).sum(axis=(1, 2)) / norm[usable]
+    b[usable] = ((p[usable, :, 0] * q[:, 1]) - (p[usable, :, 1] * q[:, 0])).sum(axis=1) / norm[usable]
+    denominator = a * a + b * b
+    usable &= denominator > 0
+
+    axis = np.linspace(0.5 - side / 2, side / 2 - 0.5, samples)
+    grid_x, grid_y = np.meshgrid(axis, axis)
+    dx = grid_x.ravel()[None, :]
+    dy = grid_y.ravel()[None, :]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        source_x = arr[:, 2, 0, None] + (a[:, None] * dx - b[:, None] * dy) / denominator[:, None] - 0.5
+        source_y = arr[:, 2, 1, None] + (b[:, None] * dx + a[:, None] * dy) / denominator[:, None] - 0.5
+    inside = (source_x >= 0) & (source_y >= 0) & (source_x < width) & (source_y < height)
+    inside &= usable[:, None]
+    return inside.mean(axis=1)
+
+
+def crop_inside_fraction(frame_size: tuple[int, int], anchors: np.ndarray, *,
+                         side: int = CORE_SIDE, samples: int = 17) -> float:
+    """Scalar form of crop_inside_fractions for one anchor triplet."""
+    return float(crop_inside_fractions(frame_size, anchors[None], side=side, samples=samples)[0])
 
 
 def resample(crops: list[tuple[float, np.ndarray]]) -> list[np.ndarray]:
@@ -616,6 +666,7 @@ def crop_clip_measure(path: Path, landmarks, min_coverage: float, max_frames: in
     roll_values: list[float] = []
     abs_yaw_values: list[float] = []
     eye_values: list[float] = []
+    crop_inside_values: list[float] = []
     pose_frames = 0
     for time, bgr in frames(path, section):
         total += 1
@@ -627,6 +678,10 @@ def crop_clip_measure(path: Path, landmarks, min_coverage: float, max_frames: in
             assert selector is not None
             measurement = selector.select(found, time)
         acceptable = measurement is not None and pose_acceptable(measurement, policy)
+        if acceptable and policy.min_crop_inside > 0 and measurement is not None and measurement.anchors is not None:
+            inside = crop_inside_fraction((width, height), measurement.anchors)
+            crop_inside_values.append(inside)
+            acceptable = inside >= policy.min_crop_inside
         if measurement is not None and measurement.valid:
             if measurement.yaw is not None:
                 pose_frames += 1
@@ -647,6 +702,9 @@ def crop_clip_measure(path: Path, landmarks, min_coverage: float, max_frames: in
                 measurement = mirrored_measurement(measurement, width)
                 mirrored += 1
         anchors = tracker.smooth(time, measurement.anchors if acceptable and measurement else None)
+        if (anchors is not None and policy.min_crop_inside > 0 and
+                crop_inside_fraction((width, height), anchors) < policy.min_crop_inside):
+            anchors = None
         if anchors is not None:
             crops.append((time, cut(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), anchors)))
         if total > max_frames * 10:  # bounds memory for a mistakenly long input
@@ -665,6 +723,7 @@ def crop_clip_measure(path: Path, landmarks, min_coverage: float, max_frames: in
         "pitch_median": rounded(median(pitch_values)),
         "roll_median": rounded(median(roll_values)),
         "eye_distance_median": rounded(median(eye_values)),
+        "crop_inside_median": rounded(median(crop_inside_values)),
         "mirrored_frames": mirrored,
         "mirror_fraction": round(mirrored / total, 4) if total else 0.0,
         "target_switches": selector.switches if selector is not None else 0,
@@ -927,6 +986,8 @@ def main() -> int:
     parser.add_argument("--max-pitch", type=float, help="reject frames beyond this absolute pitch in degrees")
     parser.add_argument("--min-eye-distance", type=float, default=0.0,
                         help="reject faces smaller than this inter-eye pixel distance")
+    parser.add_argument("--min-crop-inside", type=float, default=0.0,
+                        help="reject frames when less than this share of the centre crop maps inside the source")
     parser.add_argument("--canonical-yaw", action="store_true",
                         help="mirror negative-yaw frames into one canonical orientation with hysteresis")
     parser.add_argument("--yaw-deadband", type=float, default=8.0,
@@ -943,7 +1004,7 @@ def main() -> int:
     tokenizer = Tokenizer(args.spm_model, args.units) if args.units else None
     policy = FacePolicy(target=args.target_face, max_yaw=args.max_yaw, max_pitch=args.max_pitch,
                         min_eye_distance=args.min_eye_distance, canonical_yaw=args.canonical_yaw,
-                        yaw_deadband=args.yaw_deadband)
+                        yaw_deadband=args.yaw_deadband, min_crop_inside=args.min_crop_inside)
     done, skipped = convert(args.manifest, args.out, landmarks=Landmarks(model_path(args.model_cache)),
                             tokenizer=tokenizer, register=args.register,
                             min_coverage=args.min_coverage, max_frames=args.max_frames,

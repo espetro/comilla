@@ -142,6 +142,16 @@ class Geometry(unittest.TestCase):
                 # 32BGRA goes through float gray weights in Swift, so allow one level of rounding.
                 self.assertLessEqual(np.abs(cv.cut(gray, anchors, 88) - expected).max(), 1)
 
+    def test_crop_inside_fraction_scores_edge_crops_and_invalid_anchors(self):
+        centered = np.array([[285.0, 180.0], [355.0, 180.0], [320.0, 300.0]])
+        edge = np.array([[5.0, 180.0], [75.0, 180.0], [40.0, 300.0]])
+        invalid = centered.copy()
+        invalid[0, 0] = np.nan
+        self.assertEqual(cv.crop_inside_fraction((640, 480), centered), 1.0)
+        self.assertLess(cv.crop_inside_fraction((640, 480), edge), 0.9)
+        batch = cv.crop_inside_fractions((640, 480), np.stack([centered, invalid]))
+        np.testing.assert_allclose(batch, [1.0, 0.0])
+
     def test_window_is_trailing_and_translation_follows_the_frame(self):
         tracker = cv.Tracker()
         for i in range(20):
@@ -220,6 +230,23 @@ class Converter(unittest.TestCase):
         path = self.folder / name
         path.write_text("".join(json.dumps({**base, **r}) + "\n" for r in rows))
         return path
+
+    def test_min_crop_inside_rejects_edge_mapped_crops(self):
+        class FixedLandmarks:
+            def __init__(self, anchors):
+                self.anchors = anchors
+
+            def measure(self, rgb):
+                return [cv.FaceMeasurement(anchors=self.anchors, center=self.anchors.mean(axis=0), size=100.0,
+                                           eye_distance=70.0, yaw=0.0, pitch=0.0, roll=0.0, valid=True)]
+
+        centered = np.array([[285.0, 180.0], [355.0, 180.0], [320.0, 300.0]])
+        edge = np.array([[-30.0, 180.0], [40.0, 180.0], [5.0, 300.0]])
+        policy = cv.FacePolicy(min_crop_inside=0.98)
+        result = cv.crop_clip_measure(self.folder / "face.mp4", FixedLandmarks(centered), 0.9, 400, policy)
+        self.assertEqual(result.stats["crop_inside_median"], 1.0)
+        with self.assertRaises(cv.Skip):
+            cv.crop_clip_measure(self.folder / "face.mp4", FixedLandmarks(edge), 0.9, 400, policy)
 
     def test_end_to_end(self):
         (self.folder / "text").write_text("PUT RED AT G9 NOW\nSET BLUE BY A2 SOON\n" * 20)
@@ -469,6 +496,22 @@ class AmiFaceResegmentation(unittest.TestCase):
         closed = amif.close_holes(times, valid)
         self.assertTrue(closed[3:7].all())
         self.assertFalse(closed[12:19].any())
+
+    def test_pose_gate_rejects_crops_that_leave_the_source_frame(self):
+        times = np.arange(3, dtype=np.float32)
+        centered = np.array([[285.0, 180.0], [355.0, 180.0], [320.0, 300.0]], dtype=np.float32)
+        edge = np.array([[-30.0, 180.0], [40.0, 180.0], [5.0, 300.0]], dtype=np.float32)
+        trace = {
+            "time": times,
+            "target_valid": np.ones(3, dtype=bool),
+            "anchors": np.stack([centered, edge, centered]),
+            "yaw": np.zeros(3, dtype=np.float32),
+            "pitch": np.zeros(3, dtype=np.float32),
+            "eye_distance": np.full(3, 20.0, dtype=np.float32),
+        }
+        valid = amif.pose_gate(trace, [], max_yaw=40, max_pitch=35, min_eye_px=12,
+                               min_crop_inside=0.98, frame_size=(640, 480))
+        self.assertEqual(valid.tolist(), [True, False, True])
 
     def test_pose_gate_uses_hard_movement_exclusions_and_stricter_notes(self):
         times = np.arange(4, dtype=np.float32)

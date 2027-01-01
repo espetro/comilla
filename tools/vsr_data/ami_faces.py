@@ -35,6 +35,7 @@ DEFAULT_MAX_YAW = 40.0
 DEFAULT_MAX_PITCH = 35.0
 DEFAULT_MIN_EYE_PX = 12.0
 DEFAULT_MIN_CLIP_S = 1.0
+DEFAULT_MIN_CROP_INSIDE = 0.98
 MAX_HOLE_S = 0.28  # below crop_video's 0.32 s hard resampling gap
 
 
@@ -179,6 +180,7 @@ def movement_at(spans: list[dict], starts: list[float], types: list[str], second
 
 def pose_gate(trace: dict[str, np.ndarray], movements: list[dict], *,
               max_yaw: float, max_pitch: float, min_eye_px: float,
+              min_crop_inside: float = 0.0, frame_size: tuple[int, int] | None = None,
               notes_max_yaw: float = NOTE_MAX_YAW,
               notes_max_pitch: float = NOTE_MAX_PITCH) -> np.ndarray:
     """Per-frame target-face validity after pose, size and movement priors."""
@@ -189,6 +191,9 @@ def pose_gate(trace: dict[str, np.ndarray], movements: list[dict], *,
     valid = (trace["target_valid"].astype(bool) & np.isfinite(yaw) & np.isfinite(pitch) &
              np.isfinite(eye) & (eye >= min_eye_px) &
              (np.abs(yaw) <= max_yaw) & (np.abs(pitch) <= max_pitch)).copy()
+    if min_crop_inside > 0 and frame_size is not None and "anchors" in trace:
+        inside = cv.crop_inside_fractions(frame_size, trace["anchors"].astype(float))
+        valid &= inside >= min_crop_inside
     starts, types = movement_types(movements)
     for index, seconds in enumerate(times):
         kind = movement_at(movements, starts, types, float(seconds))
@@ -255,7 +260,7 @@ def pose_summary(trace: dict[str, np.ndarray], start: float, end: float) -> dict
 
 def resegment_speaker(dst: Path, meeting: str, letter: str, video: Path, *,
                       max_yaw: float, max_pitch: float, min_eye_px: float,
-                      min_clip_s: float) -> tuple[list[dict], dict]:
+                      min_crop_inside: float, min_clip_s: float) -> tuple[list[dict], dict]:
     annot = dst / "annotations" / "manual"
     words_dir = ia.find_words_dir(annot)
     segs_dir = ia.find_segments_dir(annot)
@@ -275,8 +280,11 @@ def resegment_speaker(dst: Path, meeting: str, letter: str, video: Path, *,
     spans = ia.parse_segments(segments_path)
     movements = ia.parse_movements(annot / "movement" / f"{meeting}.{letter}.movement.xml")
     trace = load_trace(trace_path)
+    probed = cv.probe_video(video)
+    frame_size = (probed[0], probed[1]) if probed is not None else None
     valid = close_holes(trace["time"], pose_gate(
-        trace, movements, max_yaw=max_yaw, max_pitch=max_pitch, min_eye_px=min_eye_px))
+        trace, movements, max_yaw=max_yaw, max_pitch=max_pitch, min_eye_px=min_eye_px,
+        min_crop_inside=min_crop_inside, frame_size=frame_size))
     speaker = f"{meeting}_{letter}"
     rows: list[dict] = []
     for utterance_index, (segment_start, segment_end) in enumerate(spans, 1):
@@ -316,6 +324,7 @@ def resegment_speaker(dst: Path, meeting: str, letter: str, video: Path, *,
 
 def resegment(dst: Path, meetings: list[str], *, max_yaw: float = DEFAULT_MAX_YAW,
               max_pitch: float = DEFAULT_MAX_PITCH, min_eye_px: float = DEFAULT_MIN_EYE_PX,
+              min_crop_inside: float = DEFAULT_MIN_CROP_INSIDE,
               min_clip_s: float = DEFAULT_MIN_CLIP_S) -> tuple[list[dict], list[dict]]:
     annot = dst / "annotations" / "manual"
     camera_maps = ia.parse_camera_map(annot / "corpusResources" / "meetings.xml")
@@ -326,7 +335,8 @@ def resegment(dst: Path, meetings: list[str], *, max_yaw: float = DEFAULT_MAX_YA
             raise SystemExit(f"{unit['meeting']}_{unit['speaker']}: inconsistent camera metadata")
         speaker_rows, speaker_stats = resegment_speaker(
             dst, unit["meeting"], unit["speaker"], Path(unit["video"]),
-            max_yaw=max_yaw, max_pitch=max_pitch, min_eye_px=min_eye_px, min_clip_s=min_clip_s)
+            max_yaw=max_yaw, max_pitch=max_pitch, min_eye_px=min_eye_px,
+            min_crop_inside=min_crop_inside, min_clip_s=min_clip_s)
         rows.extend(speaker_rows)
         stats.append(speaker_stats)
     rows.sort(key=lambda row: (row["speaker_id"], row["section"][0], row["clip_id"]))
@@ -349,6 +359,7 @@ def main() -> int:
     reseg.add_argument("--max-yaw", type=float, default=DEFAULT_MAX_YAW)
     reseg.add_argument("--max-pitch", type=float, default=DEFAULT_MAX_PITCH)
     reseg.add_argument("--min-eye-px", type=float, default=DEFAULT_MIN_EYE_PX)
+    reseg.add_argument("--min-crop-inside", type=float, default=DEFAULT_MIN_CROP_INSIDE)
     reseg.add_argument("--min-clip-s", type=float, default=DEFAULT_MIN_CLIP_S)
     args = parser.parse_args()
 
@@ -370,7 +381,7 @@ def main() -> int:
 
     rows, stats = resegment(args.dst, args.meetings, max_yaw=args.max_yaw,
                             max_pitch=args.max_pitch, min_eye_px=args.min_eye_px,
-                            min_clip_s=args.min_clip_s)
+                            min_crop_inside=args.min_crop_inside, min_clip_s=args.min_clip_s)
     ia.dump_jsonl(args.out, rows)
     summary = {
         "rows": len(rows),
