@@ -43,6 +43,7 @@ export REPO_URL=git@github.com:espetro/comilla.git
 # first time, clone by hand so bootstrap.sh exists:
 git clone --filter=blob:none --sparse --branch "$BRANCH" --single-branch \
   "$REPO_URL" "$CLONE_DIR"
+git -C "$CLONE_DIR" sparse-checkout init --no-cone
 git -C "$CLONE_DIR" sparse-checkout set tools/vsr_data docs/provenance-register.md ops/kinosmac_pro
 sh "$CLONE_DIR/ops/kinosmac_pro/bootstrap.sh"
 ```
