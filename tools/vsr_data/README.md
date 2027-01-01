@@ -313,6 +313,22 @@ uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.pseudo.jsonl OUT_DIR
 
 Pseudo-labels are training data, never references: `caption_kind: "auto"` keeps them out of the M3.5 held-out suite, and the `PeerTube` register row stays `candidate` until per-instance review, so `crop_video.py` refuses the batch until promotion — the intended gate. Every accepted clip gets the same-stem 16 kHz mono FLAC beside its crop mp4 (aligned to the first cropped frame), the layout `ops/vsr_train/ssl_prepare.py` consumes for SSL pretraining. WER implications of ASR pseudo-labels vs manual captions are in `docs/research/2026-12-24-vsr-scaling-plan.md` §1c (auto_avsr: teacher choice mattered less than volume).
 
+### PeerTube SSL wave planner (candidate/staging)
+
+`peertube_wave.py` turns instance/query scans into disjoint `sources-seatM.jsonl` files for `ssl_pool.py mine`. It deduplicates federated uuids, keeps `license` / `provenance_id` / `instance`, and prints coordinate enqueue commands. It never starts a harvest and it does not promote `docs/provenance-register.md`. PeerTube rows remain candidate/staging until that register is promoted; `ssl_pool.py mine` skips them with `provenance is not accepted` until then.
+
+```bash
+# scans.jsonl: peertube_fetch --dry-run lines, or catalog dumps with licence/language fields
+uv run tools/vsr_data/peertube_wave.py plan scans.jsonl WAVE --seats 1 --per-seat 20
+uv run tools/vsr_data/peertube_wave.py emit WAVE
+# after a coordinator-run fetch (not started here):
+uv run tools/vsr_data/peertube_wave.py sources WAVE/work-sources-seat0/manifest.jsonl WAVE/mine-sources-seat0.jsonl
+```
+
+`emit` uses `--lane batch` and `--slot cpu-crop` for the mine job. It does not use `yt-fetch` or youtube.com / Invidious / Piped. `peertube_fetch.py --only SEAT.jsonl` keeps the fetch on the planned ids.
+
+Pilot evidence, 2027-01-01, work dir `/Volumes/sddhub/agents/tmp/vsr-en-peertube-ssl-pilot`: two CC-BY English videos from framatube.org (federated LibreOffice / Open-Source-Privacy talks) produced **88 unlabeled clips**, **632.96 pool seconds** from **1286 source seconds** (~49% SSL yield), stored as canonical AV1+FLAC. The list page that fed the fetch had **42 rows**; **2** passed licence/language/heuristic pre-filter and downloaded (2/42 ≈ 4.8% catalog yield per scanned row). `mine.out` reported `pool_per_video_hour` 0.492. Those pool rows stay out of shipping until the PeerTube register row is promoted.
+
 ## Unlabeled SSL pool
 
 SSL pretraining needs video and audio only, so `ssl_pool.py` ignores captions. It probes a whole video every 0.5 s, keeps spans where exactly one face with an eye distance of 20 px or more is on screen, ends a span when the face goes or the shot changes, cuts spans into parts of at most 16 s and drops those under 2 s. Each part then goes through the same crop and FLAC extraction as the labeled chain. A part where the face is lost between two probes fails the crop check and is counted under `rejected`.
