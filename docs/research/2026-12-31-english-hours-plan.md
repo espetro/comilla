@@ -279,3 +279,35 @@ Next:
 - The harvest is the only critical path. 200 h needs about 92.5 more pool hours.
 - The 200 h gate needs open-vocab labeled hours, and those come from the clip-level labels the caption lane is producing, not from the corpus transcripts.
 - The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
+
+## State as of 2027-01-01 23:20 CET
+
+Recount at 22:17:14Z (`hours-en.json`):
+
+| Band | Hours |
+| --- | --- |
+| Pool | 107.67 |
+| Unlabeled SSL, unique | 79.95 |
+| Open-vocab labeled (v4 1.53 + archive.gov 0.03) | 1.56 |
+| Bootstrap labeled (GRID 24.04 + AMI 1.76) | 25.81 |
+| PeerTube SSL staging | 0.35 |
+| Synth | 0 |
+
+Ladder: 50 h and 100 h are done, 200 / 300 / 400 h are open. The pool moved from 107.46 h at 22:12Z to 107.67 h at 22:17Z, and the earlier two recount pairs gave 3.2 and 3.4 h per wall-clock hour, so the rate is about 3 h per wall-clock hour with the two seats that are mining. That is 92.3 h short of 200 h, which is about 31 wall-clock hours at this rate and about 15 hours once the two parked seats are back and four seats mine. The same rate puts 300 h about 32 hours out and 400 h about 49 hours out with four seats.
+
+Harvest is healthy and needed no repair. Wave 8 seat 0 (job 1322) has mined 87 videos and wave 9 seat 1 (job 1324) has mined 46, both alive and both writing crops while this was checked. The rate is download bound, not crop bound: 14 to 26 videos per seat-hour, and the failures in the logs are private videos rather than bot checks. The pool manifest holds 26,505 rows, the fingerprint sidecar was refreshed by the recount and holds the same 26,505 rows, the used-id index holds 5,724 ids and the drop ledger holds 1,185 rows.
+
+The two parked seats come back on their own and the timings are legal. Job 1340 restarts wave 9 seat 0 after a 51 minute gate that started when the job took the lease at 23:05, so the miner starts around 23:56, which is more than 60 minutes after the 22:55 refusal. Job 1341 queues the wave 8 seat 1 restart only after wave 9 seat 0 has mined a video again, and it has four hours of patience from 23:05.
+
+Two reporting bugs were found and fixed. The seat scripts sent their reports with `orca orchestration send --type status --chat new`, and the CLI refuses that combination for a bot recipient, so the sends failed silently and the owner never saw the seat reports. The wave 8 seat 1 script is fixed, and job 1347 watches for the two reports that the already running scripts cannot deliver and forwards them with the accepted `--type handoff` type.
+
+The 100 h SSL stage gate was rewritten before the stage starts. The old gate asked for 5 GiB of free pages, but macOS keeps its slack in the inactive and speculative lists and the box measured 8.7 GiB available with only 0.15 GiB free, so the gate would have waited forever. It now asks for 8 GiB of available memory, which is free plus inactive plus speculative plus purgeable pages, 3,400 MiB of swap used and a load average under 55, and it waits six hours instead of three. The report type in that script is fixed as well.
+
+No wave 10 was started yet. The candidate list still has 2,093 videos that no wave has touched, but the box is saturated with miners, caption jobs and test runs, and the SSL stage needs the memory headroom more than the extra seat needs the hours. The lever stays ready.
+
+Next:
+
+- The harvest is the critical path. 200 h needs 92.3 more pool hours and the two parked seats are the difference between 31 hours and 15 hours.
+- The 100 h SSL stage is job 1345, queued behind the caption lane on `mps:gpu`, waiting for 8 GiB of available memory.
+- The 200 h gate still needs open-vocab labeled hours, and those come from the clip-level labels the caption lane is producing.
+- The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
