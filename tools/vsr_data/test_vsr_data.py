@@ -386,6 +386,29 @@ class AmiIngest(unittest.TestCase):
         self.assertIn("ES2002d.Closeup1.avi", by_speaker["ES2002d_C"])
         self.assertTrue(all(row["transcript"] == "hello there" for row in rows))
 
+    def test_cut_row_writes_only_the_canonical_av1_flac_section(self):
+        row = {"clip_id": "ES2002a_A_u0001p1", "speaker_id": "ES2002a_A",
+               "video_path": "/tmp/source.avi", "section": [1.0, 2.0], "transcript": "hello"}
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            Path(cmd[-1]).parent.mkdir(parents=True, exist_ok=True)
+            Path(cmd[-1]).write_bytes(b"section")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.object(ia.subprocess, "run", fake_run):
+                cut = ia.cut_row(row, Path(tmp))
+            self.assertEqual(len(calls), 1)
+            command = calls[0]
+            self.assertIn("libsvtav1", command)
+            self.assertIn("flac", command)
+            self.assertNotIn("libx264", command)
+            self.assertTrue(command[-1].endswith(".mkv"))
+            self.assertTrue(cut["video_path"].endswith(".mkv"))
+            self.assertFalse((Path(tmp) / "sections" / "ES2002a_A_u0001p1.mp4").exists())
+
     def test_parse_movements(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "m.xml"

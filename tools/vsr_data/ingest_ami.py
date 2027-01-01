@@ -333,25 +333,13 @@ def cut_row(row: dict, dst: Path) -> dict | None:
             cmd += ["-t", f"{duration:.3f}"]
         cmd += ["-c:v", "libsvtav1", "-crf", "30", "-preset", "8",
                 "-c:a", "flac", "-ar", "16000", "-ac", "1", str(out)]
-        # crop_video.py / OpenCV needs a decodeable file; keep an H.264+PCM twin.
-        twin = out.with_suffix(".mp4")
-        twin_cmd = ["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-i", str(video)]
-        if wav.is_file():
-            twin_cmd += ["-ss", f"{start:.3f}", "-i", str(wav), "-t", f"{duration:.3f}",
-                         "-map", "0:v:0", "-map", "1:a:0"]
-        else:
-            twin_cmd += ["-t", f"{duration:.3f}"]
-        twin_cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                     "-c:a", "pcm_s16le", str(twin)]
         try:
             subprocess.run(cmd, check=True)
-            subprocess.run(twin_cmd, check=True)
         except subprocess.CalledProcessError as err:
             print(f"skip {row['clip_id']}: ffmpeg {err}", file=sys.stderr)
             return None
-    twin = out.with_suffix(".mp4")
     cut = {k: v for k, v in row.items() if k != "section"}
-    cut["video_path"] = str((twin if twin.is_file() else out).resolve())
+    cut["video_path"] = str(out.resolve())
     return cut
 
 
