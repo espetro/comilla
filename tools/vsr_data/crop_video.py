@@ -1003,7 +1003,7 @@ def main() -> int:
     parser.add_argument("--register", type=Path, default=REGISTER,
                         help="provenance register to gate against (default: the repo's)")
     parser.add_argument("--shard", type=parse_shard, default=(0, 1),
-                        help="I/N: this process takes clips whose md5(clip_id) % N == I")
+                        help="I/N: this process takes clips whose md5(clip_id) %% N == I")
     args = parser.parse_args()
     if bool(args.spm_model) != bool(args.units):
         parser.error("--spm-model and --units go together")
