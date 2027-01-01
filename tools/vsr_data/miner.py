@@ -127,6 +127,11 @@ def publish(item: Path, config: Config, register: Path, landmarks) -> dict:
     """Crop/publish: canonical crops and audio into the pool, then drops the work item."""
     row, probed = read_json(item / "row.json"), read_json(item / "spans.json")
     report = {"video_id": row["video_id"], "status": "failed"}
+    if row["video_id"] in done_ids(config):
+        # Killed after recording, or another miner on this pool got there first. A second
+        # report would count the video's hours twice.
+        shutil.rmtree(item, ignore_errors=True)
+        return {**report, "status": "done"}
     new: list[dict] = []
     refused = sp.usable(row, sp.corpus_statuses(register))  # may have changed since acquire
     if refused or "error" in probed:
@@ -244,6 +249,9 @@ def plan(config: Config, path: Path, sources: Path, staged: bool) -> list[str]:
                 command.append(str(sources))
             command += ["--shard", f"{index}/{count}"]
             if config.scheduler == "coordinate":
+                if config.path_prepend:  # `uv` itself must be found, before prepare() runs
+                    search = [*map(str, config.path_prepend), os.environ["PATH"]]
+                    command = ["/usr/bin/env", f"PATH={os.pathsep.join(search)}", *command]
                 limit = f"{int(config.max_minutes) + 120}m" if config.max_minutes else "0"
                 command = ["coordinate", "enqueue", "--cwd", str(sp.cv.REPO),
                            "--repo", f"miner-{config.device}-{stage}-{index}",

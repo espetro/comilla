@@ -1404,6 +1404,14 @@ class MinerStages(unittest.TestCase):
             self.assertEqual(list(config.work_root.glob("*/vid")), [])
             self.assertEqual(miner.pending(self.sources, self.register, config, everything), [])
         self.assertTrue(self.source.is_file())  # a local source is never deleted
+        # A publish repeated after the video was recorded must not count it twice.
+        item = staged.work_root / "staged" / "vid"
+        item.mkdir()
+        miner.write_json(item / "row.json", {**self.row, "source": str(self.source)})
+        miner.write_json(item / "spans.json", {"spans": [[0, 3.5]]})
+        miner.publish(item, staged, self.register, self.landmarks)
+        self.assertEqual(len(sp_.jsonl(staged.pool_root / sp_.REPORT)), 1)
+        self.assertFalse(item.exists())
 
     def test_downloads_stay_in_the_work_item_and_failures_pause(self):
         config = self.config("fetch")
