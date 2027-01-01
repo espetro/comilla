@@ -129,6 +129,42 @@ def fetch_one(video_id: str, work: Path, lang: str) -> dict:
     return row
 
 
+def cmd_corpus(args: argparse.Namespace) -> int:
+    """Rebuild the corpus-transcript caption sidecar from the candidate files.
+
+    The YouTube-Commons candidate files already carry a transcript per video.
+    That text is the caption for the pool rows of that video: it needs no
+    request to YouTube, so it costs the mining lane nothing. The sidecar is
+    derived data, so it is rewritten from scratch on every run.
+    """
+    pool = args.pool.resolve()
+    wanted = set(pool_videos(pool))
+    found: dict[str, dict] = {}
+    for source in sorted(args.corpus_dir.glob(args.corpus_glob)):
+        for row in jsonl(source):
+            vid = str(row.get("video_id") or "")
+            if not vid or vid not in wanted or vid in found:
+                continue
+            text = str(row.get("text") or "")
+            if not text.strip():
+                continue
+            found[vid] = {
+                "video_id": vid,
+                "caption_kind": "corpus-transcript",
+                "caption_sha256": sha256_bytes(text.encode("utf-8")),
+                "caption_chars": len(text),
+                "caption_source": str(source),
+                "caption_language": row.get("transcription_language") or row.get("original_language"),
+                "channel_id": row.get("channel_id"),
+                "license": row.get("license"),
+                "has_cue_timings": False,
+            }
+    out = pool / VIDEO_SIDECAR
+    cv.atomic_jsonl(out, [found[vid] for vid in sorted(found)])
+    print(f"corpus captions: {len(found)}/{len(wanted)} pool videos have a transcript", flush=True)
+    return 0
+
+
 def cmd_fetch(args: argparse.Namespace) -> int:
     pool = args.pool.resolve()
     work = args.work.resolve()
@@ -254,11 +290,19 @@ def main(argv: list[str] | None = None) -> int:
     attach = sub.add_parser("attach", help="copy caption metadata onto pool rows")
     attach.add_argument("--pool", type=Path, default=DEFAULT_POOL)
 
+    corpus = sub.add_parser("corpus", help="rebuild the corpus-transcript caption sidecar")
+    corpus.add_argument("--pool", type=Path, default=DEFAULT_POOL)
+    corpus.add_argument("--corpus-dir", type=Path,
+                        default=Path("/Volumes/sddhub/agents/tmp/comilla-yt-bulk"))
+    corpus.add_argument("--corpus-glob", default="ranked-*.jsonl")
+
     args = parser.parse_args(argv)
     args.started = time.monotonic()
     args.sleep = tuple(args.sleep) if hasattr(args, "sleep") else DEFAULT_SLEEP
     if args.command == "fetch":
         return cmd_fetch(args)
+    if args.command == "corpus":
+        return cmd_corpus(args)
     return cmd_attach(args)
 
 
