@@ -148,12 +148,16 @@ def cmd_corpus(args: argparse.Namespace) -> int:
             text = str(row.get("text") or "")
             if not text.strip():
                 continue
+            text_path = pool / "captions" / f"{vid}.txt"
+            text_path.parent.mkdir(parents=True, exist_ok=True)
+            text_path.write_text(text, encoding="utf-8")
             found[vid] = {
                 "video_id": vid,
                 "caption_kind": "corpus-transcript",
                 "caption_sha256": sha256_bytes(text.encode("utf-8")),
                 "caption_chars": len(text),
                 "caption_source": str(source),
+                "caption_text_path": str(text_path),
                 "caption_language": row.get("transcription_language") or row.get("original_language"),
                 "channel_id": row.get("channel_id"),
                 "license": row.get("license"),
@@ -234,6 +238,7 @@ def caption_index(pool: Path) -> dict[str, dict]:
             "caption_sha256": row.get("caption_sha256"),
             "caption_chars": row.get("caption_chars"),
             "caption_source": row.get("caption_file"),
+            "caption_text_path": row.get("caption_text_path"),
             "has_cue_timings": True,
         }
     return index
@@ -257,12 +262,14 @@ def cmd_attach(args: argparse.Namespace) -> int:
             if not cap:
                 continue
             if row.get("caption_kind") == cap.get("caption_kind") and \
-                    row.get("caption_sha256") == cap.get("caption_sha256"):
+                    row.get("caption_sha256") == cap.get("caption_sha256") and \
+                    row.get("caption_text_path") == cap.get("caption_text_path"):
                 continue
             row["caption_kind"] = cap.get("caption_kind")
             row["caption_sha256"] = cap.get("caption_sha256")
             row["caption_chars"] = cap.get("caption_chars")
             row["caption_source"] = cap.get("caption_source")
+            row["caption_text_path"] = cap.get("caption_text_path")
             row["has_cue_timings"] = bool(cap.get("has_cue_timings"))
             touched += 1
         if touched:
