@@ -71,6 +71,7 @@ class FaceMeasurement:
     pitch: float | None
     roll: float | None
     valid: bool
+    mouth_open: float | None = None
 
 
 @dataclass(frozen=True)
@@ -407,6 +408,9 @@ class Landmarks:
             eye_distance = float(np.linalg.norm(anchors[1] - anchors[0])) if anchors is not None else 0.0
             pose = rotation_pose(np.asarray(matrices[index])) if index < len(matrices) else None
             yaw, pitch, roll = pose if pose else (None, None, None)
+            mouth_open = None
+            if anchors is not None and eye_distance > 0:
+                mouth_open = float(np.linalg.norm(points[13] - points[14]) / eye_distance)
             out.append(FaceMeasurement(
                 anchors=anchors,
                 center=(low + high) / 2,
@@ -416,6 +420,7 @@ class Landmarks:
                 pitch=pitch,
                 roll=roll,
                 valid=anchors is not None,
+                mouth_open=mouth_open,
             ))
         return out
 
@@ -514,6 +519,7 @@ def mirrored_measurement(measurement: FaceMeasurement, width: int) -> FaceMeasur
         pitch=measurement.pitch,
         roll=-measurement.roll if measurement.roll is not None else None,
         valid=measurement.valid,
+        mouth_open=measurement.mouth_open,
     )
 
 

@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import crop_video as cv  # noqa: E402
 import ingest_ami as ia  # noqa: E402
 
-TRACE_VERSION = 1
+TRACE_VERSION = 2
 HARD_EXCLUDE = {"off_camera", "move", "stand_whiteboard", "stand_screen"}
 NOTE_MAX_YAW = 25.0
 NOTE_MAX_PITCH = 20.0
@@ -36,6 +36,7 @@ DEFAULT_MAX_PITCH = 35.0
 DEFAULT_MIN_EYE_PX = 12.0
 DEFAULT_MIN_CLIP_S = 1.0
 DEFAULT_MIN_CROP_INSIDE = 0.98
+DEFAULT_MIN_MOUTH_OPEN_P90 = 0.02
 MAX_HOLE_S = 0.28  # below crop_video's 0.32 s hard resampling gap
 
 
@@ -77,7 +78,13 @@ def scan_unit(unit: dict, dst: Path, landmarks: cv.Landmarks, *, force: bool = F
     video = Path(unit["video"])
     trace_path, meta_path = trace_paths(dst, meeting, letter)
     if trace_path.is_file() and meta_path.is_file() and not force:
-        return {"unit": f"{meeting}_{letter}", "status": "cached", "trace": str(trace_path)}
+        try:
+            with np.load(trace_path) as existing:
+                version = int(existing.get("format_version", np.array([0]))[0])
+        except Exception:
+            version = 0
+        if version == TRACE_VERSION:
+            return {"unit": f"{meeting}_{letter}", "status": "cached", "trace": str(trace_path)}
     if not video.is_file():
         return {"unit": f"{meeting}_{letter}", "status": "missing-video", "video": str(video)}
 
@@ -92,6 +99,7 @@ def scan_unit(unit: dict, dst: Path, landmarks: cv.Landmarks, *, force: bool = F
     pitch: list[float] = []
     roll: list[float] = []
     eye_distance: list[float] = []
+    mouth_open: list[float] = []
     size: list[float] = []
     center_x: list[float] = []
     center_y: list[float] = []
@@ -110,6 +118,7 @@ def scan_unit(unit: dict, dst: Path, landmarks: cv.Landmarks, *, force: bool = F
         pitch.append(float(target.pitch) if target is not None and target.pitch is not None else np.nan)
         roll.append(float(target.roll) if target is not None and target.roll is not None else np.nan)
         eye_distance.append(float(target.eye_distance) if target is not None else np.nan)
+        mouth_open.append(float(target.mouth_open) if target is not None and target.mouth_open is not None else np.nan)
         size.append(float(target.size) if target is not None else np.nan)
         center_x.append(float(target.center[0]) if target is not None else np.nan)
         center_y.append(float(target.center[1]) if target is not None else np.nan)
@@ -131,6 +140,7 @@ def scan_unit(unit: dict, dst: Path, landmarks: cv.Landmarks, *, force: bool = F
                 pitch=np.asarray(pitch, dtype=np.float32),
                 roll=np.asarray(roll, dtype=np.float32),
                 eye_distance=np.asarray(eye_distance, dtype=np.float32),
+                mouth_open=np.asarray(mouth_open, dtype=np.float32),
                 target_size=np.asarray(size, dtype=np.float32),
                 center_x=np.asarray(center_x, dtype=np.float32),
                 center_y=np.asarray(center_y, dtype=np.float32),
@@ -256,17 +266,20 @@ def pose_summary(trace: dict[str, np.ndarray], start: float, end: float) -> dict
     yaw = finite_values(trace, "yaw", start, end)
     pitch = finite_values(trace, "pitch", start, end)
     eye = finite_values(trace, "eye_distance", start, end)
+    mouth = finite_values(trace, "mouth_open", start, end) if "mouth_open" in trace else []
     return {
         "trace_yaw_median": cv.rounded(cv.median(yaw)),
         "trace_yaw_p90_abs": cv.rounded(cv.percentile([abs(v) for v in yaw], 0.9)),
         "trace_pitch_median": cv.rounded(cv.median(pitch)),
         "trace_eye_distance_median": cv.rounded(cv.median(eye)),
+        "trace_mouth_open_p90": cv.rounded(cv.percentile(mouth, 0.9), 4),
     }
 
 
 def resegment_speaker(dst: Path, meeting: str, letter: str, video: Path, *,
                       max_yaw: float, max_pitch: float, min_eye_px: float,
-                      min_crop_inside: float, min_clip_s: float) -> tuple[list[dict], dict]:
+                      min_crop_inside: float, min_mouth_open_p90: float,
+                      min_clip_s: float) -> tuple[list[dict], dict]:
     annot = dst / "annotations" / "manual"
     words_dir = ia.find_words_dir(annot)
     segs_dir = ia.find_segments_dir(annot)
@@ -274,7 +287,8 @@ def resegment_speaker(dst: Path, meeting: str, letter: str, video: Path, *,
         raise SystemExit(f"missing words/ or segments/ under {annot}")
     trace_path, _ = trace_paths(dst, meeting, letter)
     stats = {"unit": f"{meeting}_{letter}", "input_spans": 0, "input_seconds": 0.0,
-             "output_rows": 0, "output_seconds": 0.0, "missing_trace": 0}
+             "output_rows": 0, "output_seconds": 0.0, "missing_trace": 0,
+             "mouth_low_rows": 0, "mouth_low_seconds": 0.0}
     if not trace_path.is_file():
         stats["missing_trace"] = 1
         return [], stats
@@ -307,6 +321,12 @@ def resegment_speaker(dst: Path, meeting: str, letter: str, video: Path, *,
                     continue
                 run_index += 1
                 clip_id = f"{speaker}_u{utterance_index:04d}p{part_index}r{run_index}"
+                summary = pose_summary(trace, word_start, word_end)
+                mouth_p90 = summary.get("trace_mouth_open_p90")
+                if mouth_p90 is not None and mouth_p90 < min_mouth_open_p90:
+                    stats["mouth_low_rows"] += 1
+                    stats["mouth_low_seconds"] += word_end - word_start
+                    continue
                 rows.append({
                     "video_path": str(video.resolve()),
                     "audio_path": str(ia.headset_wav(dst, meeting, letter).resolve()),
@@ -321,7 +341,7 @@ def resegment_speaker(dst: Path, meeting: str, letter: str, video: Path, *,
                     "source_utterance": utterance_index,
                     "source_part": part_index,
                     "face_run": [round(run_start, 3), round(run_end, 3)],
-                    **pose_summary(trace, word_start, word_end),
+                    **summary,
                 })
     stats["output_rows"] = len(rows)
     stats["output_seconds"] = sum(float(row["section"][1]) - float(row["section"][0]) for row in rows)
@@ -331,6 +351,7 @@ def resegment_speaker(dst: Path, meeting: str, letter: str, video: Path, *,
 def resegment(dst: Path, meetings: list[str], *, max_yaw: float = DEFAULT_MAX_YAW,
               max_pitch: float = DEFAULT_MAX_PITCH, min_eye_px: float = DEFAULT_MIN_EYE_PX,
               min_crop_inside: float = DEFAULT_MIN_CROP_INSIDE,
+              min_mouth_open_p90: float = DEFAULT_MIN_MOUTH_OPEN_P90,
               min_clip_s: float = DEFAULT_MIN_CLIP_S) -> tuple[list[dict], list[dict]]:
     annot = dst / "annotations" / "manual"
     camera_maps = ia.parse_camera_map(annot / "corpusResources" / "meetings.xml")
@@ -342,7 +363,8 @@ def resegment(dst: Path, meetings: list[str], *, max_yaw: float = DEFAULT_MAX_YA
         speaker_rows, speaker_stats = resegment_speaker(
             dst, unit["meeting"], unit["speaker"], Path(unit["video"]),
             max_yaw=max_yaw, max_pitch=max_pitch, min_eye_px=min_eye_px,
-            min_crop_inside=min_crop_inside, min_clip_s=min_clip_s)
+            min_crop_inside=min_crop_inside, min_mouth_open_p90=min_mouth_open_p90,
+            min_clip_s=min_clip_s)
         rows.extend(speaker_rows)
         stats.append(speaker_stats)
     rows.sort(key=lambda row: (row["speaker_id"], row["section"][0], row["clip_id"]))
@@ -366,6 +388,7 @@ def main() -> int:
     reseg.add_argument("--max-pitch", type=float, default=DEFAULT_MAX_PITCH)
     reseg.add_argument("--min-eye-px", type=float, default=DEFAULT_MIN_EYE_PX)
     reseg.add_argument("--min-crop-inside", type=float, default=DEFAULT_MIN_CROP_INSIDE)
+    reseg.add_argument("--min-mouth-open-p90", type=float, default=DEFAULT_MIN_MOUTH_OPEN_P90)
     reseg.add_argument("--min-clip-s", type=float, default=DEFAULT_MIN_CLIP_S)
     args = parser.parse_args()
 
@@ -387,7 +410,8 @@ def main() -> int:
 
     rows, stats = resegment(args.dst, args.meetings, max_yaw=args.max_yaw,
                             max_pitch=args.max_pitch, min_eye_px=args.min_eye_px,
-                            min_crop_inside=args.min_crop_inside, min_clip_s=args.min_clip_s)
+                            min_crop_inside=args.min_crop_inside,
+                            min_mouth_open_p90=args.min_mouth_open_p90, min_clip_s=args.min_clip_s)
     ia.dump_jsonl(args.out, rows)
     summary = {
         "rows": len(rows),

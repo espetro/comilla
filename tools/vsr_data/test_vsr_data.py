@@ -549,6 +549,18 @@ class AmiFaceResegmentation(unittest.TestCase):
             landmarks = cv.Landmarks(cv.model_path(Path.home() / ".cache" / "comilla"))
             result = amif.scan_unit(unit, folder, landmarks)
             self.assertEqual(result["status"], "scanned", result)
+            trace_path, _ = amif.trace_paths(folder, "ES2002a", "A")
+            with np.load(trace_path) as trace:
+                self.assertEqual(int(trace["format_version"][0]), amif.TRACE_VERSION)
+                self.assertIn("mouth_open", trace.files)
+                arrays = {name: trace[name] for name in trace.files}
+            arrays["format_version"][:] = 1
+            np.savez_compressed(trace_path, **arrays)
+            self.assertEqual(amif.scan_unit(unit, folder, landmarks)["status"], "scanned")
+            with np.load(trace_path) as trace:
+                self.assertEqual(int(trace["format_version"][0]), amif.TRACE_VERSION)
+                arrays = {name: trace[name] for name in trace.files}
+
             rows, stats = amif.resegment(folder, ["ES2002a"], min_eye_px=12, min_clip_s=0.8)
             self.assertTrue(rows, stats)
             row = next(row for row in rows if row["speaker_id"] == "ES2002a_A")
@@ -556,6 +568,13 @@ class AmiFaceResegmentation(unittest.TestCase):
             self.assertEqual(row["section"], [1.0, 1.9])
             self.assertIn("ES2002a.Closeup1.avi", row["video_path"])
             self.assertIn("trace_yaw_median", row)
+            self.assertIn("trace_mouth_open_p90", row)
+
+            arrays["mouth_open"][:] = 0.0
+            np.savez_compressed(trace_path, **arrays)
+            occluded, occluded_stats = amif.resegment(folder, ["ES2002a"], min_eye_px=12, min_clip_s=0.8)
+            self.assertFalse(occluded)
+            self.assertGreater(next(s for s in occluded_stats if s["unit"] == "ES2002a_A")["mouth_low_rows"], 0)
 
 
 class SslPrepare(unittest.TestCase):
