@@ -178,6 +178,34 @@ def resume_records(out: Path) -> tuple[list[dict], dict[tuple[str, str], dict]]:
     return done, seen
 
 
+# --- section contract ----------------------------------------------------------------------
+
+VIDEO_KINDS = ("source", "section")
+CUT_DIRS = ("videos", "sections")
+
+
+def section_span(row: dict) -> tuple[float, float] | None:
+    """The span to decode from video_path, or None to read the whole file.
+
+    `section` is in seconds of the original recording. It is applied only when
+    video_path is that recording (`video_kind: "source"`). A file already cut to
+    the span (`video_kind: "section"`) keeps `section` as provenance.
+
+    Rows written before `video_kind` existed: the fetchers named each cut file
+    after its clip (videos/<clip_id>.mp4, sections/<clip_id>.mp4); anything else
+    is a full recording.
+    """
+    section = row.get("section")
+    if not section:
+        return None
+    kind = row.get("video_kind")
+    if not kind:
+        video = Path(str(row.get("video_path", "")))
+        cut = video.parent.name in CUT_DIRS and video.stem == row.get("clip_id")
+        kind = "section" if cut else "source"
+    return (float(section[0]), float(section[1])) if kind == "source" else None
+
+
 # --- provenance ---------------------------------------------------------------------------
 
 def load_manifest(path: Path, register: Path) -> list[dict]:
@@ -197,6 +225,8 @@ def load_manifest(path: Path, register: Path) -> list[dict]:
             errors.append(f"line {number}: no Corpora row named {row['provenance_id']!r} in {register.name}")
         elif not is_accepted(status):
             errors.append(f"line {number}: {row['provenance_id']!r} is {status!r}, not accepted")
+        if row.get("video_kind") not in (None, *VIDEO_KINDS):
+            errors.append(f"line {number}: video_kind must be one of {', '.join(VIDEO_KINDS)}")
         if row["split"] not in SPLITS:
             errors.append(f"line {number}: split must be one of {', '.join(SPLITS)}")
         digest = hashlib.sha256(f"{row['video_path']}\n{row['transcript']}".encode()).hexdigest()[:10]
@@ -523,8 +553,10 @@ def mirrored_measurement(measurement: FaceMeasurement, width: int) -> FaceMeasur
     )
 
 
-def probe_video(path: Path) -> tuple[int, int, float] | None:
-    """width, height and average fps from ffprobe, or None when unreadable."""
+def probe_video(path: Path, any_fps: bool = False) -> tuple[int, int, float] | None:
+    """width, height and average fps from ffprobe, or None when unreadable.
+
+    `any_fps` accepts an implausible rate, for callers that resample anyway."""
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=width,height,avg_frame_rate", "-of", "json", str(path)],
@@ -538,7 +570,8 @@ def probe_video(path: Path) -> tuple[int, int, float] | None:
         fps = numerator / denominator if denominator else 0.0
     except (KeyError, IndexError, TypeError, ValueError):
         return None
-    return (width, height, fps) if width > 0 and height > 0 and 1 <= fps <= 240 else None
+    plausible = any_fps or 1 <= fps <= 240
+    return (width, height, fps) if width > 0 and height > 0 and plausible else None
 
 
 def frames_ffmpeg(path: Path, section: tuple[float, float] | None = None):
@@ -546,9 +579,10 @@ def frames_ffmpeg(path: Path, section: tuple[float, float] | None = None):
 
     This is the container fallback for AVI/AV1 files OpenCV cannot read, and the
     canonical section reader: piping decoded frames avoids writing one re-encoded
-    intermediate per transcript span.
+    intermediate per transcript span. A section is resampled to 25 fps by ffmpeg:
+    some archive.org encodes report a 1000 fps timebase with duplicated frames.
     """
-    info = probe_video(path)
+    info = probe_video(path, any_fps=section is not None)
     if info is None:
         raise Skip("cannot open video or read its frame rate")
     width, height, fps = info
@@ -560,7 +594,8 @@ def frames_ffmpeg(path: Path, section: tuple[float, float] | None = None):
         command += ["-ss", f"{start:.3f}"]
     command += ["-i", str(path)]
     if section is not None:
-        command += ["-t", f"{section[1] - section[0]:.3f}"]
+        command += ["-t", f"{section[1] - section[0]:.3f}", "-vf", "fps=25"]
+        fps = 25.0
     command += ["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert process.stdout is not None
@@ -924,10 +959,8 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
             if not text:
                 raise Skip("transcript has no words")
             source = manifest.parent / row["video_path"]  # absolute paths stay absolute
-            row_section = row.get("section")
-            section = (float(row_section[0]), float(row_section[1])) if row_section else None
             result = crop_clip_measure(source, landmarks, min_coverage, max_frames, face_policy,
-                                       section=section)
+                                       section=section_span(row))
             crops, coverage, start = result.crops, result.coverage, result.start
         except Skip as reason:
             skip = {"clip_id": row["clip_id"], "video_path": row["video_path"], "reason": str(reason)}

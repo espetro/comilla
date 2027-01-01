@@ -48,6 +48,10 @@ def backfill_pair(work: Path, batch: Path, landmarks, report: list[dict]) -> dic
         source = work / row["video_path"]
         entry = {"clip_id": clip_id, "work": str(work), "batch": str(batch)}
         done = accepted.get(clip_id)
+        if crop_video.section_span(row) is not None:
+            # A whole recording: crop_video.py writes this audio from the span itself.
+            counts["whole_source"] = counts.get("whole_source", 0) + 1
+            continue
         if not source.is_file():
             # Accepted rows lost their section to the wave by design; only the
             # wav matters then. Pending sections deleted early are gone for good.

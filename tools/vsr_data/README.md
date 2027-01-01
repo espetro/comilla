@@ -266,6 +266,15 @@ uv run tools/vsr_data/harvest_queue.py report WORK
 
 `report` totals fetch, crop and STT outcomes by reason; per-item rows, with transcripts and errors, are in the `events` table of `WORK/harvest.sqlite`. Candidate filtering, caption windowing and dataset builds are not in that ledger.
 
+## What `section` means in a crop manifest
+
+`section` is `[start, end]` in seconds of the original recording. `video_kind` says what `video_path` is:
+
+- `"source"`: the full recording. `crop_video.py` decodes only the span, resampled to 25 fps (AMI closeups, Internet Archive).
+- `"section"`: a file already cut to the span. It is read whole and `section` is only provenance (YouTube, pseudo-labels, the oversize Internet Archive fallback).
+
+Rows without `video_kind` are read as `section` when the file is `videos/<clip_id>.*` or `sections/<clip_id>.*`, which is how the fetchers named cut files, and as `source` otherwise.
+
 ## Internet Archive fetch (2026-12-24)
 
 `archive_fetch.py` is the same pilot shape for archive.org items: candidates JSONL in, SubRip-captioned section videos plus `manifest.jsonl` out. It exists because `format:"SubRip"` items with permissive `licenseurl` values number in the tens of thousands, and the `gov.*` film collections (`gov.house.*` hearings, `usgovfilms`, `fedflix`) are US federal works — public domain under 17 U.S.C. 105. Source survey and license analysis: `docs/research/2026-12-24-permissive-video-sources.md`.

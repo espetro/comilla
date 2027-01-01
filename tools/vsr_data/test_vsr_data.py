@@ -317,6 +317,38 @@ class Converter(unittest.TestCase):
         self.assertEqual(rows[0]["frames"], 25)
         self.assertGreaterEqual(rows[0]["face_coverage"], 0.9)
 
+    def test_cut_section_rows_do_not_apply_the_source_span_again(self):
+        (self.folder / "videos").mkdir(exist_ok=True)
+        encode(self.folder / "videos" / "precut.mp4",
+               [drawn_face(i % 3, 5 + i % 4) for i in range(25)], 25)
+        shutil.copyfile(self.folder / "videos" / "precut.mp4", self.folder / "videos" / "named.mp4")
+        # One row as the fetchers wrote it before video_kind, one explicit.
+        manifest = self.manifest(
+            "precut.jsonl",
+            {"clip_id": "precut", "video_path": "videos/precut.mp4", "section": [4156.85, 4157.85]},
+            {"clip_id": "other", "video_path": "videos/named.mp4", "video_kind": "section",
+             "section": [4156.85, 4157.85]})
+        out = self.folder / "out-precut"
+        self.assertEqual(cv.convert(manifest, out, landmarks=self.landmarks, register=self.register),
+                         (2, 0))
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual([r["frames"] for r in rows], [25, 25])
+        self.assertEqual(rows[0]["section"], [4156.85, 4157.85])  # kept as provenance
+
+    def test_source_rows_share_one_file_and_decode_their_own_spans(self):
+        (self.folder / "downloads").mkdir(exist_ok=True)
+        encode(self.folder / "downloads" / "hearing.mp4",
+               [drawn_face(i % 3, 5 + i % 4) for i in range(100)], 25)
+        base = {"video_path": "downloads/hearing.mp4", "video_kind": "source"}
+        manifest = self.manifest("shared.jsonl",
+                                 {**base, "clip_id": "first", "section": [0.0, 1.0]},
+                                 {**base, "clip_id": "second", "section": [2.0, 3.5]})
+        out = self.folder / "out-shared"
+        self.assertEqual(cv.convert(manifest, out, landmarks=self.landmarks, register=self.register),
+                         (2, 0))
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual([r["frames"] for r in rows], [25, 38])
+
     def test_section_audio_can_come_from_a_separate_aligned_wav(self):
         section = self.folder / "sectioned-video.mp4"
         encode(section, [drawn_face(i % 3, 5 + i % 4) for i in range(75)], 25)
@@ -1094,6 +1126,19 @@ class ArchiveWave(unittest.TestCase):
             first = aw.staging_register(work)
             second = aw.staging_register(work)
             self.assertEqual(first, second)
+
+
+class SectionContract(unittest.TestCase):
+    def test_video_kind_wins_and_legacy_cut_names_are_recognised(self):
+        row = {"clip_id": "spk-item-1", "section": [10, 20]}
+        for path in ("videos/spk-item-1.mp4", "sections/spk-item-1.mkv"):
+            self.assertIsNone(cv.section_span({**row, "video_path": path}))
+        for path in ("downloads/item.mp4", "/ami/ES2002a.Closeup1.avi", "videos/item.mp4"):
+            self.assertEqual(cv.section_span({**row, "video_path": path}), (10.0, 20.0))
+        self.assertIsNone(cv.section_span({**row, "video_path": "a.mp4", "video_kind": "section"}))
+        self.assertEqual(cv.section_span({**row, "video_path": "videos/spk-item-1.mp4",
+                                          "video_kind": "source"}), (10.0, 20.0))
+        self.assertIsNone(cv.section_span({"video_path": "a.mp4"}))
 
 
 class CandidateFilter(unittest.TestCase):
