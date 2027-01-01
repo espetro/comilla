@@ -140,7 +140,7 @@ The contract is what the app does in `Sources/Comilla/MouthTracker.swift` and `R
 | Mirroring | unmirrored | input must already be unmirrored | Caller's job |
 | Normalisation | `(x/255 - 0.421) / 0.165` in `Engine/Model.cpp` | not stored; auto_avsr's `VideoTransform` applies it | Same values |
 
-Training takes a random 88x88 crop from the 96x96 frame; validation and test take the centre, which matches the device.
+Training takes a random 88x88 crop from the 96x96 frame; validation and test take the centre, which matches the device. `crop_video.py --canonical-yaw` is an opt-in experiment, not the canonical corpus default: the runtime crop path does not currently apply the same pose-dependent mirror, and upstream training does not randomly horizontal-flip videos, so using it for training-only data would change the input distribution rather than normalize both sides.
 
 The tests use a drawn face and random pixels. Before the first real training run, record one consented clip, run both the app's tracker and this tool on it, and compare the crops. That is the only way to size the Vision versus MediaPipe difference.
 
