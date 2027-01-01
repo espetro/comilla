@@ -8,10 +8,12 @@
         --max-items 60 --chunk 10 --windows-per-item 4
 
 Mirrors bulk_wave.py for the archive.org path: archive_fetch.py does the
-network work (metadata, SubRip cues, ffmpeg range cuts), this runner crops a
-chunk before deleting its section videos, and every long-running invocation
-should be a coordinate job. The runner returns 75 without fetching when
-DATA_ROOT has under --min-free-gib.
+network work (metadata, SubRip cues, whole-source downloads), this runner crops a
+chunk straight from those sources before deleting them, and every long-running
+invocation should be a coordinate job. The runner returns 75 without fetching
+when DATA_ROOT has under --min-free-gib. A source shared by several rows is
+deleted only once every one of them is accepted, gated or skipped, and rows left
+by an interrupted run are cropped before anything new is downloaded.
 
 Two archive-specific steps sit between fetch and crop:
 
@@ -25,8 +27,8 @@ Two archive-specific steps sit between fetch and crop:
   few frames per section go through the same MediaPipe landmarker crop_video
   uses; the eye-line length relative to frame width is the witness-closeup
   signal. --min-eye-frac 0 disables the gate but still logs the metric to
-  WORK_DIR/prefilter_report.jsonl for calibration. Sections that fail stay on
-  disk (they are the ASR-validation input and are regenerable).
+  WORK_DIR/prefilter_report.jsonl for calibration. Cut sections that fail stay
+  on disk; whole sources are released (both are regenerable).
 """
 
 from __future__ import annotations
@@ -44,6 +46,12 @@ REGISTER = REPO / "docs" / "provenance-register.md"
 GOV_ROW = "Internet Archive gov.us film collections"
 STAGING_STATUS = "accepted (staging — legal read pending; not for dataset v4)"
 PREFILTER_SAMPLES = 6
+
+
+def load_crop_video():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import crop_video  # noqa: PLC0415 - heavy import stays inside the wave job
+    return crop_video
 
 
 def jsonl(path: Path) -> list[dict]:
@@ -93,36 +101,63 @@ def run(command: list[str]) -> None:
     subprocess.run(command, cwd=REPO, check=False)
 
 
-def face_metrics(path: Path, landmarks, samples: int = PREFILTER_SAMPLES) -> dict:
-    """Eye-line length / frame width on a few sampled frames, plus face hits."""
+def sample_span(path: Path, span: tuple[float, float], samples: int) -> list:
+    """BGR frames spread over one span of a whole source, decoded as the crop will."""
+    crop_video = load_crop_video()
+    count = max(1, int((span[1] - span[0]) * 25))
+    wanted = {int(count * (index + 0.5) / samples) for index in range(samples)}
+    return [frame for index, (_, frame) in enumerate(crop_video.frames(path, span))
+            if index in wanted]
+
+
+def sample_file(path: Path, samples: int) -> list | str:
+    """BGR frames spread over a whole cut section, or why it cannot be read."""
     import cv2  # noqa: PLC0415 - heavy import stays inside the wave job
-    import numpy as np  # noqa: PLC0415
 
     capture = cv2.VideoCapture(str(path))
     try:
         if not capture.isOpened():
-            return {"error": "cannot open video"}
+            return "cannot open video"
         fps = capture.get(cv2.CAP_PROP_FPS)
         count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
         if not fps or not count:
-            return {"error": "no frame rate or count"}
+            return "no frame rate or count"
         duration = count / fps
-        fracs = []
+        frames = []
         for index in range(samples):
             stamp = duration * (index + 0.5) / samples
             capture.set(cv2.CAP_PROP_POS_MSEC, stamp * 1000)
             ok, frame = capture.read()
-            if not ok:
-                continue
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            anchors = landmarks(rgb)
-            if anchors is None:
-                fracs.append(0.0)
-                continue
-            eye = float(np.linalg.norm(anchors[1] - anchors[0]))
-            fracs.append(eye / frame.shape[1])
+            if ok:
+                frames.append(frame)
     finally:
         capture.release()
+    return frames
+
+
+def face_metrics(path: Path, landmarks, samples: int = PREFILTER_SAMPLES,
+                 span: tuple[float, float] | None = None) -> dict:
+    """Eye-line length / frame width on a few sampled frames, plus face hits."""
+    import cv2  # noqa: PLC0415 - heavy import stays inside the wave job
+    import numpy as np  # noqa: PLC0415
+
+    if span is None:
+        frames = sample_file(path, samples)
+        if isinstance(frames, str):
+            return {"error": frames}
+    else:
+        try:
+            frames = sample_span(path, span, samples)
+        except load_crop_video().Skip as reason:
+            return {"error": str(reason)}
+    fracs = []
+    for frame in frames:
+        anchors = landmarks(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        if anchors is None:
+            fracs.append(0.0)
+            continue
+        eye = float(np.linalg.norm(anchors[1] - anchors[0]))
+        fracs.append(eye / frame.shape[1])
     if not fracs:
         return {"error": "no frames decoded"}
     return {"eye_frac_max": round(max(fracs), 4),
@@ -154,15 +189,14 @@ def prefilter_pending(work: Path, data_root: Path, batch: str,
     seen_skips = {row["clip_id"] for row in jsonl(skipped_path)}
     seen_reports = {row["clip_id"] for row in jsonl(report_path)}
     keep, dropped = [], 0
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import crop_video  # noqa: PLC0415 - heavy import stays inside the wave job
+    crop_video = load_crop_video()
     landmarks = crop_video.Landmarks(crop_video.model_path(
         Path.home() / ".cache" / "comilla"))
     with skipped_path.open("a", encoding="utf-8") as skips, \
             report_path.open("a", encoding="utf-8") as reports:
         for row in pending:
             source = work / row["video_path"]
-            metrics = face_metrics(source, landmarks)
+            metrics = face_metrics(source, landmarks, span=crop_video.section_span(row))
             passed = "error" not in metrics and (
                 min_eye_frac <= 0 or
                 (metrics["faces"] * 2 >= metrics["samples"]
@@ -212,7 +246,11 @@ def crop_pending(work: Path, data_root: Path, batch: str, min_free: float,
                "--register", str(register)]
     print("archive-wave command: " + json.dumps(command), file=sys.stderr, flush=True)
     done = subprocess.run(command, cwd=REPO, check=False)
-    if done.returncode:
+    # crop_video.py also exits 1 when it has never accepted a clip. If it skipped
+    # every row, that is a result; retaining them would wedge each later run.
+    skipped = {row["clip_id"] for row in jsonl(out / "skipped.jsonl")}
+    all_skipped = done.returncode == 1 and all(row["clip_id"] in skipped for row in pending)
+    if done.returncode and not all_skipped:
         print(f"archive-wave: crop failed ({done.returncode}); retaining {len(pending)} sections",
               file=sys.stderr, flush=True)
         return done.returncode
@@ -226,6 +264,39 @@ def crop_pending(work: Path, data_root: Path, batch: str, min_free: float,
     return 0
 
 
+def release_sources(work: Path, data_root: Path, batch: str) -> None:
+    """Delete each whole source whose rows are all accepted, gated or skipped."""
+    out = data_root / batch
+    settled = {row["clip_id"] for ledger in (out / "manifest.jsonl", out / "skipped.jsonl",
+                                             work / "prefilter-skipped.jsonl")
+               for row in jsonl(ledger)}
+    download_dir = (work / "downloads").resolve()
+    needed: dict[Path, bool] = {}
+    for row in jsonl(work / "manifest.jsonl"):
+        source = (work / row["video_path"]).resolve()
+        if source.parent == download_dir:
+            needed[source] = needed.get(source, False) or row["clip_id"] not in settled
+    for source, still_needed in needed.items():
+        if not still_needed:
+            source.unlink(missing_ok=True)
+
+
+def crop_chunk(args: argparse.Namespace, register: Path) -> int:
+    """Gate and crop every uncropped row on disk, then release finished sources."""
+    pending_path, dropped = prefilter_pending(
+        args.work, args.data_root, args.batch, args.min_free_gib, args.min_eye_frac)
+    if pending_path is not None:
+        cropped = crop_pending(args.work, args.data_root, args.batch,
+                               args.min_free_gib, register)
+        if cropped:
+            return cropped
+    if dropped:
+        print(f"archive-wave: face-size gate dropped {dropped} sections",
+              file=sys.stderr, flush=True)
+    release_sources(args.work, args.data_root, args.batch)
+    return 0
+
+
 def wave(args: argparse.Namespace) -> int:
     try:
         require_space(args.data_root, args.min_free_gib)
@@ -233,6 +304,10 @@ def wave(args: argparse.Namespace) -> int:
     except RuntimeError as error:
         print(str(error), file=sys.stderr)
         return 75
+    # Leftovers first, so an interrupted run never stacks two chunks of sources.
+    leftover = crop_chunk(args, register)
+    if leftover:
+        return leftover
     for offset in range(0, args.max_items, args.chunk):
         try:
             require_space(args.data_root, args.min_free_gib)
@@ -244,22 +319,15 @@ def wave(args: argparse.Namespace) -> int:
                    str(args.candidates), str(args.work), "--resume",
                    "--max-items", str(count), "--windows-per-item",
                    str(args.windows_per_item), "--sleep",
-                   str(args.sleep[0]), str(args.sleep[1])]
+                   str(args.sleep[0]), str(args.sleep[1]),
+                   "--min-free-gib", str(args.min_free_gib)]
         print("archive-wave command: " + json.dumps(command), file=sys.stderr, flush=True)
         result = subprocess.run(command, cwd=REPO, check=False)
         # A fetch can return 1 after a complete chunk of failed items; earlier
         # rows may still have produced sections, so crop them first.
-        pending_path, dropped = prefilter_pending(
-            args.work, args.data_root, args.batch, args.min_free_gib,
-            args.min_eye_frac)
-        if pending_path is not None:
-            cropped = crop_pending(args.work, args.data_root, args.batch,
-                                   args.min_free_gib, register)
-            if cropped:
-                return cropped
-        if dropped:
-            print(f"archive-wave: face-size gate dropped {dropped} sections",
-                  file=sys.stderr, flush=True)
+        cropped = crop_chunk(args, register)
+        if cropped:
+            return cropped
         if result.returncode:
             return result.returncode
         print(f"archive-wave: completed chunk {offset // args.chunk + 1} ({count} new candidates)",

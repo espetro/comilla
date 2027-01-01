@@ -27,6 +27,8 @@ Also rejected on sight during this pass: TED-derived video (CC BY-NC-ND), C-SPAN
 
 Register rows added (both `candidate`): the `gov.*` federal-film subset and the broader permissive-upload subset. `crop_video.py` will refuse these rows until a row is promoted to `accepted`, which is the intended gate — promotion needs the adversarial checks above (per-collection review, caption-kind audit) done first.
 
+Update 2027-01-01: the fetcher no longer cuts sections. It downloads the whole source and `crop_video.py` decodes each window from it; range cuts remain only for sources above `--max-source-mb`. See `tools/vsr_data/README.md`.
+
 ## Open questions (defaults chosen)
 
 - **Are `gov.house.*` captions official or ASR?** The only subtitle files in sampled items are named `*.asr.srt`; treated as ASR (`caption_kind: "auto"`-equivalent) until an item with official captions is found. Default: do not count them as manual references for the M3.5 gate.
