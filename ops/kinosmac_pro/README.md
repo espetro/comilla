@@ -44,7 +44,7 @@ export REPO_URL=git@github.com:espetro/comilla.git
 git clone --filter=blob:none --sparse --branch "$BRANCH" --single-branch \
   "$REPO_URL" "$CLONE_DIR"
 git -C "$CLONE_DIR" sparse-checkout init --no-cone
-git -C "$CLONE_DIR" sparse-checkout set tools/vsr_data docs/provenance-register.md ops/kinosmac_pro
+git -C "$CLONE_DIR" sparse-checkout set /tools/vsr_data /docs/provenance-register.md /ops/kinosmac_pro
 sh "$CLONE_DIR/ops/kinosmac_pro/bootstrap.sh"
 ```
 
@@ -62,7 +62,30 @@ CLONE_DIR=/tmp/comilla-crop UNIT_DIR=/tmp/vsr-pro-unit CROP_DIR=/tmp/vsr-pro-cro
   sh "$CLONE_DIR/ops/kinosmac_pro/run_crop.sh"
 ```
 
-5. Seal the pull-back and ship it without inbound ssh. Preferred: another Orca terminal `cat`/`tar -t` check, then `gh gist` or a one-shot `python3 -m http.server` on **pro** that kinosmac curls over Tailscale (`100.65.247.71`). Taildrop (`tailscale file cp`) if both sides have it. Do not start a durable file server.
+5. Seal the pull-back and ship it without inbound ssh:
+
+```sh
+uv run --no-project --python 3.12 "$CLONE_DIR/ops/kinosmac_pro/pack_unit.py" \
+  return-pack /tmp/vsr-pro-crops /tmp/vsr-pro-crops.tar.gz
+tailscale file cp /tmp/vsr-pro-crops.tar.gz kinosmac:
+# on kinosmac:
+tailscale file get /tmp
+```
+
+`gh` on pro is a broken mise shim; do not `mise use -g`. Do not start a durable file server.
+
+Taildrop **send** from pro to `kinosmac:` completed (13 KiB). `tailscale file get` on kinosmac moved 0/0 files (inbox empty; likely needs a GUI accept). A one-shot `python3 -m http.server 8765 --bind 100.65.247.71` listened but kinosmac's curl timed out (macOS firewall). Unattended pull-back is not proven; keep crops on pro until a human accepts Taildrop or opens a port.
+
+## Spike measurements (2027-01-01)
+
+On kinosmac-pro via `orca terminal create --environment kinosmac-pro` (Orca 1.4.323, macOS 26.6.2, M1 8 GiB, 59 GiB free):
+
+- GitHub SSH clone of this branch: 270 KiB at 753 KiB/s, then 191 KiB more sparse files at 623 KiB/s.
+- ICMP to kinosmac (`100.124.56.83`): 6–15 ms, 0% loss, Tailscale **direct**.
+- Synthetic unit: 21 548 bytes (17 043 gzipped), AV1+FLAC 2 s 320×240.
+- `crop_video.py` one clip: **15.73 s real**, 2.68 s user, **165 MiB max RSS**, 0 skipped, 5.6 KiB 96×96 AV1 + 20 KiB FLAC.
+- Face landmarker already at `~/.cache/comilla` (3.6 MiB). uv resolved 20 packages in 82 ms from the existing 1.5 GiB uv cache.
+- `coordinate` missing. comilla is not an Orca project. Agent CLIs installed; crop ran in a folder-workspace terminal, not a comilla worktree.
 
 ## Coordinator placement
 

@@ -28,13 +28,13 @@ PY
 if [ ! -d "$CLONE_DIR/.git" ]; then
   git clone --filter=blob:none --sparse --branch "$BRANCH" --single-branch "$REPO_URL" "$CLONE_DIR"
   git -C "$CLONE_DIR" sparse-checkout init --no-cone
-  git -C "$CLONE_DIR" sparse-checkout set tools/vsr_data docs/provenance-register.md ops/kinosmac_pro
+  git -C "$CLONE_DIR" sparse-checkout set /tools/vsr_data /docs/provenance-register.md /ops/kinosmac_pro
 else
   git -C "$CLONE_DIR" fetch --filter=blob:none origin "$BRANCH"
   git -C "$CLONE_DIR" checkout "$BRANCH"
   git -C "$CLONE_DIR" pull --ff-only origin "$BRANCH"
   git -C "$CLONE_DIR" sparse-checkout init --no-cone
-  git -C "$CLONE_DIR" sparse-checkout set tools/vsr_data docs/provenance-register.md ops/kinosmac_pro
+  git -C "$CLONE_DIR" sparse-checkout set /tools/vsr_data /docs/provenance-register.md /ops/kinosmac_pro
 fi
 
 printf 'clone=%s rev=%s\n' "$CLONE_DIR" "$(git -C "$CLONE_DIR" rev-parse --short HEAD)"
