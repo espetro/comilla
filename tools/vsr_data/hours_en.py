@@ -334,6 +334,33 @@ def peertube_pool_hours(bulk: Path) -> tuple[float, int]:
     return frames / FPS / 3600, clips
 
 
+def archive_gov_hours(bulk: Path) -> tuple[float, int, float]:
+    """Internet Archive gov.* crops kept in the per-wave batch trees.
+
+    The hearings are wide shots, so the face gate drops most sections. What does
+    get through is cropped with a transcript, so those hours count as Pool hours
+    and as open-vocab labeled hours at the same time.
+    """
+    frames = 0
+    clips = 0
+    labeled_frames = 0
+    seen: set[str] = set()
+    manifests = sorted(bulk.glob("vsr-ia-*/data/*/manifest.jsonl"))
+    manifests += sorted(bulk.glob("comilla-gov-*/data/*/manifest.jsonl"))
+    for manifest in manifests:
+        for row in jsonl(manifest):
+            cid = str(row.get("clip_id") or "")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            clips += 1
+            n = int(row.get("frames") or 0)
+            frames += n
+            if str(row.get("text") or row.get("transcript") or "").strip():
+                labeled_frames += n
+    return frames / FPS / 3600, clips, labeled_frames / FPS / 3600
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--root", type=Path,
@@ -356,6 +383,7 @@ def main() -> int:
     grid_hours, grid_clips, grid_speakers = crop_batch_hours(grid_manifest)
     ami_hours, ami_clips, ami_speakers = crop_batch_hours(ami_manifest)
     pt_hours, pt_clips = peertube_pool_hours(args.bulk_root)
+    ia_hours, ia_clips, ia_labeled_hours = archive_gov_hours(args.bulk_root)
     if grid_speakers & HOLD_OUT:
         raise SystemExit(f"GRID hold-out speakers leaked into training crops: {sorted(grid_speakers & HOLD_OUT)}")
     overlap = ssl_videos & lab_videos
@@ -368,7 +396,7 @@ def main() -> int:
         shared_seconds += overlap_seconds(ssl_sections.get(video, []), lab_sections.get(video, []))
     shared_hours = shared_seconds / 3600
     ssl_only = max(0.0, ssl_hours - shared_hours)
-    pool_hours = round(ssl_only + lab_hours + bootstrap + pt_hours, 4)
+    pool_hours = round(ssl_only + lab_hours + bootstrap + pt_hours + ia_hours, 4)
     used = collect_used_ids(root, ssl_videos | lab_videos)
     dump_jsonl(root / "english-used-ids.jsonl", used)
     ledger_added = merge_drop_ledger(root, args.bulk_root)
@@ -379,7 +407,7 @@ def main() -> int:
         "pool_hours": pool_hours,
         "unlabeled_hours": round(ssl_hours, 4),
         "unlabeled_hours_unique": round(ssl_only, 4),
-        "openvocab_labeled_hours": round(lab_hours, 4),
+        "openvocab_labeled_hours": round(lab_hours + ia_labeled_hours, 4),
         "bootstrap_labeled_hours": round(bootstrap, 4),
         "synth_hours": 0.0,
         "videos_ssl": len(ssl_videos),
@@ -392,6 +420,8 @@ def main() -> int:
         "grid_clips": grid_clips,
         "ami_clips": ami_clips,
         "peertube_clips": pt_clips,
+        "archive_gov_clips": ia_clips,
+        "archive_gov_labeled_hours": round(ia_labeled_hours, 4),
         "captioned_videos": len(captioned_videos),
         "captioned_hours": round(captioned_hours, 4),
         "eval_holdout_speakers": sorted(HOLD_OUT),
@@ -401,12 +431,12 @@ def main() -> int:
             "autoavsr-v4": round(lab_hours, 4),
             "grid": round(grid_hours, 4),
             "ami": round(ami_hours, 4),
-            "archive-gov": 0.0,
+            "archive-gov": round(ia_hours, 4),
             "peertube": round(pt_hours, 4),
             "synth": 0.0,
         },
         "drop_ledger_rows_added": ledger_added,
-        "note": "pool_hours is ssl(unique, shared labeled spans removed)+v4+GRID+AMI+peertube-staging",
+        "note": "pool_hours is ssl(unique, shared labeled spans removed)+v4+GRID+AMI+peertube-staging+archive-gov",
     }
     dump_json(root / "hours-en.json", summary)
     print(json.dumps(summary, indent=2))
