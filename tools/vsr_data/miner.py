@@ -184,7 +184,7 @@ class Failures:
 
 
 def run(config: Config, sources: Path, register: Path, shard: tuple[int, int], landmarks) -> None:
-    failures, started = Failures(), time.monotonic()
+    failures, started = Failures(config.max_fetch_failures), time.monotonic()
     for attempted, row in enumerate(pending(sources, register, config, shard)):
         if sp.mine_budget_hit(attempted, config.max_videos, started, config.max_minutes):
             return
@@ -205,7 +205,7 @@ def run(config: Config, sources: Path, register: Path, shard: tuple[int, int], l
 
 def acquire_stage(config: Config, sources: Path, register: Path, shard: tuple[int, int]) -> None:
     staged = config.work_root / "staged"
-    failures, started, attempted = Failures(), time.monotonic(), 0
+    failures, started, attempted = Failures(config.max_fetch_failures), time.monotonic(), 0
     for row in pending(sources, register, config, shard):
         item = staged / row["video_id"]
         if (item / "row.json").is_file():

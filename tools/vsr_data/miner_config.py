@@ -34,6 +34,7 @@ class Config:
     max_minutes: float
     max_staged: int
     idle_exit_s: float
+    max_fetch_failures: int
     scheduler: str
     slots: dict[str, str]
     # Where a second host's results travel. Validated and shown by `plan`; nothing copies yet.
@@ -93,7 +94,7 @@ def parse(data: dict) -> Config:
     paths = _table(data, "paths", ("pool_root", "work_root", "cache_root", "model_cache"))
     workers = _table(data, "workers", STAGES)
     limits = _table(data, "limits", ("min_free_gib", "max_videos", "max_minutes", "max_staged",
-                                     "idle_exit_s"))
+                                     "idle_exit_s"), ("max_fetch_failures",))
     queue = _table(data, "queue", ("scheduler",), tuple(f"{s}_slot" for s in STAGES))
     transfer = _table(data, "transfer", (), ("outbox", "inbox"))
     scheduler = queue["scheduler"]
@@ -116,6 +117,7 @@ def parse(data: dict) -> Config:
         max_minutes=_number(limits["max_minutes"], "limits.max_minutes", 0),
         max_staged=_int(limits["max_staged"], "limits.max_staged", 1),
         idle_exit_s=_number(limits["idle_exit_s"], "limits.idle_exit_s", 0),
+        max_fetch_failures=_int(limits.get("max_fetch_failures", 5), "limits.max_fetch_failures", 1),
         scheduler=scheduler,
         slots=slots,
         outbox=_path(transfer["outbox"], "transfer.outbox") if "outbox" in transfer else None,

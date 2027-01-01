@@ -1502,6 +1502,7 @@ class MinerConfig(unittest.TestCase):
                 ({"workers__segment": 0}, "workers.segment"),
                 ({"workers__publish": True}, "workers.publish"),
                 ({"limits__min_free_gib": 0}, "limits.min_free_gib"),
+                ({"limits__max_fetch_failures": 0}, "limits.max_fetch_failures"),
                 ({"limits__min_free_gb": 5}, "unknown key limits.min_free_gb"),
                 ({"queue__scheduler": "cron"}, "queue.scheduler"),
                 ({"queue__segment_slot": ""}, "queue.segment_slot"),
@@ -1521,6 +1522,9 @@ class MinerConfig(unittest.TestCase):
 
     def test_plan_takes_counts_and_slots_from_the_config(self):
         config = mc.parse(miner_settings(Path("/data/miner")))
+        self.assertEqual(config.max_fetch_failures, 5)
+        self.assertEqual(mc.parse(miner_settings(Path("/data/miner"), limits__max_fetch_failures=3))
+                         .max_fetch_failures, 3)
         lines = miner.plan(config, Path("c.toml"), Path("s.jsonl"), staged=True)
         self.assertEqual(len(lines), 4)
         self.assertIn("--slot yt-fetch", lines[0])

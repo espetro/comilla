@@ -25,6 +25,7 @@ max_videos = 200
 max_minutes = 720
 max_staged = 4
 idle_exit_s = 900
+max_fetch_failures = 3
 
 [queue]
 scheduler = "none"

@@ -25,6 +25,7 @@ max_videos = 500   # 0: no cap
 max_minutes = 720  # 0: no cap
 max_staged = 8     # videos downloaded and not yet published (400 MB each at most)
 idle_exit_s = 900
+max_fetch_failures = 3  # bot-check/transient streak; terminal unavailable videos do not count
 
 [queue]
 scheduler = "coordinate"

@@ -321,7 +321,7 @@ The pool is unlabeled only. Its rows carry `unlabeled: true` and live in `pool_m
 
 ### Per-machine configuration (`miner.py`, spike)
 
-`miner.py` runs the same mining code as stages and reads everything machine-specific from one TOML file in `ops/miner/`: pool, work, cache and model paths, volumes that must be mounted, worker counts, limits, free-disk floor and queue slots. Crop geometry, face gates and output formats are not configurable. `ssl_pool.py mine` is unchanged and can share a pool with it.
+`miner.py` runs the same mining code as stages and reads everything machine-specific from one TOML file in `ops/miner/`: pool, work, cache and model paths, volumes that must be mounted, worker counts, limits, fetch-failure threshold, free-disk floor and queue slots. Crop geometry, face gates and output formats are not configurable. `ssl_pool.py mine` is unchanged and can share a pool with it.
 
 ```bash
 uv run tools/vsr_data/miner.py check --config ops/miner/local.toml
