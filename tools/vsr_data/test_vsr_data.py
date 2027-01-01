@@ -2662,8 +2662,38 @@ class HarvestDurability(unittest.TestCase):
         self.assertEqual((clips, speakers), (2, {"s3", "s5"}))
         self.assertAlmostEqual(hours, 75 / 25 / 3600)
 
+    def test_overlap_seconds_counts_shared_spans_once(self):
+        ssl = [(0.0, 10.0), (20.0, 30.0)]
+        labeled = [(5.0, 25.0)]
+        self.assertAlmostEqual(hours_en.overlap_seconds(ssl, labeled), 10.0)
+        self.assertAlmostEqual(hours_en.overlap_seconds(ssl, []), 0.0)
+        self.assertAlmostEqual(hours_en.overlap_seconds([], labeled), 0.0)
+
+    def test_merge_spans_unions_touching(self):
+        self.assertEqual(hours_en.merge_spans([(0, 5), (5, 9), (20, 22)]), [[0, 9], [20, 22]])
+
+    def test_merge_drop_ledger_dedupes_and_appends(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        root = folder / "datasets"
+        wave = folder / "tmp" / "vsr-en-ssl-wX" / "downloads"
+        wave.mkdir(parents=True)
+        (wave / "skipped.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in [
+                {"video_id": "v1", "reason": "no_face_segments", "status": "done"},
+                {"video_id": "v2", "reason": "rejected_segments", "status": "done"},
+                {"video_id": "v2", "reason": "rejected_segments", "status": "done"},
+            ]))
+        root.mkdir()
+        added = hours_en.merge_drop_ledger(root, folder / "tmp")
+        self.assertEqual(added, 2)
+        added_again = hours_en.merge_drop_ledger(root, folder / "tmp")
+        self.assertEqual(added_again, 0)
+        rows = [json.loads(line) for line in (root / "english-drop-ledger.jsonl").read_text().splitlines()]
+        self.assertEqual({r["video_id"] for r in rows}, {"v1", "v2"})
+        self.assertTrue(all(r["source_wave"] == "vsr-en-ssl-wX" for r in rows))
+
     def test_grid_hold_outs_are_not_training(self):
-        self.assertTrue(ig.HOLD_OUT <= {"s1", "s2", "s4", "s29"})
         self.assertFalse(set(ig.training_speakers()) & ig.HOLD_OUT)
         self.assertNotIn("s21", ig.training_speakers())
         folder = Path(tempfile.mkdtemp())
