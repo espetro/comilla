@@ -23,6 +23,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import wave
@@ -1434,6 +1435,26 @@ class PoolMerge(unittest.TestCase):
             self.assertEqual(second["rows_imported"], 0)
             self.assertEqual(second["rows_skipped"], 1)
             self.assertEqual(len(sp_.jsonl(target / sp_.MANIFEST)), 1)
+
+    def test_pack_round_trips_a_remote_pool_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "remote"
+            target = root / "target"
+            source.mkdir()
+            target.mkdir()
+            row = self.make_batch(source)
+            packed = pm.pack_pool(source, root / "batch.tar.gz")
+            self.assertEqual(packed["rows"], 1)
+            incoming = root / "incoming"
+            incoming.mkdir()
+            with tarfile.open(root / "batch.tar.gz") as tar:
+                tar.extractall(incoming, filter="data")
+            result = pm.merge_pool(incoming / "pool", target)
+            self.assertEqual(result["rows_imported"], 1)
+            self.assertEqual((target / row["video_path"]).read_bytes(), b"video" + row["clip_id"].encode())
+            transfer = json.loads((incoming / "pool" / "transfer.json").read_text())
+            self.assertEqual(transfer["kind"], "ssl-pool-transfer-v1")
 
     def test_missing_audio_and_unsafe_paths_do_not_merge(self):
         with tempfile.TemporaryDirectory() as tmp:

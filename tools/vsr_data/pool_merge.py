@@ -5,6 +5,7 @@
 """Merge one remote SSL pool batch into the canonical pool, with media.
 
     uv run tools/vsr_data/pool_merge.py REMOTE_POOL POOL [--dry-run]
+    uv run tools/vsr_data/pool_merge.py REMOTE_POOL batch.tar.gz --pack
 
 REMOTE_POOL is a pool-shaped directory pulled back from another machine. Rows are
 imported only when their clip media and same-stem audio exist. A video already present in
@@ -20,6 +21,7 @@ import json
 import os
 import shutil
 import sys
+import tarfile
 import time
 from pathlib import Path, PurePosixPath
 
@@ -104,6 +106,45 @@ def import_rows(rows: list[dict], source: Path, target: Path, *, dry_run: bool) 
     return imported, skipped
 
 
+def pack_pool(source: Path, tar_path: Path) -> dict:
+    """Seal a pool-shaped remote batch for pull-back, without locks or temp files."""
+    source = source.resolve()
+    if not (source / ssl_pool.MANIFEST).is_file():
+        raise SystemExit(f"{source} has no {ssl_pool.MANIFEST}")
+    rows = jsonl(source / ssl_pool.MANIFEST)
+    reports = jsonl(source / ssl_pool.REPORT)
+    members = [ssl_pool.MANIFEST, ssl_pool.REPORT]
+    media = []
+    for row in rows:
+        try:
+            relative, audio_suffix = media_pair(row)
+        except ValueError:
+            continue
+        for path in (relative, relative.with_suffix(audio_suffix)):
+            if (source / path).is_file():
+                media.append(path.as_posix())
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tar_path.with_name(f".{tar_path.name}.{os.getpid()}.tmp")
+    try:
+        with tarfile.open(tmp, "w:gz") as tar:
+            for name in sorted(set(members + media)):
+                tar.add(source / name, arcname=f"pool/{name}", recursive=False)
+            meta = json.dumps({
+                "kind": "ssl-pool-transfer-v1", "rows": len(rows), "reports": len(reports),
+                "media_files": len(set(media)), "created_unix": int(time.time()),
+                "source": str(source),
+            }, sort_keys=True).encode()
+            info = tarfile.TarInfo("pool/transfer.json")
+            info.size = len(meta)
+            import io
+            tar.addfile(info, io.BytesIO(meta))
+        tmp.replace(tar_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"tar": str(tar_path), "bytes": tar_path.stat().st_size,
+            "rows": len(rows), "media_files": len(set(media))}
+
+
 def merge_pool(source: Path, target: Path, *, dry_run: bool = False) -> dict:
     source, target = source.resolve(), target.resolve()
     source_rows = jsonl(source / ssl_pool.MANIFEST)
@@ -173,11 +214,16 @@ def merge_pool(source: Path, target: Path, *, dry_run: bool = False) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="remote pool-shaped batch")
-    parser.add_argument("target", type=Path, help="canonical pool")
+    parser.add_argument("target", type=Path, help="canonical pool, or tar path with pack")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--pack", action="store_true",
+                        help="seal source into target tar.gz instead of merging it")
     args = parser.parse_args(argv)
     if not (args.source / ssl_pool.MANIFEST).is_file():
         raise SystemExit(f"{args.source} has no {ssl_pool.MANIFEST}")
+    if args.pack:
+        print(json.dumps(pack_pool(args.source, args.target), sort_keys=True))
+        return 0
     args.target.mkdir(parents=True, exist_ok=True)
     result = merge_pool(args.source.resolve(), args.target.resolve(), dry_run=args.dry_run)
     print(json.dumps({k: v for k, v in result.items() if k != "skipped"}, sort_keys=True))
