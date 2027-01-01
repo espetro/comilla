@@ -64,8 +64,13 @@ def check_space(config: Config) -> None:
 
 
 def done_ids(config: Config) -> set[str]:
+    """Videos not to start again: succeeded, or terminally unavailable at the source."""
     with sp.locked(config.pool_root):
-        return {r["video_id"] for r in sp.jsonl(config.pool_root / sp.REPORT) if r["status"] == "done"}
+        latest = {}
+        for report in sp.jsonl(config.pool_root / sp.REPORT):
+            latest[report["video_id"]] = report
+    return {video for video, report in latest.items()
+            if report["status"] == "done" or report.get("fetch") == "unavailable"}
 
 
 def mine_shard(video_id: str, shard: tuple[int, int]) -> bool:
@@ -97,20 +102,27 @@ def write_json(path: Path, value: dict) -> None:
     cv.atomic_jsonl(path, [value])  # one object, never seen half written
 
 
-def acquire(row: dict, sources: Path, item: Path) -> bool:
-    """Source acquisition: puts one video into `item`, or names the local file. False: no video."""
+def acquire_result(row: dict, sources: Path, item: Path) -> tuple[bool, str | None, str]:
+    """Acquire one video and classify a remote failure. False means there is no video."""
     shutil.rmtree(item, ignore_errors=True)  # a half-finished attempt
     item.mkdir(parents=True)
     local = row.get("video_path")
     if local:
         source = (sources.parent / local).resolve()
+        fetched = sp.FetchResult(source)
     else:
         time.sleep(random.uniform(*sp.yf.DEFAULT_SLEEP))
-        source = sp.download(row["video_id"], item)
+        fetched = sp.download_result(row["video_id"], item)
+        source = fetched.source
     if source is None or not source.is_file():
-        return False
+        return False, fetched.kind, fetched.error
     write_json(item / "row.json", {**row, "source": str(source)})
-    return True
+    return True, None, ""
+
+
+def acquire(row: dict, sources: Path, item: Path) -> bool:
+    """Source acquisition: puts one video into `item`, or names the local file. False: no video."""
+    return acquire_result(row, sources, item)[0]
 
 
 def segment(item: Path, landmarks) -> None:
@@ -158,15 +170,17 @@ def load_landmarks(config: Config):
 
 
 class Failures:
-    """Five downloads in a row that give nothing usually mean a rate limit."""
+    """Botcheck/transient downloads in a row that give nothing usually mean a rate limit."""
 
-    def __init__(self):
+    def __init__(self, limit: int = 5):
         self.row = 0
+        self.limit = limit
 
-    def count(self, ok: bool) -> None:
-        self.row = 0 if ok else self.row + 1
-        if self.row >= 5:
-            raise Pause("5 downloads failed in a row (rate limit?)")
+    def count(self, ok: bool, kind: str | None = None) -> None:
+        lane_failure = not ok and kind != "unavailable"
+        self.row = 0 if ok else self.row + int(lane_failure)
+        if self.row >= self.limit:
+            raise Pause(f"{self.limit} downloads failed in a row (rate limit?)")
 
 
 def run(config: Config, sources: Path, register: Path, shard: tuple[int, int], landmarks) -> None:
@@ -176,13 +190,17 @@ def run(config: Config, sources: Path, register: Path, shard: tuple[int, int], l
             return
         check_space(config)
         item = config.work_root / "run" / row["video_id"]
-        ok = acquire(row, sources, item)
+        ok, kind, error = acquire_result(row, sources, item)
         if ok:
             segment(item, landmarks)
             publish(item, config, register, landmarks)
         else:
-            finish(config, item, [], {"video_id": row["video_id"], "status": "failed"})
-        failures.count(ok)
+            report = {"video_id": row["video_id"], "status": "failed"}
+            if kind:
+                report["fetch"] = kind
+                report["reason"] = f"fetch {kind}: {error}"[:200]
+            finish(config, item, [], report)
+        failures.count(ok, kind)
 
 
 def acquire_stage(config: Config, sources: Path, register: Path, shard: tuple[int, int]) -> None:
@@ -201,10 +219,14 @@ def acquire_stage(config: Config, sources: Path, register: Path, shard: tuple[in
             time.sleep(POLL_S)
         check_space(config)
         attempted += 1
-        ok = acquire(row, sources, item)
+        ok, kind, error = acquire_result(row, sources, item)
         if not ok:
-            finish(config, item, [], {"video_id": row["video_id"], "status": "failed"})
-        failures.count(ok)
+            report = {"video_id": row["video_id"], "status": "failed"}
+            if kind:
+                report["fetch"] = kind
+                report["reason"] = f"fetch {kind}: {error}"[:200]
+            finish(config, item, [], report)
+        failures.count(ok, kind)
 
 
 def ready(config: Config, stage: str, shard: tuple[int, int]) -> list[Path]:

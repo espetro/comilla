@@ -1245,6 +1245,50 @@ class SslPoolSegments(unittest.TestCase):
         self.assertIsNotNone(sp_.usable({**row, "speaker_id": "../x"}, statuses))
 
 
+    def test_fetch_failure_classification_separates_lane_and_terminal_failures(self):
+        self.assertEqual(sp_.fetch_failure_kind(
+            "ERROR: Sign in to confirm you're not a bot. This helps protect our community."), "botcheck")
+        self.assertEqual(sp_.fetch_failure_kind("ERROR: HTTP Error 429: Too Many Requests"), "botcheck")
+        self.assertEqual(sp_.fetch_failure_kind("ERROR: [youtube] x: Video unavailable"), "unavailable")
+        self.assertEqual(sp_.fetch_failure_kind("ERROR: The video is no longer available"), "unavailable")
+        self.assertEqual(sp_.fetch_failure_kind("ERROR: network unreachable"), "transient")
+
+    def test_download_result_reports_the_lane_threat_first(self):
+        errors = iter(["ERROR: Video unavailable", "ERROR: Sign in to confirm you're not a bot"])
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(sp_.yf, "watch_urls", return_value=["one", "two"]), \
+                unittest.mock.patch.object(sp_.time, "sleep"), \
+                unittest.mock.patch.object(sp_.yf, "run_ytdlp",
+                                           side_effect=lambda *a, **k: subprocess.CompletedProcess(
+                                               a[0], 1, "", next(errors))) as run:
+            result = sp_.download_result("vid", Path(tmp))
+        self.assertEqual(run.call_count, 2)
+        self.assertIsNone(result.source)
+        self.assertEqual(result.kind, "botcheck")
+
+    def test_terminal_unavailable_videos_do_not_count_against_the_lane_or_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = root / "sources.jsonl"
+            row = {"video_id": "dead", "speaker_id": "spk", "license": "Creative Commons",
+                   "provenance_id": "YouTube-Commons", "labeled": []}
+            cv.atomic_jsonl(sources, [row])
+            (root / "pool").mkdir()
+            args = argparse.Namespace(sources=sources, shard=(0, 1), max_videos=10, max_minutes=0,
+                                      min_free_gib=0, max_fetch_failures=1, retry_terminal=False)
+            statuses = {"YouTube-Commons": "accepted"}
+            failure = sp_.FetchResult(None, "unavailable", "ERROR: Video unavailable")
+            with unittest.mock.patch.object(sp_, "download_result", return_value=failure), \
+                    unittest.mock.patch.object(sp_.time, "sleep"):
+                self.assertEqual(sp_.mine_sources(args, root / "pool", root / "work", statuses,
+                                                  object(), None), 0)
+                reports = sp_.jsonl(root / "pool" / sp_.REPORT)
+                self.assertEqual(reports[0]["fetch"], "unavailable")
+                self.assertIn("fetch unavailable", reports[0]["reason"])
+                self.assertEqual(sp_.mine_sources(args, root / "pool", root / "work", statuses,
+                                                  object(), None), 0)
+            self.assertEqual(len(sp_.jsonl(root / "pool" / sp_.REPORT)), 1)  # no retry, no duplicate
+
     def test_new_candidates_skip_used_and_non_cc_videos(self):
         row = {"video_id": "a", "channel_id": "ch", "license": "Creative Commons Attribution",
                "transcription_language": "en", "original_language": "en"}
@@ -1556,7 +1600,8 @@ class MinerStages(unittest.TestCase):
         remote = {k: v for k, v in self.row.items() if k != "video_path"}
         cv.atomic_jsonl(self.sources, [{**remote, "video_id": f"v{i}"} for i in range(6)])
         where = []
-        with unittest.mock.patch.object(sp_, "download", lambda video, work: where.append(work)), \
+        with unittest.mock.patch.object(sp_, "download_result",
+                                        lambda video, work: sp_.FetchResult(where.append(work), "transient", "x")), \
                 unittest.mock.patch.object(miner.time, "sleep"):
             with self.assertRaisesRegex(miner.Pause, "5 downloads failed"):
                 miner.acquire_stage(config, self.sources, self.register, (0, 1))

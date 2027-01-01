@@ -286,24 +286,73 @@ def usable(row: dict, statuses: dict[str, str]) -> str | None:
     return None
 
 
-def download(video_id: str, work: Path) -> Path | None:
+BOTCHECK_FETCH = (
+    "confirm you are not a bot",
+    "confirm you're not a bot",
+    "helps protect our community",
+    "http error 429",
+    "too many requests",
+    "rate limit",
+    "rate-limit",
+)
+UNAVAILABLE_FETCH = (
+    "video unavailable",
+    "video is unavailable",
+    "private video",
+    "video is private",
+    "has been removed",
+    "no longer available",
+    "has been terminated",
+)
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    source: Path | None
+    kind: str | None = None  # botcheck, unavailable or transient when source is None
+    error: str = ""
+
+
+def fetch_failure_kind(error: str) -> str:
+    """Classify a yt-dlp failure well enough to protect the lane and skip dead videos."""
+    text = error.lower()
+    if any(part in text for part in BOTCHECK_FETCH):
+        return "botcheck"
+    if any(part in text for part in UNAVAILABLE_FETCH):
+        return "unavailable"
+    return "transient"
+
+
+def download_result(video_id: str, work: Path) -> FetchResult:
+    """Download one video through the configured watch URLs, classifying the failure."""
     work.mkdir(parents=True, exist_ok=True)
-    last = None
+    kinds, last_error = [], ""
     for i, url in enumerate(yf.watch_urls(video_id)):
         if i:
             time.sleep(random.uniform(*yf.DEFAULT_SLEEP))
         done = yf.run_ytdlp(["-f", "b[height<=480]/b", "--max-filesize", "400M",
                              "-o", str(work / "%(id)s.%(ext)s"), url], timeout=900)
-        last = done
         matches = [p for p in work.glob("*") if p.name.startswith(f"{video_id}.")
                    and p.suffix in (".mp4", ".mkv", ".webm")]
         if not done.returncode and matches:
-            return matches[0]
+            return FetchResult(matches[0])
         err = (done.stderr or "").strip()[-200:]
+        if err:
+            last_error = err
+            kinds.append(fetch_failure_kind(err))
         print(f"fetch miss {url}: {err}", file=sys.stderr)
-    if last is not None and last.stderr:
-        print(last.stderr.strip()[-300:], file=sys.stderr)
-    return None
+    if last_error:
+        print(last_error[-300:], file=sys.stderr)
+    # A bot check is the lane-threat signal even when another frontend also reports the
+    # video as unavailable. Unavailable is terminal only when no bot check was seen.
+    kind = ("botcheck" if "botcheck" in kinds else
+            "unavailable" if "unavailable" in kinds else
+            "transient" if kinds else None)
+    return FetchResult(None, kind, last_error)
+
+
+def download(video_id: str, work: Path) -> Path | None:
+    return download_result(video_id, work).source
 
 
 @contextlib.contextmanager
@@ -377,7 +426,12 @@ def mine_sources(args: argparse.Namespace, pool: Path, work: Path, statuses: dic
                  landmarks, executor: ProcessPoolExecutor | None) -> int:
     with locked(pool):
         reports = jsonl(pool / REPORT)
-    seen = {r["video_id"] for r in reports if r["status"] == "done"}
+    latest = {}
+    for report in reports:
+        latest[report["video_id"]] = report
+    seen = {video for video, report in latest.items() if report["status"] == "done"}
+    terminal = {video for video, report in latest.items()
+                if report["status"] == "failed" and report.get("fetch") == "unavailable"}
     index, count = args.shard
     failures, attempted = 0, 0
     started = time.monotonic()
@@ -388,19 +442,24 @@ def mine_sources(args: argparse.Namespace, pool: Path, work: Path, statuses: dic
         if reason:
             print(f"skip {row.get('video_id')}: {reason}", file=sys.stderr)
             continue
-        if row["video_id"] in seen:
+        if row["video_id"] in seen or (row["video_id"] in terminal and not args.retry_terminal):
             continue
         if free_gib(pool) < args.min_free_gib:
             print(f"disk pause: under {args.min_free_gib} GiB free at {pool}", file=sys.stderr)
             return 75
         attempted += 1
         local = row.get("video_path")
+        fetch = None
         if local:
             source = args.sources.parent / local
         else:
             time.sleep(random.uniform(*yf.DEFAULT_SLEEP))
-            source = download(row["video_id"], work)
+            fetch = download_result(row["video_id"], work)
+            source = fetch.source
         report = {"video_id": row["video_id"], "status": "failed"}
+        if fetch is not None and fetch.kind:
+            report["fetch"] = fetch.kind
+            report["reason"] = f"fetch {fetch.kind}: {fetch.error}"[:200]
         new = []
         try:
             if source is not None and source.is_file():
@@ -413,12 +472,17 @@ def mine_sources(args: argparse.Namespace, pool: Path, work: Path, statuses: dic
                 for partial in work.glob("*"):
                     if partial.name.startswith(f"{row['video_id']}."):
                         partial.unlink()
-        failures = failures + 1 if source is None else 0
+        lane_failure = source is None and not local and (fetch is None or fetch.kind != "unavailable")
+        if source is not None and source.is_file():
+            failures = 0
+        elif lane_failure:
+            failures += 1
         reports = record(pool, new, report)
         log_drop(work, report, new)
         print(json.dumps(report), file=sys.stderr, flush=True)
-        if failures >= 5:
-            print("5 downloads failed in a row (rate limit?); stopping", file=sys.stderr)
+        if failures >= args.max_fetch_failures:
+            print(f"{args.max_fetch_failures} downloads failed in a row (rate limit?); stopping",
+                  file=sys.stderr)
             return 75
     print(json.dumps(summary(reports)))
     return 0
@@ -527,6 +591,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--crop-workers", type=crop_workers, default=1,
                    help=f"processes cropping one video's segments, up to {MAX_CROP_WORKERS}; "
                         "1 crops serially")
+    p.add_argument("--max-fetch-failures", type=int, default=5,
+                   help="consecutive botcheck/transient fetch failures before exiting 75")
+    p.add_argument("--retry-terminal", action="store_true",
+                   help="try again videos whose latest fetch failure was terminal unavailable")
     p.add_argument("--min-free-gib", type=float, default=5.0)
     p.add_argument("--model-cache", type=Path, default=Path.home() / ".cache" / "comilla")
     p.add_argument("--register", type=Path, default=REGISTER)
