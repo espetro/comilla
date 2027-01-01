@@ -1247,6 +1247,16 @@ class SslPoolSegments(unittest.TestCase):
         self.assertIsNotNone(sp_.usable({**row, "speaker_id": "../x"}, statuses))
 
 
+    def test_volume_mount_detection_and_required_volumes(self):
+        self.assertIsNone(sp_.volume_mount(Path("/tmp/example")))
+        self.assertEqual(sp_.volume_mount(Path("/Volumes/sddhub/agents/tmp")),
+                         Path("/Volumes/sddhub"))
+        with unittest.mock.patch.object(sp_.os.path, "ismount", return_value=False):
+            with self.assertRaises(sp_.cv.Skip):
+                sp_.require_volumes(Path("/Volumes/sddhub/agents/tmp"))
+        with unittest.mock.patch.object(sp_.os.path, "ismount", return_value=True):
+            sp_.require_volumes(Path("/Volumes/sddhub/agents/tmp"), Path("/tmp/example"))
+
     def test_fetch_failure_classification_separates_lane_and_terminal_failures(self):
         self.assertEqual(sp_.fetch_failure_kind(
             "ERROR: Sign in to confirm you're not a bot. This helps protect our community."), "botcheck")

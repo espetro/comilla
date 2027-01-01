@@ -378,6 +378,22 @@ def record(pool: Path, new: list[dict], report: dict) -> list[dict]:
     return reports
 
 
+def volume_mount(path: Path) -> Path | None:
+    """The /Volumes/<name> mount containing path, or None for internal-disk paths."""
+    parts = path.resolve().parts
+    if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
+        return Path(parts[0]) / parts[1] / parts[2]
+    return None
+
+
+def require_volumes(*paths: Path) -> None:
+    """Refuse to write into an empty /Volumes mount point after a drive drops out."""
+    mounts = {mount for path in paths if (mount := volume_mount(path)) is not None}
+    for mount in sorted(mounts):
+        if not os.path.ismount(mount):
+            raise cv.Skip(f"volume not mounted: {mount}")
+
+
 def log_drop(work: Path, report: dict, new: list[dict]) -> None:
     """Appends to work/skipped.jsonl when a video, or some of its segments, gave nothing."""
     drop = {
@@ -448,6 +464,11 @@ def mine_sources(args: argparse.Namespace, pool: Path, work: Path, statuses: dic
             continue
         if row["video_id"] in seen or (row["video_id"] in terminal and not args.retry_terminal):
             continue
+        try:
+            require_volumes(pool, work)
+        except cv.Skip as error:
+            print(f"disk pause: {error}", file=sys.stderr)
+            return 75
         if free_gib(pool) < args.min_free_gib:
             print(f"disk pause: under {args.min_free_gib} GiB free at {pool}", file=sys.stderr)
             return 75
