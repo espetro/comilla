@@ -58,6 +58,7 @@ import refetch_audio as ra
 import ssl_pool as sp_
 import ssl_wave as sw
 import peertube_fetch as pf
+import wave_report as wr
 import peertube_wave as pw
 import pool_merge as pm
 import pool_labels
@@ -2768,6 +2769,72 @@ class HarvestDurability(unittest.TestCase):
         path = folder / "rows.jsonl"
         path.write_text(json.dumps({"a": 1}) + "\n" + '{"b": 2')
         self.assertEqual([r for r in hours_en.jsonl(path)], [{"a": 1}])
+
+
+class WaveReportTest(unittest.TestCase):
+    """The per wave quality report the English hours plan asks for."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.wave = self.folder / "vsr-en-ssl-w8"
+        (self.wave / "downloads-seat0").mkdir(parents=True)
+        self.pool = self.folder / "pool"
+        self.pool.mkdir()
+
+    def write(self, path: Path, rows: list[dict]) -> None:
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_counts_stages_and_reasons(self):
+        self.write(self.wave / "sources-seat0.jsonl",
+                   [{"video_id": "v1"}, {"video_id": "v2"}])
+        self.write(self.wave / "sources-seat1.jsonl", [{"video_id": "v3"}])
+        (self.wave / "downloads-seat0" / "v1.mp4").write_bytes(b"x")
+        self.write(self.wave / "downloads-seat0" / "skipped.jsonl",
+                   [{"video_id": "v2", "status": "done", "reason": "no_face_segments",
+                     "rejected": {}, "segments": 0},
+                    {"video_id": "v3", "status": "done", "reason": "rejected_segments",
+                     "rejected": {"face lost": 2}, "segments": 5}])
+        self.write(self.pool / "pool_manifest.jsonl",
+                   [{"clip_id": "v1-a", "video_id": "v1", "frames": 100, "caption_kind": "auto"},
+                    {"clip_id": "v1-b", "video_id": "v1", "frames": 50},
+                    {"clip_id": "other", "video_id": "zz", "frames": 999}])
+
+        owner, seats = wr.wave_sources(self.wave)
+        self.assertEqual(sorted(seats), ["seat0", "seat1"])
+        self.assertEqual(len(owner), 3)
+        stages = wr.stage_counts(self.wave, self.pool, owner)
+        self.assertEqual(stages["queued_videos"], 3)
+        self.assertEqual(stages["media_on_disk"], 1)
+        self.assertEqual(stages["pooled_videos"], 1)
+        self.assertEqual(stages["pooled_clips"], 2)
+        self.assertEqual(stages["pooled_hours"], round(150 / 25 / 3600, 4))
+        self.assertEqual(stages["captioned_clips"], 1)
+        drops, _ = wr.drop_counts(self.wave)
+        self.assertEqual(drops["dropped_rows"], 2)
+        self.assertEqual(drops["by_reason"]["no_face_segments"], 1)
+        self.assertEqual(drops["rejected_segments"]["face lost"], 2)
+
+    def test_writes_the_report_next_to_the_wave(self):
+        self.write(self.wave / "sources-seat0.jsonl", [{"video_id": "v1"}])
+        out = self.wave / "quality-report.json"
+        self.assertFalse(out.exists())
+        argv = sys.argv
+        sys.argv = ["wave_report.py", "--wave", str(self.wave), "--pool", str(self.pool)]
+        try:
+            self.assertEqual(wr.main(), 0)
+        finally:
+            sys.argv = argv
+        report = json.loads(out.read_text())
+        self.assertEqual(report["wave"], "vsr-en-ssl-w8")
+        self.assertEqual(report["stages"]["queued_videos"], 1)
+        self.assertIn("as_of", report)
+
+    def test_empty_wave_is_still_a_report(self):
+        owner, _ = wr.wave_sources(self.wave)
+        stages = wr.stage_counts(self.wave, self.pool, owner)
+        self.assertEqual(stages["queued_videos"], 0)
+        self.assertEqual(stages["pooled_hours"], 0.0)
 
 
 if __name__ == "__main__":
