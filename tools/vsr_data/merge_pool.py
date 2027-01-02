@@ -13,6 +13,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -40,6 +42,18 @@ def jsonl(path: Path) -> list[dict]:
     return rows
 
 
+@contextlib.contextmanager
+def locked(pool: Path):
+    """The same exclusive hold the miners take on the manifest and the report.
+
+    The caption attach rewrites the whole manifest, so a merge that appends
+    without the lock would lose rows or interleave with that rewrite.
+    """
+    with (pool / ".lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def media_ok(path: Path) -> bool:
     """The media has to be readable, or the crop would poison the training set."""
     try:
@@ -65,51 +79,52 @@ def merge(source: Path, shared: Path, dry_run: bool) -> int:
 
     shared_manifest = shared / MANIFEST
     shared_report = shared / REPORT
-    known_clips = {row.get("clip_id") for row in jsonl(shared_manifest)}
-    known_videos = {row.get("video_id") for row in jsonl(shared_report)}
-
     source_rows = jsonl(source_manifest)
     source_report = jsonl(source / REPORT)
 
-    added_rows: list[dict] = []
-    copied = 0
-    rejected: list[str] = []
-    for row in source_rows:
-        clip_id = row.get("clip_id")
-        if not clip_id or clip_id in known_clips:
-            continue
-        relative = row.get("video_path")
-        if not relative:
-            continue
-        origin = source / relative
-        target = shared / relative
-        if not media_ok(origin):
-            rejected.append(str(clip_id))
-            continue
+    with locked(shared):
+        known_clips = {row.get("clip_id") for row in jsonl(shared_manifest)}
+        known_videos = {row.get("video_id") for row in jsonl(shared_report)}
+
+        added_rows: list[dict] = []
+        copied = 0
+        rejected: list[str] = []
+        for row in source_rows:
+            clip_id = row.get("clip_id")
+            if not clip_id or clip_id in known_clips:
+                continue
+            relative = row.get("video_path")
+            if not relative:
+                continue
+            origin = source / relative
+            target = shared / relative
+            if not media_ok(origin):
+                rejected.append(str(clip_id))
+                continue
+            if not dry_run:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(origin, target)
+                for suffix in (".flac", ".wav"):
+                    audio = origin.with_suffix(suffix)
+                    if audio.is_file():
+                        shutil.copy2(audio, target.with_suffix(suffix))
+            copied += 1
+            added_rows.append(row)
+
+        added_report = []
+        for row in source_report:
+            video_id = row.get("video_id")
+            if not video_id or video_id in known_videos:
+                continue
+            added_report.append(row)
+
         if not dry_run:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(origin, target)
-            for suffix in (".flac", ".wav"):
-                audio = origin.with_suffix(suffix)
-                if audio.is_file():
-                    shutil.copy2(audio, target.with_suffix(suffix))
-        copied += 1
-        added_rows.append(row)
-
-    added_report = []
-    for row in source_report:
-        video_id = row.get("video_id")
-        if not video_id or video_id in known_videos:
-            continue
-        added_report.append(row)
-
-    if not dry_run:
-        with shared_manifest.open("a", encoding="utf-8") as handle:
-            for row in added_rows:
-                handle.write(json.dumps(row) + "\n")
-        with shared_report.open("a", encoding="utf-8") as handle:
-            for row in added_report:
-                handle.write(json.dumps(row) + "\n")
+            with shared_manifest.open("a", encoding="utf-8") as handle:
+                for row in added_rows:
+                    handle.write(json.dumps(row) + "\n")
+            with shared_report.open("a", encoding="utf-8") as handle:
+                for row in added_report:
+                    handle.write(json.dumps(row) + "\n")
 
     print(json.dumps({
         "source_manifest_rows": len(source_rows),
