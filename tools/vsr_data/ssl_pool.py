@@ -376,7 +376,13 @@ def download_result(video_id: str, work: Path) -> FetchResult:
         if err:
             last_error = err
             kinds.append(fetch_failure_kind(full_error))
-        print(f"fetch miss {url}: {err}", file=sys.stderr)
+        else:
+            # yt-dlp said nothing at all. That is not a lane threat, it is one
+            # video that produced no file and no reason, so it must not stop the
+            # seat the way a rate limit does.
+            last_error = "silent fetch, no error output"
+            kinds.append("silent")
+        print(f"fetch miss {url}: {err or last_error}", file=sys.stderr)
     if last_error:
         print(last_error, file=sys.stderr)
     # A bot check is the lane-threat signal even when another frontend also reports the
@@ -384,6 +390,7 @@ def download_result(video_id: str, work: Path) -> FetchResult:
     kind = ("botcheck" if "botcheck" in kinds else
             "unavailable" if "unavailable" in kinds else
             "restricted" if "restricted" in kinds else
+            "silent" if "silent" in kinds else
             "transient" if kinds else None)
     return FetchResult(None, kind, last_error)
 
@@ -396,9 +403,13 @@ def lane_failure(source: Path | None, local: bool, fetch: FetchResult | None) ->
     """Whether this video counts against the lane.
 
     A per-video gate (age, members-only, geo, dead account) says nothing about the
-    lane, so it must not stop the seat the way a rate limit does.
+    lane, so it must not stop the seat the way a rate limit does. A silent fetch,
+    where yt-dlp said nothing at all, is the same case: one video, no reason,
+    no lane threat.
     """
-    return source is None and not local and (fetch is None or fetch.kind not in TERMINAL_FETCH)
+    if source is None and not local and fetch is not None:
+        return fetch.kind not in TERMINAL_FETCH and fetch.kind != "silent"
+    return source is None and not local
 
 
 def terminal_failure(report: dict) -> bool:
