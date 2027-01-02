@@ -502,3 +502,31 @@ Next:
 - Decide the text-only pseudo-label policy: train a small stage on the 26.7 h quarantine band and measure held-out WER, or wait for a real active-speaker model. The conversion recipe is in the 04:25 entry.
 - Let job 1363 claim `mps:gpu` once the tiny-tts workstream releases it; do not start a second English trainer.
 - The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
+
+## State as of 2027-01-02 04:50 CET
+
+The hours were never going to reach 400 h, and the reason was not the rate. It was the candidate runway.
+
+The union of every English candidate file in play held 7,627 unique videos, of which 2,464 were still unused, and 2,431 of those sat in the single file the supervisor draws from (`vsr-en-ssl-w3/ranked-rest3.jsonl`). The pool report says 1,141 of 1,721 mined videos produced clips, for 95.68 pool hours, so a mined video is worth 0.0556 pool hours and a pooled video 0.0839. At that yield the 2,464 remaining candidates were worth about 137 pool hours, which puts the ceiling of the whole harvest near 258 h: the 200 h milestone was reachable and the 300 h and 400 h milestones were not. A faster seat would only have reached the ceiling sooner.
+
+The corpus is much larger than the candidate files. `PleIAs/YouTube-Commons` is public, and shards `cctube_0` to `cctube_14` were already cached locally under `/Volumes/sddhub/agents/cache/huggingface/hub/datasets--PleIAs--YouTube-Commons`. The new tool `tools/vsr_data/rank_corpus_shards.py` re-ranks those shards with the repo's own `candidate_filter.score_row`, so a row it keeps is a row the earlier filter would have kept and the output order matches `candidate_filter.rank_rows`, score descending and then `video_id` ascending. It drops the ids in `english-used-ids.jsonl`, so a video that was fetched, failed or was emptied by the face gate is never offered again. Shards stream one at a time through a bounded top-K heap, because the transcript column makes a whole shard far too large to hold in memory.
+
+The first attempt dumped the full corpus to a 9 GB JSONL file and was killed. The second attempt hung for ten minutes on a stalled CloudFront connection for a shard that was not cached, so the tool now resolves a shard from the cache first and takes `--local-only` to skip anything it would have to fetch. With that, shards 0 to 14 gave **52,260 fresh candidates**, from 699,433 scanned rows, in 2 minutes 37 seconds. Shard 13 is not cached and was skipped, which is the right trade: a missing shard is not worth a stalled download.
+
+The file is written in fourteen chunks of 4,000 rows under `/Volumes/sddhub/agents/tmp/vsr-en-candidates/chunks/` and symlinked into `/Volumes/sddhub/agents/tmp/comilla-yt-bulk/`, so the caption sidecar rebuild finds the new videos and they carry their transcript without a YouTube request. The tool and its eight regression tests are commit `4693819`.
+
+The supervisor now draws from the new chunks with `ranked-rest3.jsonl` as the fallback, and it hands each seat a list that no other seat holds. Two details were wrong before and both cost hours. The supervisor read the whole 816 MB candidate file into memory to build a seat list; it now streams the rows and writes only what a seat needs, the video id, the speaker, the license and the provenance, so a seat's sources file stays a few hundred kilobytes instead of tens of megabytes. And the ids a seat was handed were not treated as spent, so two seats starting close together took the same top of the list and cropped the same videos; `handed_out_ids()` now treats them as spent, and `sources_overlap()` catches the case that already slipped through, which is exactly what happened to the two w8 seats. Their two sources files held the same 500 videos, so both miners were doing the same work. The w8-0 seat was cancelled and the supervisor restarted as job 1397 with the overlap check in place.
+
+Both changes live in the supervisor, `/Volumes/sddhub/agents/tmp/vsr-en-ssl-w9/seat-supervisor.py`, so they are not committed. The supervisor also refreshes the corpus-transcript caption sidecar on every recount, throttled to once every two hours, because a newly mined video carries a transcript only if the sidecar knows it and the captioned band would otherwise lag the pool by whatever was mined in between.
+
+The numbers at this moment: pool **127.315 h** at the 03:45:34Z recount, unlabeled unique 99.5957 h, 1,215 SSL videos, 5,871 used ids, pool manifest 33,430 rows. Milestones 50 h and 100 h are done; 200, 300 and 400 h are open. The rate is 3.7 to 5.7 pool hours per wall hour depending on the seat count, and 200 h is roughly 73 pool hours away, which at 4.25 pool hours per wall hour is about 18 wall hours.
+
+The open-vocab labeled band has not moved and is still 1.5596 h against a target of 20 to 50 h. The cause is unchanged and documented above: the speaker and sync gate is unusable, with a held-out AUC of 0.794 on the GRID control and 0.673 on the in-domain pool-swap control, both under the 0.80 floor, and the sync score correlates with the text mismatch at Pearson -0.021. The quarantined text-only tier holds 26.745 h and is not counted in the headline numbers by design.
+
+Next:
+
+- Watch the supervisor add the second seat. Job 1397 is running it, the w8-1 seat is mining, and the twenty minute start spacing holds the next one to about 05:02. The new seat must take a fresh list from the new chunks, so the log should show a `built vsr-en-ssl-w12 sources` line and the new wave's sources file must not overlap the w8 one.
+- Decide the face gate, still the largest lever on the rate: keep exactly-one, or let the SSL miner pass `track-largest` and re-crop the 6.8 h of video that was fetched and dropped for `no_face_segments`. It is a quality decision and the sync gate that would catch a wrong face is dead.
+- Decide the text-only pseudo-label policy: train a small stage on the 26.7 h quarantine band and measure held-out WER, or wait for a real active-speaker model. The conversion recipe is in the 04:25 entry.
+- Let job 1363 claim `mps:gpu` once the tiny-tts workstream releases it; do not start a second English trainer.
+- The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
