@@ -372,3 +372,24 @@ Next:
 - The 100 h SSL stage is job 1363, queued behind the caption lane on `mps:gpu`.
 - The 200 h gate needs open-vocab labeled hours, which come from the clip-level labels the caption lane is producing.
 - The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
+
+## State as of 2027-01-02 01:40 CET
+
+The offload lane came back. The pool on kinosmac-pro was not lost: it held 541 clips of 83 videos, 286 MB of AV1 crops with FLAC audio, harvested on that host's own network. It sat outside the ladder because `/Volumes/sddhub` is not mounted there and nothing pulled it home. The pool was packaged on the offload host, served over the tailnet and fetched here, and the 541 clips were merged into the shared pool. The pool ladder went from 110.32 h to 113.98 h on that merge alone, and the local lanes added more on top, so the recount at 01:29 reads 114.52 h.
+
+The merge is a repo tool now, `tools/vsr_data/merge_pool.py`. It dedupes by clip id, so it can be rerun over the same source pool without changing anything, it appends only the rows the shared pool does not have, and it refuses to copy a media file that ffprobe cannot read. A crop that does not decode must never reach the training set, and a half written tarball is exactly how that happens.
+
+The transfer is a pipeline now, not a one off. On the offload host three coordinate jobs run: the pool is served over the tailnet on port 8899, a repack job writes a fresh tarball every fifteen minutes under a timestamped name and repoints a symlink at it so a pull never sees a half written archive, and a seat script opens a new miner after the cooldown. On this machine `pull-pro-pool.sh` runs as coordinate job 1372: it pulls the newest tarball, merges it and recounts the ladder, then sleeps for fifteen minutes. The offload host's coordinate daemon was down, so the jobs queued and did nothing; the daemon was started there and the jobs re-enqueued with absolute paths, because the queue spawns the command verbatim and a relative path fails with "spawn failed".
+
+The offload seat waits out a ninety minute cooldown before it opens a new YouTube miner, because that host took six refusals at 00:57. Its miner skips the videos already in its pool report, so the seat resumes the wave of 2,217 sources rather than refetching what it already mined. It now runs two seats, shards 2 and 3, which is the scale-out the harvest rules ask for after a refusal: a different network, not another miner on the same address.
+
+The local lane is unchanged and healthy. Two seats mine, wave 8 seat 0 and wave 9 seat 1, and the supervisor recounts every thirty minutes. The seat supervisor's memory gate was loosened earlier this session, so the supervisor can seat two more miners as soon as its sixty minute bot check cooldown expires at about 02:03. The caption lane holds the `yt-fetch` slot and the GPU ASR pass is at 5,120 of 10,211 chunks.
+
+Recount at 00:27:05Z after the merge: pool 113.98 h, unlabeled unique 86.26 h, open-vocab labeled 1.56 h, bootstrap labeled 25.81 h, synth 0 h. The ladder is 50 h and 100 h done, and 200 / 300 / 400 h open. 200 h is 85.5 pool hours away.
+
+Next:
+
+- The harvest is the critical path and it now runs on two networks. Two local seats give about 2.1 pool hours per wall hour, four give about 4.2, and the offload host adds a slow lane of its own.
+- The 100 h SSL stage is job 1363, queued behind the caption lane on `mps:gpu`.
+- The 200 h gate needs open-vocab labeled hours, which come from the clip-level labels the caption lane is producing.
+- The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
