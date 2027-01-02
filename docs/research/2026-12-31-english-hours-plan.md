@@ -473,3 +473,28 @@ Next:
 - Let job 1363 claim `mps:gpu` once the tiny-tts workstream releases it; do not start a second English trainer.
 - Let supervisor job 1389 add seats on its own gates and leave pull lane 1372 alone; watch disk (76 GiB free) and swap.
 - The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
+
+## State as of 2027-01-02 04:35 CET
+
+The order of work is complete and the harvest did need a stall fix, which is now in the repo.
+
+Re-verified against the checklist. The fingerprint sidecar holds 32,603 rows against a 32,640-row pool manifest and `labeled_fingerprint_missing` is 0. The used-id index holds 5,859 ids. GRID has 28,950 rows across 29 speakers and AMI 1,363 rows across 32 speakers, and neither file carries s1, s2, s4 or s29. The Apache smoke exited 0 again, loading the Apache-2.0 RecoVox autoavsr checkpoint with 767 tensors. New crops are AV1 96x96 with a same-stem 16 kHz mono FLAC, and the drop ledger stays append-only.
+
+The stall was a misclassification rather than a rate limit. yt-dlp prints the same cookie hint for a per-video access gate as it prints for a real bot check, and the classifier looked for that hint, so an age-gated video (`J55H10p1a9A`, "Sign in to confirm your age") and a members-only video (`aHHSeC8esTE`) each looked like a refused client. The w8 seat0 miner stopped with exit 75 after three such failures, and the seat supervisor read the same line as a refusal and froze every seat for sixty minutes. Sixteen of the nineteen botcheck rows in the drop ledger are age gates and three are real bot checks, so the freeze was the normal case and not the exception. A second seat died the same way on videos whose media is gone: one answered with a 404 and one with no matching format, while a 403 is what a refused client answers with and stays a lane failure.
+
+The repo fix is in `ssl_pool.py` and `miner.py`. A per-video gate now carries its own kind, `restricted`: terminal, because no cookie opens it, and it does not count against the lane. A missing media file and a missing format are `unavailable`, also terminal. A real bot check and a 429 stay `botcheck`. `tools/vsr_data/test_fetch_kinds.py` holds the eight regression tests, commits `9d1b3be` and `6e48bcd`, and the full `test_vsr_data.py` suite passes after both.
+
+The supervisor needed the matching change and it lives outside the repo at `/Volumes/sddhub/agents/tmp/vsr-en-ssl-w9/seat-supervisor.py`, so that part is not committed. It now tells a per-video gate from a refusal when it reads the seat logs, and it drops a cooldown that no log backs any more, because a seat log is truncated when its seat restarts and the line that froze the harvest can be gone while the cooldown still sits in the state. The sixty minute back-off after a real refusal is unchanged.
+
+The seat supervisor was handed over by parallel sessions several times, jobs 1389, 1392, 1394 and 1395. The false cooldown in `/tmp/vsr-en-supervisor.json` was cleared and the supervisor restarted as job 1395, which is running now. One seat, w8-1 as job 1387, is mining at this moment. The next seat is held by the supervisor's own twenty minute start spacing and by the pending entry left over from the failed w8-0 job, so it lands around 04:38.
+
+Numbers from the recount at 03:31:06Z: pool 126.4586 h, unlabeled unique 98.7393 h, unlabeled total 100.0734 h, captioned 100.0734 h over 1,207 videos, open-vocab labeled 1.5596 h, bootstrap labeled 25.807 h, synth 0 h, 1,207 SSL videos, 5,859 used ids, 460 labeled clips, GRID 28,950 and AMI 1,363 unchanged. Milestones are 50 h and 100 h done, 200, 300 and 400 h open. 200 h is 73.5 pool hours away, 300 h is 173.5 and 400 h is 273.5. The three-seat lane was adding about 4.25 pool hours per wall hour before the stalls, so 200 h is about 18 wall hours away, 300 h about 41 and 400 h about 65.
+
+Next:
+
+- Commit this log entry as a docs commit. Leave the sibling WIP files (`crop_video.py`, `ssl_captions.py`, `test_ssl_captions.py`, `test_vsr_data.py`, `robustness.py`, `ssl_async.py`, `test_ssl_async.py`) untouched and unstaged. `ssl_async.py` keeps its own copy of the lane failure rule and still counts a per-video gate as a failure, so its owner needs the same rule.
+- Watch the seats come back. Job 1395 should start one around 04:38 and the pool should keep growing, and the rate matters more now than the cooldown.
+- Decide the face gate, still the largest lever on the rate: keep exactly-one, or let the SSL miner pass `track-largest` and re-crop the 6.8 h of video that was fetched and dropped for `no_face_segments`. It is a quality decision and the sync gate that would catch a wrong face is dead.
+- Decide the text-only pseudo-label policy: train a small stage on the 26.7 h quarantine band and measure held-out WER, or wait for a real active-speaker model. The conversion recipe is in the 04:25 entry.
+- Let job 1363 claim `mps:gpu` once the tiny-tts workstream releases it; do not start a second English trainer.
+- The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
