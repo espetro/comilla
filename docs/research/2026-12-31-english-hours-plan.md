@@ -385,6 +385,8 @@ The offload seat waits out a ninety minute cooldown before it opens a new YouTub
 
 The local lane is unchanged and healthy. Two seats mine, wave 8 seat 0 and wave 9 seat 1, and the supervisor recounts every thirty minutes. The seat supervisor's memory gate was loosened earlier this session, so the supervisor can seat two more miners as soon as its sixty minute bot check cooldown expires at about 02:03. The caption lane holds the `yt-fetch` slot and the GPU ASR pass is at 5,120 of 10,211 chunks.
 
+The corpus caption sidecar was rebuilt from the same candidate files the miners use, with the offload wave's candidate file added last so no existing caption changed. The sidecar now covers 1,095 of the 1,095 pool videos, the caption attach wrote the caption kind, digest and text path onto 5,207 pool rows, and the captioned band grew from 74.94 h to 89.06 h. The merged offload clips hold the fetch contract: AV1 video in a 96x96 gray frame with FLAC audio at 16 kHz, checked with ffprobe on the crop itself.
+
 Recount at 00:27:05Z after the merge: pool 113.98 h, unlabeled unique 86.26 h, open-vocab labeled 1.56 h, bootstrap labeled 25.81 h, synth 0 h. The ladder is 50 h and 100 h done, and 200 / 300 / 400 h open. 200 h is 85.5 pool hours away.
 
 Next:
