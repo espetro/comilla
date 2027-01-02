@@ -253,9 +253,20 @@ def parse_words(raw: str) -> tuple[str, list[tuple[float, float | None, str]]]:
         start = event["tStartMs"] / 1000
         length = (event.get("dDurationMs") or 0) / 1000
         if auto:
+            # Some tracks split words across segments ("TH", "E "), so a segment that
+            # does not start after a space continues the word before it.
+            token, at = "", start
             for seg in event["segs"]:
-                for token in str(seg.get("utf8", "")).split():
-                    words.append((start + (seg.get("tOffsetMs") or 0) / 1000, None, token))
+                offset = start + (seg.get("tOffsetMs") or 0) / 1000
+                for char in str(seg.get("utf8", "")):
+                    if not char.isspace():
+                        at = at if token else offset
+                        token += char
+                    elif token:
+                        words.append((at, None, token))
+                        token = ""
+            if token:
+                words.append((at, None, token))
         else:
             tokens = "".join(str(g.get("utf8", "")) for g in event["segs"]).split()
             total = sum(len(t) + 1 for t in tokens)
@@ -309,6 +320,11 @@ SEARCH = {"head_s": [-0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3],
           "max_word_s": [0.4, 0.7, 1.0, 1.5]}
 VIDEO_OFFSETS = [-0.5, -0.25, 0.0, 0.25, 0.5]
 PASS_AT = av.DEFAULT_PASS
+# Caption timestamps are approximate and cuts are on faces, so words this close to either
+# edge may be counted in or out. Not searched: a wider window can only raise the pass rate,
+# so the tuner would always push it to the maximum.
+EDGE_S = 0.5
+EDGE_TRY_BELOW = 0.5  # a caption this far off is not an edge problem
 HOLDOUT_ONE_IN = 3
 SEARCH_CLIPS = 600  # the search costs clips x settings; held-out scoring uses all
 
@@ -340,14 +356,31 @@ class Judge:
         self.tracks, self.asr, self.cache = tracks, asr, {}
 
     def score(self, clip: dict, params: dict, extra: float = 0.0) -> tuple[float, bool, str]:
-        text = slice_words(self.tracks[clip["video_id"]], clip["section"], params, extra)
-        key = (clip["clip_id"], text)
+        words, (low, high) = self.tracks[clip["video_id"]], clip["section"]
+        text = slice_words(words, [low, high], params, extra)
+        wide = slice_words(words, [low - EDGE_S, high + EDGE_S], params, extra)
+        key = (clip["clip_id"], text, wide)
         if key not in self.cache:
-            s = av.score(text, self.asr[clip["clip_id"]])
-            ok = (s["asr_words"] >= av.MIN_SPEECH_WORDS and s["caption_words"] > 0
-                  and s["mismatch"] <= PASS_AT)
-            self.cache[key] = (s["mismatch"], ok)
-        return (*self.cache[key], text)
+            mismatch, ok = self._compare(clip["clip_id"], text)
+            best = text
+            if not ok and mismatch <= EDGE_TRY_BELOW:
+                every = wide.split()
+                core = len(slice_words(words, [low + EDGE_S, high - EDGE_S], params, extra).split())
+                lead = len(slice_words(words, [low - EDGE_S, low + EDGE_S], params, extra).split())
+                for i in range(lead + 1):
+                    for j in range(max(len(every) - lead - core, 0) + 1):
+                        trial = " ".join(every[i:len(every) - j])
+                        got = self._compare(clip["clip_id"], trial)
+                        if got[0] < mismatch:
+                            (mismatch, ok), best = got, trial
+            self.cache[key] = (mismatch, ok, best)
+        return self.cache[key]
+
+    def _compare(self, clip_id: str, text: str) -> tuple[float, bool]:
+        s = av.score(text, self.asr[clip_id])
+        ok = (s["asr_words"] >= av.MIN_SPEECH_WORDS and s["caption_words"] > 0
+              and s["mismatch"] <= PASS_AT)
+        return s["mismatch"], ok
 
     def video_offsets(self, clips: list[dict], params: dict) -> dict[str, float]:
         """Leave-one-out: a clip's offset is chosen from the other clips of its video."""
@@ -547,10 +580,12 @@ def run_asr(pool: Path, clips: list[dict], args, scratch: Path, event) -> dict[s
     event("asr_start", cached=len(clips) - len(todo), todo=len(todo))
     for begin in range(0, len(todo), args.chunk):
         chunk, wavs, started = todo[begin:begin + args.chunk], [], time.monotonic()
-        for clip in chunk:
+        def extract(clip):
             source, wav = clip_audio(pool, clip), scratch / f"{clip['clip_id']}.wav"
-            if source and av.extract_wav(source, wav):
-                wavs.append(wav)
+            return wav if source and av.extract_wav(source, wav) else None
+
+        with ThreadPoolExecutor(4) as workers:
+            wavs = [w for w in workers.map(extract, chunk) if w]
         got = av.transcribe(wavs, args, scratch) if wavs else {}
         for clip_id, result in got.items():
             if "text" in result:
@@ -620,6 +655,8 @@ def cmd_label(args: argparse.Namespace) -> int:
         cv.append_jsonl(run / "events.jsonl", row)
         print(json.dumps(row), file=sys.stderr, flush=True)
 
+    if args.uncaptioned and not args.asr_only:
+        raise SystemExit("--uncaptioned needs --asr-only: there is no caption to label against")
     tracks, kinds, shas = {}, {}, {}
     for row in jsonl(pool / SIDECAR):
         if row.get("status") != "ok" or not str(row.get("caption_file", "")).endswith(".json3"):
@@ -631,13 +668,16 @@ def cmd_label(args: argparse.Namespace) -> int:
             tracks[vid], kinds[vid], shas[vid] = words, kind, row.get("caption_sha256")
     rows = []
     for row in jsonl(pool / MANIFEST):
-        if row["video_id"] in tracks and yf.SAFE_ID.fullmatch(row["clip_id"]):
+        if (row["video_id"] in tracks) != args.uncaptioned and yf.SAFE_ID.fullmatch(row["clip_id"]):
             section = row["section"]
             rows.append({**row, "section": json.loads(section) if isinstance(section, str) else section})
     clips = choose_clips(rows, args.sample, args.per_video, args.seed)
     event("start", videos_with_track=len(tracks), eligible_clips=len(rows), chosen=len(clips))
     with tempfile.TemporaryDirectory(dir=run) as tmp:
         heard = run_asr(pool, clips, args, Path(tmp), event)
+    if args.asr_only:
+        event("asr_only_done", heard=sum(c["clip_id"] in heard for c in clips), clips=len(clips))
+        return 0
     clips = [c for c in clips if c["clip_id"] in heard]
     judge = Judge(tracks, heard)
 
@@ -844,14 +884,18 @@ def main(argv: list[str] | None = None) -> int:
     label.add_argument("--pool", type=Path, default=DEFAULT_POOL)
     label.add_argument("--asr-bin", type=Path, required=True)
     label.add_argument("--model", type=Path, required=True)
-    label.add_argument("--backend", default="cpu", choices=["cpu", "metal", "auto"],
+    label.add_argument("--backend", default="cpu", choices=["cpu", "cpu_accel", "metal", "auto"],
                        help="anything but cpu needs the mps:gpu lease")
     label.add_argument("--threads", type=int, default=4)
     label.add_argument("--batch-size", type=int, default=8)
     label.add_argument("--chunk", type=int, default=64)
+    label.add_argument("--uncaptioned", action="store_true",
+                       help="with --asr-only, transcribe the clips whose video has no caption track")
     label.add_argument("--sample", type=int, default=0, help="about N clips, whole videos at a time")
     label.add_argument("--per-video", type=int, default=12, help="clips per video when sampling")
     label.add_argument("--seed", type=int, default=0)
+    label.add_argument("--asr-only", action="store_true",
+                       help="fill the ASR cache and stop, so the GPU lease covers only ASR")
     label.add_argument("--controls", type=Path,
                        help="manifest.jsonl of known talking clips (GRID) for the speaker check")
 

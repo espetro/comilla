@@ -16,6 +16,20 @@ def track(auto: bool) -> str:
 
 
 class SlicingTest(unittest.TestCase):
+    def test_joins_words_split_across_segments(self):
+        segs = [{"utf8": "TH"}, {"utf8": "E ", "tOffsetMs": 100}, {"utf8": "BO", "tOffsetMs": 200},
+                {"utf8": "Y", "tOffsetMs": 300}]
+        words = sc.parse_words(json.dumps({"events": [{"tStartMs": 1000, "segs": segs}]}))[1]
+        self.assertEqual([(w[0], w[2]) for w in words], [(1.0, "THE"), (1.2, "BOY")])
+
+    def test_edge_words_may_float_but_wrong_audio_fails(self):
+        words = [(0.5 * i, None, f"w{i}") for i in range(20)]
+        clip = {"clip_id": "a", "video_id": "v", "section": [2.0, 6.0]}
+        inner = " ".join(f"w{i}" for i in range(5, 12))
+        self.assertTrue(sc.Judge({"v": words}, {"a": inner}).score(clip, sc.DEFAULT_PARAMS)[1])
+        other = " ".join(f"x{i}" for i in range(8))
+        self.assertFalse(sc.Judge({"v": words}, {"a": other}).score(clip, sc.DEFAULT_PARAMS)[1])
+
     def test_kinds_and_word_times(self):
         self.assertEqual(sc.parse_words(track(True))[0], "auto")
         kind, words = sc.parse_words(track(False))
@@ -47,7 +61,7 @@ def synthetic(shift_s: float):
 
 class TuningTest(unittest.TestCase):
     def test_promotes_a_fix_for_late_captions(self):
-        tracks, heard, clips = synthetic(0.4)
+        tracks, heard, clips = synthetic(1.0)  # past what EDGE_S absorbs
         judge = sc.Judge(tracks, heard)
         params, report = sc.tune(judge, clips, dict(sc.DEFAULT_PARAMS), lambda *a, **k: None)
         self.assertTrue(report["promoted"])
