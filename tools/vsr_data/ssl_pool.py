@@ -307,12 +307,28 @@ UNAVAILABLE_FETCH = (
     "no longer available",
     "has been terminated",
 )
+# A per-video access gate. The video exists, this account cannot open it, and no
+# cookie changes that. yt-dlp prints the same cookie hint for these as for a real
+# bot check, so they have to be recognised before the bot check patterns or one
+# age-gated video looks like a rate limit and stops the lane.
+RESTRICTED_FETCH = (
+    "confirm your age",
+    "inappropriate for some users",
+    "age-restricted",
+    "members on level",
+    "join this channel to get access",
+    "members-only content",
+    "not available in your country",
+)
+# Fetch kinds that will never succeed without cookies, so they are terminal and
+# must not be mined again.
+TERMINAL_FETCH = ("unavailable", "restricted")
 
 
 @dataclass(frozen=True)
 class FetchResult:
     source: Path | None
-    kind: str | None = None  # botcheck, unavailable or transient when source is None
+    kind: str | None = None  # botcheck, unavailable, restricted or transient when source is None
     error: str = ""
 
 
@@ -320,9 +336,13 @@ def fetch_failure_kind(error: str) -> str:
     """Classify a yt-dlp failure well enough to protect the lane and skip dead videos.
 
     Private videos are dead, not a lane threat; the cookie-hint text yt-dlp appends to
-    every auth-gated error must not flip them into botcheck.
+    every auth-gated error must not flip them into botcheck. A per-video access gate
+    (age, members-only, geo) is dead in the same way and is checked first, because
+    yt-dlp hands it the same cookie hint a real bot check gets.
     """
     text = error.lower()
+    if any(part in text for part in RESTRICTED_FETCH):
+        return "restricted"
     if any(part in text for part in UNAVAILABLE_FETCH):
         return "unavailable"
     if any(part in text for part in BOTCHECK_FETCH):
@@ -358,12 +378,27 @@ def download_result(video_id: str, work: Path) -> FetchResult:
     # video as unavailable. Unavailable is terminal only when no bot check was seen.
     kind = ("botcheck" if "botcheck" in kinds else
             "unavailable" if "unavailable" in kinds else
+            "restricted" if "restricted" in kinds else
             "transient" if kinds else None)
     return FetchResult(None, kind, last_error)
 
 
 def download(video_id: str, work: Path) -> Path | None:
     return download_result(video_id, work).source
+
+
+def lane_failure(source: Path | None, local: bool, fetch: FetchResult | None) -> bool:
+    """Whether this video counts against the lane.
+
+    A per-video gate (age, members-only, geo, dead account) says nothing about the
+    lane, so it must not stop the seat the way a rate limit does.
+    """
+    return source is None and not local and (fetch is None or fetch.kind not in TERMINAL_FETCH)
+
+
+def terminal_failure(report: dict) -> bool:
+    """A video that will never download again, so it is never mined again."""
+    return report.get("status") == "failed" and report.get("fetch") in TERMINAL_FETCH
 
 
 @contextlib.contextmanager
@@ -457,8 +492,7 @@ def mine_sources(args: argparse.Namespace, pool: Path, work: Path, statuses: dic
     for report in reports:
         latest[report["video_id"]] = report
     seen = {video for video, report in latest.items() if report["status"] == "done"}
-    terminal = {video for video, report in latest.items()
-                if report["status"] == "failed" and report.get("fetch") == "unavailable"}
+    terminal = {video for video, report in latest.items() if terminal_failure(report)}
     index, count = args.shard
     failures, attempted = 0, 0
     started = time.monotonic()
@@ -504,10 +538,12 @@ def mine_sources(args: argparse.Namespace, pool: Path, work: Path, statuses: dic
                 for partial in work.glob("*"):
                     if partial.name.startswith(f"{row['video_id']}."):
                         partial.unlink()
-        lane_failure = source is None and not local and (fetch is None or fetch.kind != "unavailable")
+        # A per-video gate (age, members-only, geo) is dead for this lane but says
+        # nothing about the lane, so it must not stop the seat like a rate limit does.
+        failed_lane = lane_failure(source, bool(local), fetch)
         if source is not None and source.is_file():
             failures = 0
-        elif lane_failure:
+        elif failed_lane:
             failures += 1
         reports = record(pool, new, report)
         log_drop(work, report, new)

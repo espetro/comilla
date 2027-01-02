@@ -72,7 +72,7 @@ def done_ids(config: Config) -> set[str]:
         for report in sp.jsonl(config.pool_root / sp.REPORT):
             latest[report["video_id"]] = report
     return {video for video, report in latest.items()
-            if report["status"] == "done" or report.get("fetch") == "unavailable"}
+            if report["status"] == "done" or sp.terminal_failure(report)}
 
 
 def mine_shard(video_id: str, shard: tuple[int, int]) -> bool:
@@ -180,7 +180,7 @@ class Failures:
         self.limit = limit
 
     def count(self, ok: bool, kind: str | None = None) -> None:
-        lane_failure = not ok and kind != "unavailable"
+        lane_failure = not ok and kind not in sp.TERMINAL_FETCH
         self.row = 0 if ok else self.row + int(lane_failure)
         if self.row >= self.limit:
             raise Pause(f"{self.limit} downloads failed in a row (rate limit?)")
