@@ -220,6 +220,30 @@ class FaceMeasurementGeometry(unittest.TestCase):
         self.assertTrue(cv.pose_acceptable(measurement, cv.FacePolicy(max_yaw=40)))
 
 
+class InputRobustness(unittest.TestCase):
+    def test_black_bars_are_trimmed(self):
+        frame = np.zeros((360, 640, 3), np.uint8)
+        frame[:, 160:480] = 128
+        self.assertEqual(cv.picture_area(frame), (160, 0, 480, 360))
+
+    def test_thin_bars_and_black_frames_are_left_alone(self):
+        frame = np.zeros((360, 640, 3), np.uint8)
+        self.assertEqual(cv.picture_area(frame), (0, 0, 640, 360))
+        frame[8:352, 8:632] = 128
+        self.assertEqual(cv.picture_area(frame), (0, 0, 640, 360))
+
+    def test_quarter_turn_swaps_the_probed_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flat, turned = Path(tmp, "flat.mp4"), Path(tmp, "turned.mp4")
+            base = ["ffmpeg", "-v", "error", "-y"]
+            subprocess.run(base + ["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=1",
+                                   str(flat)], check=True)
+            subprocess.run(base + ["-display_rotation", "90", "-i", str(flat), "-c", "copy",
+                                   str(turned)], check=True)
+            self.assertEqual(cv.probe_video(flat)[:2], (320, 240))
+            self.assertEqual(cv.probe_video(turned)[:2], (240, 320))
+
+
 class Converter(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

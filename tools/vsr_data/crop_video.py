@@ -414,6 +414,29 @@ def rotation_pose(matrix: np.ndarray) -> tuple[float, float, float] | None:
     return yaw, pitch, roll
 
 
+BAR_LEVEL = 24  # a row or column no brighter than this anywhere is part of a black bar
+BAR_SHARE = 0.08  # bars thinner than this share of the frame do not move the detector
+
+
+def picture_area(rgb: np.ndarray) -> tuple[int, int, int, int]:
+    """(left, top, right, bottom) of the picture inside black bars, or the whole frame.
+
+    The face detector scales its input to a square, so wide bars shrink a face until it is
+    missed. Frames without large bars are left alone, which keeps the Swift parity.
+    """
+    height, width = rgb.shape[:2]
+    step = 4  # every fourth pixel is enough to find a bar, and this runs on every frame
+    lit = rgb[::step, ::step].max(axis=2) > BAR_LEVEL
+    rows, columns = np.flatnonzero(lit.mean(axis=1) > 0.01), np.flatnonzero(lit.mean(axis=0) > 0.01)
+    if not len(rows) or not len(columns):
+        return 0, 0, width, height
+    left, top = columns[0] * step, rows[0] * step
+    right, bottom = min(width, (columns[-1] + 1) * step), min(height, (rows[-1] + 1) * step)
+    if width - (right - left) < BAR_SHARE * width and height - (bottom - top) < BAR_SHARE * height:
+        return 0, 0, width, height
+    return int(left), int(top), int(right), int(bottom)
+
+
 class Landmarks:
     def __init__(self, model: Path, num_faces: int = 2):
         import mediapipe as mp
@@ -426,12 +449,15 @@ class Landmarks:
 
     def measure(self, rgb: np.ndarray) -> list[FaceMeasurement]:
         """All detected faces with anchors, size and pose, without an exact-one-face policy."""
-        result = self.detector.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
         height, width = rgb.shape[:2]
+        left, top, right, bottom = picture_area(rgb)
+        inner = np.ascontiguousarray(rgb[top:bottom, left:right])
+        result = self.detector.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=inner))
         matrices = list(getattr(result, "facial_transformation_matrixes", []) or [])
         out = []
         for index, mesh in enumerate(result.face_landmarks):
-            points = np.array([[p.x * width, p.y * height] for p in mesh])
+            points = np.array([[p.x * (right - left) + left, p.y * (bottom - top) + top]
+                               for p in mesh])
             low = points.min(axis=0)
             high = points.max(axis=0)
             anchors = ordered_anchors(points, width, height)
@@ -559,7 +585,8 @@ def probe_video(path: Path, any_fps: bool = False) -> tuple[int, int, float] | N
     `any_fps` accepts an implausible rate, for callers that resample anyway."""
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height,avg_frame_rate", "-of", "json", str(path)],
+         "-show_entries", "stream=width,height,avg_frame_rate:stream_side_data=rotation",
+         "-of", "json", str(path)],
         capture_output=True, text=True)
     if probe.returncode:
         return None
@@ -568,6 +595,12 @@ def probe_video(path: Path, any_fps: bool = False) -> tuple[int, int, float] | N
         width, height = int(stream["width"]), int(stream["height"])
         numerator, denominator = (float(part) for part in str(stream["avg_frame_rate"]).split("/", 1))
         fps = numerator / denominator if denominator else 0.0
+        # ffmpeg applies the display matrix while decoding, so a quarter turn swaps the
+        # frame the caller receives. The stored size is what ffprobe reports.
+        turn = next((float(d["rotation"]) for d in stream.get("side_data_list", [])
+                     if "rotation" in d), 0.0)
+        if round(turn / 90) % 2:
+            width, height = height, width
     except (KeyError, IndexError, TypeError, ValueError):
         return None
     plausible = any_fps or 1 <= fps <= 240
