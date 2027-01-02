@@ -371,9 +371,12 @@ def download_result(video_id: str, work: Path) -> FetchResult:
             return FetchResult(matches[0])
         full_error = (done.stderr or "").strip()
         # Use the first ERROR line for classification — it contains the real reason
-        # without the appended cookie-hint boilerplate.
+        # without the appended cookie-hint boilerplate. error_line never returns an
+        # empty string, it falls back to "no error output", so test the raw stderr:
+        # yt-dlp that said nothing at all is one video with no reason attached, not
+        # a lane threat, and it must not stop the seat the way a rate limit does.
         err = yf.error_line(full_error)
-        if err:
+        if full_error:
             last_error = err
             kinds.append(fetch_failure_kind(full_error))
         else:
@@ -382,7 +385,7 @@ def download_result(video_id: str, work: Path) -> FetchResult:
             # seat the way a rate limit does.
             last_error = "silent fetch, no error output"
             kinds.append("silent")
-        print(f"fetch miss {url}: {err or last_error}", file=sys.stderr)
+        print(f"fetch miss {url}: {err if full_error else last_error}", file=sys.stderr)
     if last_error:
         print(last_error, file=sys.stderr)
     # A bot check is the lane-threat signal even when another frontend also reports the
