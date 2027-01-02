@@ -448,3 +448,28 @@ Next:
 - Let job 1363 claim `mps:gpu` once job 1375 finishes; do not start a second English trainer.
 - Let supervisor 1380 add seats on its own gates and leave pull lane 1372 alone; watch disk (78 GiB free) and swap.
 - The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
+
+## State as of 2027-01-02 04:25 CET
+
+The order of work is still complete and the harvest is running on three seats. Nothing needed a stall fix.
+
+Re-verified against the checklist, all on disk. The fingerprint sidecar has 32,603 rows against a 32,640-row pool manifest, and `labeled_fingerprint_missing` is 0. The used-id index holds 5,854 ids. The GRID manifest has 28,950 rows across 29 speakers and the AMI manifest 1,363 rows across 32 speakers, and neither file carries s1, s2, s4 or s29; the pool manifest has zero rows for any of the four. The Apache smoke was re-run this pass and exited 0, loading the Apache-2.0 `RecoVox/autoavsr-lrs3-checkpoint` `model.pth` with 767 tensors into `/tmp/vsr-en-apache-smoke-20270102T0415.json`. New crops still land as AV1 96x96 video with a same-stem 16 kHz mono FLAC, the drop ledger is append-only at 1,369 rows and is folded into the recount.
+
+The harvest is on three miners: w8-0 (job 1381), w8-1 (job 1387) and w9-1 (job 1324), with supervisor job 1389. Crops written in the last twenty minutes were 339 clips from the seats that were running, so the lanes are landing work and not spinning. The coordinator churn explains the supervisor restarts: jobs 1380, 1385, 1386 and 1388 were cancelled and re-enqueued by parallel sessions between 03:54 and 04:05. The three miner jobs survived the churn, so no seat was lost.
+
+Recount at 03:10:38Z: pool 124.7143 h, unlabeled unique 96.995 h, unlabeled total 98.3291 h, captioned 97.1986 h over 1,159 videos, open-vocab labeled 1.5596 h, bootstrap labeled 25.807 h, synth 0 h, 1,187 SSL videos, 5,814 used ids, GRID 28,950 clips and AMI 1,363 clips unchanged. The ladder is 50 h and 100 h done, 200 / 300 / 400 h open. 200 h is 75.3 pool hours away, 300 h is 175.3 and 400 h is 275.3.
+
+Rate and ladder: the supervisor recounts give 119.1391 h at 03:00Z, 120.9272 at 03:30Z, 123.6112 at 04:01Z, and the recount at 03:10:38Z gives 124.7143 h, so the three-seat lane is adding about 4.25 pool hours per wall hour over the last 71 minutes. At that rate 200 h is about 18 wall hours away, 300 h about 41 and 400 h about 65. Disk is 76 GiB free at 85 percent used and swap is 6.0 GiB, and the supervisor's own gates on available memory and load are what keep it at three seats instead of four.
+
+The yield of the harvest is the interesting number in this stretch, and it is worse than the hour rate suggests. Over the two wave-8 seats, 43 videos that carried a face produced 1.842 h from 6.29 h of fetched video, a 29.3 percent yield, while 49 videos produced no pool time at all from 7.15 h fetched. Thirty-seven of those 49 were fetched fine and dropped for `no_face_segments`, which accounts for 6.82 h of fetched video that bought nothing; the other 12 never fetched.
+
+The cause is in the face gate. The SSL miner probes and crops through the legacy exactly-one face path, where `Landmarks.__call__` returns anchors only when a frame has exactly one valid face, so a video with two visible faces yields no spans and no clips. The `track-largest` policy already exists in `crop_video.py` as `FacePolicy.target`, and it is what the on-device app does, but the SSL miner never passes a policy, so it keeps the exactly-one default. The ledger shows the same shape in the older waves, where 325 videos were dropped for a face coverage of 88 or 89 percent against the 90 percent floor, a case where the whole span is dropped rather than the covered part kept. Between the two, the face gate is the largest lever left on the harvest rate, and it is a quality decision rather than a bug fix: the largest face in a two-face video may not be the one speaking, and the sync gate that would catch that is dead. It was not changed without the owner.
+
+Next:
+
+- Commit this log entry as a docs commit. Leave the sibling WIP files (`crop_video.py`, `ssl_captions.py`, `test_ssl_captions.py`, `test_vsr_data.py`, `robustness.py`, `ssl_async.py`, `test_ssl_async.py`) untouched and unstaged.
+- Decide the face gate: keep exactly-one, or let the SSL miner pass `track-largest` and re-crop the zero-yield videos. The decision needs the multi-face share measured, and measuring it costs yt-dlp requests from the harvest's exit address, so it was not run during a live wave.
+- Decide the text-only pseudo-label policy: train a small stage on the 26.7 h quarantine band and measure held-out WER, or wait for a real active-speaker / AV-alignment model. The conversion path is short and was checked against the code: the pool crops are already 96x96 25 fps seg16s, so a bundle that symlinks `youtube-commons_ssl_video` as `youtube-commons_video`, writes the pseudo text into `youtube-commons_text/<clip>.txt` and tokenizes it with the English SPM at `comilla-vsr-autoavsr-v4/labels/unigram5000.model` into `labels/train.csv` is all `to_auto_avsr.py convert` needs to write `labels/youtube-commons_train_transcript_lengths_seg16s.csv` and copy the clips with their FLAC siblings. The band stays out of the pool's `labels/` directory so nothing auto-discovers it.
+- Let job 1363 claim `mps:gpu` once the tiny-tts workstream releases it; do not start a second English trainer.
+- Let supervisor job 1389 add seats on its own gates and leave pull lane 1372 alone; watch disk (76 GiB free) and swap.
+- The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
