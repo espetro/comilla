@@ -27,8 +27,6 @@ ANNOT_URL = "https://groups.inf.ed.ac.uk/ami/AMICorpusAnnotations/ami_public_man
 PROVENANCE_ID = "AMI Meeting Corpus"
 LICENSE = "CC BY 4.0"
 MAX_UTT_S = 15.5
-# Scenario meetings: Closeup1-4 sit on seats A-D.
-CLOSEUP_SPEAKER = {1: "A", 2: "B", 3: "C", 4: "D"}
 DEFAULT_MEETINGS = (
     "ES2002a", "ES2002b", "ES2002c", "ES2002d",
     "ES2003a", "ES2003b", "ES2003c", "ES2003d",
@@ -149,6 +147,57 @@ def parse_words(path: Path) -> list[dict]:
     return words
 
 
+def parse_camera_map(path: Path) -> dict[str, dict[str, int]]:
+    """AMI corpusResources/meetings.xml: meeting -> speaker letter -> closeup number.
+
+    The camera-to-seat assignment is meeting-specific. In particular it is not
+    the historical Closeup1=A ... Closeup4=D assumption: ES2002d swaps several
+    seats. Missing or incomplete assignments fail closed because using the
+    wrong camera pairs one speaker's audio with another person's video.
+    """
+    if not path.is_file():
+        raise SystemExit(f"no AMI meetings metadata at {path}")
+    root = ET.parse(path).getroot()
+    meetings: dict[str, dict[str, int]] = {}
+    for meeting in root.iter():
+        if local_name(meeting.tag) != "meeting":
+            continue
+        observation = meeting.attrib.get("observation")
+        if not observation:
+            continue
+        speakers: dict[str, int] = {}
+        for speaker in meeting:
+            if local_name(speaker.tag) != "speaker":
+                continue
+            agent = speaker.attrib.get("nxt_agent", "").strip().upper()
+            camera = speaker.attrib.get("camera", "").strip()
+            if not agent or not camera:
+                continue
+            try:
+                number = int(camera.removeprefix("Closeup"))
+            except ValueError:
+                raise SystemExit(f"{observation} {agent}: unparsable camera {camera!r}")
+            speakers[agent] = number
+        if speakers:
+            meetings[observation] = speakers
+    return meetings
+
+
+def parse_movements(path: Path) -> list[dict]:
+    """AMI movement annotation spans, used as a conservative face-quality prior."""
+    if not path.is_file():
+        return []
+    spans = []
+    for node in ET.parse(path).getroot().iter():
+        if local_name(node.tag) != "movement":
+            continue
+        start, end, kind = node.attrib.get("starttime"), node.attrib.get("endtime"), node.attrib.get("type")
+        if start is None or end is None or not kind:
+            continue
+        spans.append({"start": float(start), "end": float(end), "type": kind})
+    return sorted(spans, key=lambda row: row["start"])
+
+
 def parse_segments(path: Path) -> list[tuple[float, float]]:
     if not path.is_file():
         return []
@@ -208,9 +257,17 @@ def build_manifest(dst: Path, meetings: list[str]) -> list[dict]:
     segs_dir = find_segments_dir(annot)
     if words_dir is None:
         raise SystemExit(f"no words/ under {annot}")
+    camera_maps = parse_camera_map(annot / "corpusResources" / "meetings.xml")
     rows = []
     for meeting in meetings:
-        for n, letter in CLOSEUP_SPEAKER.items():
+        camera_map = camera_maps.get(meeting)
+        if camera_map is None:
+            raise SystemExit(f"{meeting}: no speaker-camera mapping in meetings.xml")
+        for letter in "ABCD":
+            n = camera_map.get(letter)
+            if n is None:
+                print(f"skip {meeting}_{letter}: no camera assignment", file=sys.stderr)
+                continue
             video = dst / "video" / meeting / f"{meeting}.Closeup{n}.avi"
             if not video.is_file():
                 continue
@@ -232,8 +289,11 @@ def build_manifest(dst: Path, meetings: list[str]) -> list[dict]:
                     if len(text.split()) < 2:
                         continue
                     clip_id = f"{speaker}_u{index:04d}p{part_i}"
+                    audio = headset_wav(dst, meeting, letter)
                     rows.append({
                         "video_path": str(video.resolve()),
+                        "video_kind": "source",
+                        "audio_path": str(audio.resolve()),
                         "transcript": text,
                         "language": "en",
                         "speaker_id": speaker,
@@ -276,25 +336,13 @@ def cut_row(row: dict, dst: Path) -> dict | None:
             cmd += ["-t", f"{duration:.3f}"]
         cmd += ["-c:v", "libsvtav1", "-crf", "30", "-preset", "8",
                 "-c:a", "flac", "-ar", "16000", "-ac", "1", str(out)]
-        # crop_video.py / OpenCV needs a decodeable file; keep an H.264+PCM twin.
-        twin = out.with_suffix(".mp4")
-        twin_cmd = ["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-i", str(video)]
-        if wav.is_file():
-            twin_cmd += ["-ss", f"{start:.3f}", "-i", str(wav), "-t", f"{duration:.3f}",
-                         "-map", "0:v:0", "-map", "1:a:0"]
-        else:
-            twin_cmd += ["-t", f"{duration:.3f}"]
-        twin_cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                     "-c:a", "pcm_s16le", str(twin)]
         try:
             subprocess.run(cmd, check=True)
-            subprocess.run(twin_cmd, check=True)
         except subprocess.CalledProcessError as err:
             print(f"skip {row['clip_id']}: ffmpeg {err}", file=sys.stderr)
             return None
-    twin = out.with_suffix(".mp4")
-    cut = {k: v for k, v in row.items() if k != "section"}
-    cut["video_path"] = str((twin if twin.is_file() else out).resolve())
+    cut = {k: v for k, v in row.items() if k not in ("section", "video_kind")}
+    cut["video_path"] = str(out.resolve())
     return cut
 
 

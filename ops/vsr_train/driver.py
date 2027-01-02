@@ -74,7 +74,7 @@ class TrainConfig:
     log_every_n_steps: int | None = None
     log_mps_memory: bool = False  # per-step torch.mps memory metrics in lightning.py
     single_process: bool = False  # all_gather returns 0-dim; guard the loss scale
-    video_decoder: str = "torchvision"  # "torchvision" | "torchcodec"
+    video_decoder: str = "torchcodec"  # "torchvision" | "torchcodec"; canonical AV1 needs torchcodec
     # Quantization-aware training. "none" = plain training; "final-fraction"
     # = train full precision, then enable weight-only fake quantization for
     # the last ``qat_fraction`` of the schedule (the fine-tune-then-QAT shape
@@ -239,6 +239,21 @@ _TORCHCODEC_PATCH = Patch(
 )
 
 
+_FLAC_AUDIO_PATCH = Patch(
+    "datamodule/av_dataset.py",
+    '    waveform, sample_rate = torchaudio.load(path[:-4] + ".wav", normalize=True)\n'
+    "    return waveform.transpose(1, 0)\n",
+    "    stem = path.rsplit('.', 1)[0]\n"
+    "    for suffix in ('.flac', '.wav'):\n"
+    "        candidate = stem + suffix\n"
+    "        if os.path.exists(candidate):\n"
+    "            waveform, sample_rate = torchaudio.load(candidate, normalize=True)\n"
+    "            return waveform.transpose(1, 0)\n"
+    "    raise FileNotFoundError(stem + '.flac')\n",
+    "canonical FLAC audio with legacy wav fallback",
+)
+
+
 def _objective_patches(config: TrainConfig) -> list[Patch]:
     """Point ``train.py`` at the module and datamodule for ``config.objective``.
 
@@ -304,6 +319,7 @@ def build_patches(config: TrainConfig) -> list[Patch]:
                               "drop WandbLogger import")
 
     patches = [
+        _FLAC_AUDIO_PATCH,
         *_objective_patches(config),
         logger_import,
         Patch(

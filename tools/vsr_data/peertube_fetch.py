@@ -16,8 +16,9 @@ then ranks survivors on title/description/channel/category heuristics borrowed f
 candidate_filter.py (PeerTube has no transcripts and no durations proxy problem: the
 API carries ``duration`` directly).
 
-Downloads go through the video's own ``fileUrl`` (a direct MP4 on the origin's media
-host), smallest file with audio+video first, capped by --max-duration-s and
+Downloads go through the video's ``fileUrl`` rows (direct progressive or fragmented-HLS
+MP4 on the origin's media host), smallest file with audio+video first, capped by
+--max-duration-s and
 --max-filesize-mb. One instance is processed at a time with jittered sleeps between
 API pages and downloads; the run pauses with exit 75 when WORK_DIR's volume has under
 --min-free-gib free (5 GiB default, same gate as bulk_wave.py).
@@ -176,8 +177,17 @@ def video_detail(instance: str, uuid: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def detail_files(detail: dict) -> list[dict]:
+    """Progressive and fragmented-HLS file rows exposed by one video detail."""
+    files = [f for f in (detail.get("files") or []) if isinstance(f, dict)]
+    for playlist in detail.get("streamingPlaylists") or []:
+        if isinstance(playlist, dict):
+            files.extend(f for f in (playlist.get("files") or []) if isinstance(f, dict))
+    return files
+
+
 def pick_file(files: list[dict], max_height: int) -> dict | None:
-    """Smallest progressive MP4 with audio+video, preferring <= max_height."""
+    """Smallest MP4 with audio+video, preferring <= max_height."""
     usable = [f for f in files
               if isinstance(f, dict) and f.get("fileUrl") and f.get("hasAudio")
               and f.get("hasVideo") and f.get("size")]
@@ -185,7 +195,7 @@ def pick_file(files: list[dict], max_height: int) -> dict | None:
         return None
     def height(f: dict) -> int:
         res = f.get("resolution") or {}
-        return int(res.get("height") or f.get("height") or 0)
+        return int(res.get("height") or res.get("id") or f.get("height") or 0)
     low = [f for f in usable if 0 < height(f) <= max_height]
     pool = low or usable
     return min(pool, key=lambda f: int(f.get("size") or 0))
@@ -248,10 +258,10 @@ def fetch_video(video: dict, detail: dict, instance: str, work: Path, args) -> d
     speaker = slug(f"{channel.get('displayName') or channel.get('name') or 'unknown'}-"
                    f"{(channel.get('host') or instance).split('//')[-1].split('/')[0]}")
     score = score_video(video)
-    files = detail.get("files") or []
+    files = detail_files(detail)
     chosen = pick_file(files, args.max_height)
     if chosen is None:
-        report.update(status="skipped", reason="no progressive file with audio+video")
+        report.update(status="skipped", reason="no MP4 file with audio+video")
         return report
     size = int(chosen.get("size") or 0)
     if size > args.max_filesize_mb * 1024 * 1024:
@@ -328,7 +338,7 @@ def load_instances(path: Path) -> list[str]:
             row = json.loads(line)
             line = str(row.get("instance") or "")
         line = line.rstrip("/")
-        if line.startswith("http"):
+        if line.startswith("http") and line not in instances:
             instances.append(line)
     return instances
 
@@ -369,6 +379,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-free-gib", type=float, default=DEFAULT_MIN_FREE_GIB)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--retry-failed", action="store_true")
+    parser.add_argument("--only", type=Path, default=None,
+                        help="JSONL of video_id (or uuid) values; skip everything else")
     parser.add_argument("--dry-run", action="store_true",
                         help="list filtered candidates; no downloads")
     args = parser.parse_args(argv)
@@ -385,6 +397,19 @@ def main(argv: list[str] | None = None) -> int:
     done = load_report_statuses(report_path) if args.resume else {}
     skip = {k for k, st in done.items()
             if st in ("done", "skipped") or (st == "failed" and not args.retry_failed)}
+    only: set[str] | None = None
+    if args.only is not None:
+        only = set()
+        for row in args.only.read_text(encoding="utf-8").splitlines():
+            line = row.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("{"):
+                data = json.loads(line)
+                only.add(str(data.get("video_id") or data.get("uuid") or ""))
+            else:
+                only.add(line)
+        only.discard("")
 
     rng = random.Random()
     fetched = 0
@@ -400,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
                 if uuid in seen_uuids:
                     continue  # federation mirrors the same video on many instances
                 seen_uuids.add(uuid)
+                if only is not None and uuid not in only:
+                    continue
                 licence_label = str((video.get("licence") or {}).get("label") or "")
                 mapped = license_ok(licence_label)
                 lang = str((video.get("language") or {}).get("id") or "")
@@ -440,6 +467,8 @@ def main(argv: list[str] | None = None) -> int:
                     if uuid in seen_uuids:
                         continue  # federation mirrors the same video on many instances
                     seen_uuids.add(uuid)
+                    if only is not None and uuid not in only:
+                        continue
                     key = f"{instance}|{uuid}"
                     if key in skip:
                         continue

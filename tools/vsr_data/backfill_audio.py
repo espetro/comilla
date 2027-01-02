@@ -2,7 +2,7 @@
 # requires-python = "==3.12.*"
 # dependencies = ["mediapipe==1.5.0", "numpy>=2,<3"]
 # ///
-"""Write the same-stem 16 kHz wav for harvest crops whose section video survives.
+"""Write same-stem 16 kHz FLAC for harvest crops whose section video survives.
 
     uv run tools/vsr_data/backfill_audio.py WORK_DIR=BATCH_DIR [WORK_DIR=BATCH_DIR ...]
         [--report REPORT.jsonl] [--model-cache DIR]
@@ -10,15 +10,15 @@
 Each pair names a fetch work dir (section videos plus manifest.jsonl) and the
 crop batch its clips land in. For every section file still on disk:
 
-- clip already accepted: the wav goes beside its crop, trimmed to `frames`/25 s
+- clip already accepted: the FLAC goes beside its crop, trimmed to `frames`/25 s
   starting at the first face frame plus any recorded trim head offset.
-- clip still pending: the wav goes where its crop will land, running from the
+- clip still pending: the FLAC goes where its crop will land, running from the
   first face frame to the end of the section. ssl_raven's loader truncates or
-  pads audio to the video length, so a longer wav is safe; crop_video.py
+  pads audio to the video length, so longer audio is safe; crop_video.py
   rewrites it exactly if the section is cropped by an audio-aware build.
 
 Sections with no face or no audio stream are marked in the report, never fatal.
-Sources are read, never modified. Safe to rerun: existing wavs are kept.
+Sources are read, never modified. Safe to rerun: existing FLAC or legacy wav audio is kept.
 """
 
 from __future__ import annotations
@@ -48,6 +48,10 @@ def backfill_pair(work: Path, batch: Path, landmarks, report: list[dict]) -> dic
         source = work / row["video_path"]
         entry = {"clip_id": clip_id, "work": str(work), "batch": str(batch)}
         done = accepted.get(clip_id)
+        if crop_video.section_span(row) is not None:
+            # A whole recording: crop_video.py writes this audio from the span itself.
+            counts["whole_source"] = counts.get("whole_source", 0) + 1
+            continue
         if not source.is_file():
             # Accepted rows lost their section to the wave by design; only the
             # wav matters then. Pending sections deleted early are gone for good.
@@ -55,7 +59,7 @@ def backfill_pair(work: Path, batch: Path, landmarks, report: list[dict]) -> dic
                 counts["gone"] += 1
             else:
                 crop = batch / str(done.get("crop_path", ""))
-                if not crop.with_suffix(".wav").is_file():
+                if crop_video.existing_audio_path(crop) is None:
                     counts["lost"] += 1
             continue
         if done is not None:
@@ -64,17 +68,17 @@ def backfill_pair(work: Path, batch: Path, landmarks, report: list[dict]) -> dic
                 counts["missing_crop"] += 1
                 report.append({**entry, "status": "missing_crop"})
                 continue
-            wav = crop.with_suffix(".wav")
+            wav = crop_video.preferred_audio_path(crop)
             start_offset = float(done.get("trim", {}).get("head_s", 0.0))
             seconds = done.get("frames")
             seconds = seconds / 25 if isinstance(seconds, (int, float)) else None
             kind = "accepted"
         else:
             dataset = dataset_name(row["provenance_id"])
-            wav = batch / dataset / f"{dataset}_video" / f"{clip_id}.wav"
+            wav = batch / dataset / f"{dataset}_video" / f"{clip_id}{crop_video.AUDIO_SUFFIX}"
             start_offset, seconds, kind = 0.0, None, "pending"
         entry["kind"] = kind
-        if wav.is_file():
+        if wav.is_file() or (wav.with_suffix(".wav")).is_file():
             counts["present"] += 1
             report.append({**entry, "status": "present", "wav": str(wav)})
             continue

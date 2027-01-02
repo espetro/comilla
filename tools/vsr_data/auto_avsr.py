@@ -43,10 +43,11 @@ Upstream: ``mpc001/auto_avsr`` at ``182b62837773ab01052d4ac21ef1d2203ea7d267``
 
 * Audio sibling. The SSL path (``ops/vsr_train/ssl_prepare.py`` and
   ``ssl_raven.PairDataset``) reads ``load_audio(path)``, which opens
-  ``path[:-4] + ".wav"`` — a same-stem 16 kHz mono wav beside the mp4. The
-  converter carries the export's ``<dataset>_video/<clip>.wav`` into
-  ``<dataset>_video_seg16s/`` when the batch produced one; clips whose source
-  had no audio stream convert without it.
+  a same-stem audio file beside the mp4. Canonical new batches use 16 kHz mono
+  FLAC (``.flac``); legacy batches use PCM wav. The converter carries either
+  sibling into ``<dataset>_video_seg16s/`` when the batch produced one; clips
+  whose source had no audio stream convert without it. The training driver
+  patches upstream's loader to prefer FLAC and fall back to wav.
 
 Stdlib only, on purpose: the converter has to run in the same place as
 ``tools/vsr_data/crop_video.py`` without pulling torch into the data tools.
@@ -226,7 +227,8 @@ def convert_export(
         <out_root>/
           labels/<dataset>_<split>_transcript_lengths_seg16s.csv
           <dataset>/<dataset>_video_seg16s/<clip>.mp4
-          <dataset>/<dataset>_video_seg16s/<clip>.wav   when the export has one
+          <dataset>/<dataset>_video_seg16s/<clip>.flac  when the export has canonical audio
+          <dataset>/<dataset>_video_seg16s/<clip>.wav   for a legacy export
           <dataset>/<dataset>_text_seg16s/<clip>.txt
 
     Nothing is downloaded and nothing is trained here. Clips longer than one
@@ -306,15 +308,16 @@ def convert_export(
                 shutil.move(str(source_media), str(target_media))
             report.media.append(str(target_media))
 
-            source_wav = source_media.with_suffix(".wav")
-            if source_wav.is_file():
-                target_wav = target_media.with_suffix(".wav")
+            source_audio = next((source_media.with_suffix(suffix) for suffix in (".flac", ".wav")
+                                 if source_media.with_suffix(suffix).is_file()), None)
+            if source_audio is not None:
+                target_audio = target_media.with_suffix(source_audio.suffix)
                 if copy:
-                    shutil.copy2(source_wav, target_wav)
+                    shutil.copy2(source_audio, target_audio)
                 else:
-                    target_wav.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(source_wav), str(target_wav))
-                report.audio.append(str(target_wav))
+                    target_audio.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(source_audio), str(target_audio))
+                report.audio.append(str(target_audio))
 
             source_text = export_dir / dataset / f"{dataset}_text" / f"{source_rel.stem}.txt"
             if source_text.is_file():

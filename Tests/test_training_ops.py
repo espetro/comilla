@@ -357,16 +357,21 @@ class VsrTrainRecipeTests(unittest.TestCase):
                 "        pass\n"
             )
             (fork / "datamodule" / "av_dataset.py").write_text(
+                "import os\n"
+                "import torchaudio\n"
                 "import torchvision\n"
                 "def load_video(path):\n"
                 '    vid = torchvision.io.read_video(path, pts_unit="sec", output_format="THWC")[0]\n'
                 "    vid = vid.permute((0, 3, 1, 2))\n"
-                "    return vid\n"
+                "    return vid\n\n\n"
+                "def load_audio(path):\n"
+                '    waveform, sample_rate = torchaudio.load(path[:-4] + ".wav", normalize=True)\n'
+                "    return waveform.transpose(1, 0)\n"
             )
             applied = self.kernel.apply_venue_patches(fork)
             # save_top_k=10 and sync_batchnorm=True already match the T4 config,
             # so the driver skips them as no-ops.
-            self.assertEqual(len(applied), 9)
+            self.assertEqual(len(applied), 10)
             text = (fork / "train.py").read_text()
             self.assertNotIn("WandbLogger", text)
             self.assertIn('accelerator="gpu"', text)
@@ -465,13 +470,13 @@ class SslKernelTests(unittest.TestCase):
         self.assertEqual(summary["returncode"], 0)
         self.assertEqual(summary["data"]["clips"], 4)
 
-    def test_check_pairs_drops_long_clips_and_rejects_missing_wav(self):
+    def test_check_pairs_drops_long_clips_and_rejects_missing_audio(self):
         self.kernel.write_smoke_pairs(self.tmp, clips=2, frames=8)
         label = self.tmp / "labels" / "ssl_train.csv"
         label.write_text(label.read_text() + "youtube-commons,long.mp4,401,\n")
         rows, stats = self.kernel.check_pairs(self.tmp, 400)
         self.assertEqual((len(rows), stats["dropped_over_max_frames"]), (2, 1))
-        next(self.tmp.rglob("*.wav")).unlink()
+        next(self.tmp.rglob("*.flac")).unlink()
         with self.assertRaises(SystemExit):
             self.kernel.check_pairs(self.tmp, 400)
 

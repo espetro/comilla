@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["numpy>=2,<3"]
 # ///
 """Check each clip's caption transcript against local ASR of its audio.
 
@@ -120,8 +120,18 @@ def verdict(caption: str, scores: dict, *, pass_at: float, reject_at: float) -> 
     return ("flag" if reasons else "pass"), reasons
 
 
-def extract_wav(video: Path, wav: Path) -> bool:
-    done = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(video),
+def source_span(row: dict) -> tuple[float, float] | None:
+    """The span of a whole-source row, so its full recording is never transcribed."""
+    if not row.get("section"):
+        return None
+    from crop_video import section_span  # noqa: PLC0415 - pulls in numpy
+
+    return section_span(row)
+
+
+def extract_wav(video: Path, wav: Path, span: tuple[float, float] | None = None) -> bool:
+    seek = ["-ss", f"{span[0]:.3f}", "-t", f"{span[1] - span[0]:.3f}"] if span else []
+    done = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *seek, "-i", str(video),
                            "-vn", "-ac", "1", "-ar", "16000", str(wav)], capture_output=True)
     return done.returncode == 0 and wav.exists()
 
@@ -182,21 +192,29 @@ def process(chunk: list[tuple[Path, dict]], args, scratch: Path,
     for clip_dir, row in chunk:
         clip_id = row["clip_id"]
         video = clip_dir / row["video_path"]
+        span = source_span(row)
         if not video.is_file() and row.get("crop_path"):
             # archive_wave crops keep video_path pointing at the work dir;
             # the clip that shipped is crop_path inside the data dir.
-            video = clip_dir / row["crop_path"]
+            video, span = clip_dir / row["crop_path"], None
         fetched = None
         if not video.is_file() and args.refetch:
-            video = fetched = refetch(row, scratch / "media", args, rng)
+            video, span = refetch(row, scratch / "media", args, rng), None
+            fetched = video
         wav = scratch / f"{clip_id}.wav"
-        # crop_video.py writes audio as a sibling .wav next to a video-only mp4;
-        # use it directly instead of re-extracting (and never delete the source).
-        sibling = video.with_suffix(".wav") if video and video.is_file() else None
-        if sibling is not None and sibling.is_file():
+        # crop_video.py writes same-stem audio next to a video-only mp4. A legacy
+        # wav can be copied directly; canonical FLAC still decodes through ffmpeg
+        # because the ASR contract is wav input. Never delete the source.
+        sibling = None
+        if video and video.is_file():
+            sibling = next((video.with_suffix(suffix) for suffix in (".flac", ".wav")
+                            if video.with_suffix(suffix).is_file()), None)
+        if sibling is not None and sibling.suffix == ".wav":
             shutil.copyfile(sibling, wav)
             wavs[clip_id] = wav
-        elif video and video.is_file() and extract_wav(video, wav):
+        elif video and video.is_file() and extract_wav(video, wav, span):
+            wavs[clip_id] = wav
+        elif sibling is not None and extract_wav(sibling, wav):
             wavs[clip_id] = wav
         if fetched:
             fetched.unlink(missing_ok=True)

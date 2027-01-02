@@ -309,6 +309,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend", default="cpu", choices=["cpu", "metal", "auto"],
                         help="anything but cpu needs the mps:gpu lease")
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=8,
+                        help="wav files per transcribe-cli batch process")
     parser.add_argument("--chunk", type=int, default=8,
                         help="source videos per ASR batch process")
     parser.add_argument("--chunk-s", type=float, default=10.0,

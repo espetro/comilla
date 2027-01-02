@@ -12,7 +12,7 @@ GRID and AMI are local disk plus one HTTP mirror. They are not the YouTube bot-c
 
 | Slot | Cap | Work |
 | --- | --- | --- |
-| `yt-fetch` | 2 | YouTube-Commons, Invidious/Piped fallbacks |
+| `yt-fetch` | 2 | YouTube-Commons on youtube.com only |
 | `cpu-crop` | 8 | GRID/AMI crop, ranking, fingerprints, `hours_en.py` |
 | `ami-http` | 1 | Edinburgh AMI mirror |
 | `mps:gpu` | 1 | unchanged |
@@ -22,7 +22,7 @@ Batch lane is 12 so several crop shards fit next to seats. Each GRID shard uses 
 ## Code contract
 
 - `crop_video.py` appends one manifest line per kept clip (`append_jsonl` + flock). `--shard I/N` hashes `clip_id`. Resume reads the shared file and skips clips whose crop exists.
-- `ssl_pool.py` stops probing a video after 90 s with no face. Download tries `watch_urls()` (youtube.com, Invidious, Piped).
+- `ssl_pool.py` stops probing a video after 90 s with no face. Download uses `watch_urls()` (youtube.com only).
 - `ssl_pool mine` defaults to 500 videos / 720 minutes. `0` disables that bound. 25/170 was only the wave-1 wrapper.
 - `harvest_queue.py` on `espetro/data-quality-metrics` stays the durable SQLite ledger for captioned fetch→crop→STT. SSL mine keeps `videos.jsonl` until that ledger is wired for unlabeled rows.
 
@@ -39,9 +39,9 @@ Candidates, in order, all MIT/Apache only:
 
 InsightFace is NC. Hunyuan / OpenRAIL++ generators stay out. Async/await belongs on HTTP fetch and ledger I/O; the crop inner loop is CPU-bound numpy, so shards beat a single asyncio event loop.
 
-## YouTube fallbacks and other machines
+## YouTube egress and other machines
 
-Fetch order: youtube.com → `COMILLA_INVIDIOUS` (yewtu.be) → `COMILLA_PIPED`. PeerTube stays `peertube_fetch.py` (different catalog). Vimeo/PokeTube only if the clip is in an accepted provenance row.
+Fetch uses youtube.com through yt-dlp only. Public Invidious/Piped instances are not a programmatic fallback: their APIs are disabled or JS-gated, and they do not change the per-IP reputation problem. PeerTube stays `peertube_fetch.py` (different catalog). Vimeo/PokeTube only if the clip is in an accepted provenance row.
 
 `/tmp/youtube.md` is right that yt-dlp is the control plane, not a proxy: one extraction per video, then section download, paced per IP. Do not raise `yt-fetch` to 8.
 
@@ -51,5 +51,4 @@ Overflow crop: kinosmac-pro on Tailscale when sshd is listening. ovhcloud is not
 
 - GRID shard wall time vs the 3400 clips/h serial baseline.
 - SSL videos aborted at 90 s vs full-probe zeros.
-- Invidious/Piped success rate on bot-checked ids.
 - Detector bench JSONL before any MediaPipe replacement.

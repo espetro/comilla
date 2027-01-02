@@ -4,7 +4,7 @@ Runs the `ssl-raven` pretraining pilot (`ops/vsr_train/ssl_raven.py`) on a Kaggl
 
 ## What one session does
 
-It finds `labels/ssl_train.csv` under `/kaggle/input`, checks that every clip has its mp4 and a 16 kHz mono wav, installs deps and clones comilla (`develop`) and auto_avsr at the pin, runs a 4 batch smoke, then trains for `SESSION_MINUTES` (or stops there, with `SSL_SMOKE_ONLY`). Checkpoints go to scratch (`/kaggle/temp`), and at the end these are moved to `/kaggle/working`: `ssl_encoder.pth` (about 730 MB), `last.ckpt` (about 6 GB), `metrics_version_*.csv`, `run_summary.json`. `train.log` and `train_smoke.log` are there too.
+It finds `labels/ssl_train.csv` under `/kaggle/input`, checks that every clip has its mp4 and 16 kHz mono FLAC or legacy wav audio, installs deps and clones comilla (`develop`) and auto_avsr at the pin, runs a 4 batch smoke, then trains for `SESSION_MINUTES` (or stops there, with `SSL_SMOKE_ONLY`). Checkpoints go to scratch (`/kaggle/temp`), and at the end these are moved to `/kaggle/working`: `ssl_encoder.pth` (about 730 MB), `last.ckpt` (about 6 GB), `metrics_version_*.csv`, `run_summary.json`. `train.log` and `train_smoke.log` are there too.
 
 Settings are the pilot's: 20 epochs with 1 warmup epoch, one clip per step, `max_frames` 400, lr 2e-4, weight decay 0.04, mask 0.2 with 3 frame spans, EMA 0.999 to 1, instance-normalised targets. One deviation: the decision log says bf16, but the T4 is Turing, so this kernel uses fp16 with a GradScaler.
 
@@ -96,7 +96,7 @@ The dataset is the output directory of `ssl_prepare.py`, unchanged:
 ```
 labels/ssl_train.csv                                   youtube-commons,youtube-commons_video_seg16s/<clip>.mp4,<frames>,
 youtube-commons/youtube-commons_video_seg16s/<clip>.mp4   96x96, 25 fps, gray mouth crop
-youtube-commons/youtube-commons_video_seg16s/<clip>.wav   16 kHz mono, aligned to the first frame
+youtube-commons/youtube-commons_video_seg16s/<clip>.flac  16 kHz mono, aligned to the first frame
 ```
 
 The pilot wants about 10 h of sections fetched with audio. That much is not on disk yet (v4 has 1.53 h). Only `accepted` provenance rows may go in (`docs/provenance-register.md`). Pass every manifest, and pass `--limit`, which defaults to 6 clips:

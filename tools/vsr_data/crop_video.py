@@ -17,12 +17,14 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import unicodedata
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +41,7 @@ MAX_GAP = 0.5  # a longer gap starts a new track
 UTTERANCE_GAP = 0.32  # Recording.swift ends the utterance here
 STEP = 0.04  # 25 fps
 SIDE = 96  # training crop; its centre 88x88 is the on-device crop
+CORE_SIDE = 88  # the on-device centre crop inside SIDE
 PRE_CROP_MAX_SIDE = 256  # square frames at or under this side are already mouth crops
 
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
@@ -51,6 +54,45 @@ LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0
 
 FIELDS = ("video_path", "transcript", "language", "speaker_id", "license", "provenance_id", "split")
 SPLITS = ("train", "val", "test")
+AUDIO_SUFFIX = ".flac"
+LEGACY_AUDIO_SUFFIX = ".wav"
+AUDIO_SUFFIXES = (AUDIO_SUFFIX, LEGACY_AUDIO_SUFFIX)
+
+
+@dataclass
+class FaceMeasurement:
+    """One detector result, whether or not it is usable as a crop anchor."""
+
+    anchors: np.ndarray | None
+    center: np.ndarray
+    size: float
+    eye_distance: float
+    yaw: float | None
+    pitch: float | None
+    roll: float | None
+    valid: bool
+    mouth_open: float | None = None
+
+
+@dataclass(frozen=True)
+class FacePolicy:
+    """Opt-in face selection and pose gates. Defaults preserve the old exact-one-face gate."""
+
+    target: str = "exactly-one"  # exactly-one | track-largest
+    max_yaw: float | None = None
+    max_pitch: float | None = None
+    min_eye_distance: float = 0.0
+    canonical_yaw: bool = False
+    yaw_deadband: float = 8.0
+    min_crop_inside: float = 0.0
+
+
+@dataclass
+class CropResult:
+    crops: np.ndarray
+    coverage: float
+    start: float
+    stats: dict
 
 
 class Skip(Exception):
@@ -136,6 +178,34 @@ def resume_records(out: Path) -> tuple[list[dict], dict[tuple[str, str], dict]]:
     return done, seen
 
 
+# --- section contract ----------------------------------------------------------------------
+
+VIDEO_KINDS = ("source", "section")
+CUT_DIRS = ("videos", "sections")
+
+
+def section_span(row: dict) -> tuple[float, float] | None:
+    """The span to decode from video_path, or None to read the whole file.
+
+    `section` is in seconds of the original recording. It is applied only when
+    video_path is that recording (`video_kind: "source"`). A file already cut to
+    the span (`video_kind: "section"`) keeps `section` as provenance.
+
+    Rows written before `video_kind` existed: the fetchers named each cut file
+    after its clip (videos/<clip_id>.mp4, sections/<clip_id>.mp4); anything else
+    is a full recording.
+    """
+    section = row.get("section")
+    if not section:
+        return None
+    kind = row.get("video_kind")
+    if not kind:
+        video = Path(str(row.get("video_path", "")))
+        cut = video.parent.name in CUT_DIRS and video.stem == row.get("clip_id")
+        kind = "section" if cut else "source"
+    return (float(section[0]), float(section[1])) if kind == "source" else None
+
+
 # --- provenance ---------------------------------------------------------------------------
 
 def load_manifest(path: Path, register: Path) -> list[dict]:
@@ -155,6 +225,8 @@ def load_manifest(path: Path, register: Path) -> list[dict]:
             errors.append(f"line {number}: no Corpora row named {row['provenance_id']!r} in {register.name}")
         elif not is_accepted(status):
             errors.append(f"line {number}: {row['provenance_id']!r} is {status!r}, not accepted")
+        if row.get("video_kind") not in (None, *VIDEO_KINDS):
+            errors.append(f"line {number}: video_kind must be one of {', '.join(VIDEO_KINDS)}")
         if row["split"] not in SPLITS:
             errors.append(f"line {number}: split must be one of {', '.join(SPLITS)}")
         digest = hashlib.sha256(f"{row['video_path']}\n{row['transcript']}".encode()).hexdigest()[:10]
@@ -231,6 +303,54 @@ class Tracker:
         return mean + (anchors.mean(axis=0) - mean.mean(axis=0))
 
 
+def crop_inside_fractions(frame_size: tuple[int, int], anchors: np.ndarray, *,
+                          side: int = CORE_SIDE, samples: int = 17) -> np.ndarray:
+    """Approximate share of the centre crop that maps inside the source frame.
+
+    `frame_size` is (width, height). The crop transform is affine, so a uniform
+    output-grid sample is an area estimate of the source parallelogram. Invalid
+    anchor rows score zero; cropping them would only synthesize black padding.
+    """
+    arr = np.asarray(anchors, dtype=float)
+    if arr.ndim == 2:
+        arr = arr[None]
+    if arr.size == 0:
+        return np.zeros(0, dtype=float)
+    if arr.ndim != 3 or arr.shape[1:] != (3, 2):
+        raise ValueError(f"anchors must have shape (n, 3, 2), got {arr.shape}")
+    width, height = frame_size
+    finite = np.isfinite(arr).all(axis=(1, 2))
+    source_mean = arr.mean(axis=1, keepdims=True)
+    target_mean = REFERENCE.mean(axis=0)
+    p = arr - source_mean
+    q = REFERENCE - target_mean
+    norm = (p * p).sum(axis=(1, 2))
+    usable = finite & (norm > 0)
+    a = np.zeros(len(arr), dtype=float)
+    b = np.zeros(len(arr), dtype=float)
+    a[usable] = (p[usable] * q).sum(axis=(1, 2)) / norm[usable]
+    b[usable] = ((p[usable, :, 0] * q[:, 1]) - (p[usable, :, 1] * q[:, 0])).sum(axis=1) / norm[usable]
+    denominator = a * a + b * b
+    usable &= denominator > 0
+
+    axis = np.linspace(0.5 - side / 2, side / 2 - 0.5, samples)
+    grid_x, grid_y = np.meshgrid(axis, axis)
+    dx = grid_x.ravel()[None, :]
+    dy = grid_y.ravel()[None, :]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        source_x = arr[:, 2, 0, None] + (a[:, None] * dx - b[:, None] * dy) / denominator[:, None] - 0.5
+        source_y = arr[:, 2, 1, None] + (b[:, None] * dx + a[:, None] * dy) / denominator[:, None] - 0.5
+    inside = (source_x >= 0) & (source_y >= 0) & (source_x < width) & (source_y < height)
+    inside &= usable[:, None]
+    return inside.mean(axis=1)
+
+
+def crop_inside_fraction(frame_size: tuple[int, int], anchors: np.ndarray, *,
+                         side: int = CORE_SIDE, samples: int = 17) -> float:
+    """Scalar form of crop_inside_fractions for one anchor triplet."""
+    return float(crop_inside_fractions(frame_size, anchors[None], side=side, samples=samples)[0])
+
+
 def resample(crops: list[tuple[float, np.ndarray]]) -> list[np.ndarray]:
     """Nearest-timestamp 25 fps sampling of the crops, as Recording.swift does."""
     if not crops:
@@ -263,64 +383,402 @@ def model_path(cache: Path) -> Path:
     return path
 
 
+def ordered_anchors(points: np.ndarray, width: int, height: int) -> np.ndarray | None:
+    """[image-left eye, image-right eye, mouth] in pixels, or None when geometry is unusable."""
+    left, right, mouth = (points[i].mean(axis=0) for i in (EYE_A, EYE_B, LIPS))
+    eyes, down = right - left, mouth - left
+    if eyes[0] * down[1] - eyes[1] * down[0] < 0:  # the mouth lies below the eye line
+        left, right = right, left
+    eye_distance = float(np.linalg.norm(right - left))
+    if not (0 <= mouth[0] <= width and 0 <= mouth[1] <= height) or eye_distance < 1:
+        return None
+    return np.stack([left, right, mouth])
+
+
+def rotation_pose(matrix: np.ndarray) -> tuple[float, float, float] | None:
+    """Yaw, pitch and roll in degrees from MediaPipe's 4x4 face transform.
+
+    The sign convention is calibrated so horizontally mirroring the image flips
+    the yaw sign. MediaPipe's matrix is a camera-space pose estimate, not an
+    anatomical truth; treat the angles as a relative quality measure.
+    """
+    r = np.asarray(matrix, dtype=float)
+    if r.shape != (4, 4) or not np.isfinite(r[:3, :3]).all():
+        return None
+    yaw_scale = math.hypot(r[0, 0], r[1, 0])
+    if yaw_scale == 0:
+        return None
+    yaw = math.degrees(math.atan2(-r[2, 0], yaw_scale))
+    pitch = math.degrees(math.atan2(r[2, 1], r[2, 2]))
+    roll = math.degrees(math.atan2(r[1, 0], r[0, 0]))
+    return yaw, pitch, roll
+
+
+BAR_LEVEL = 24  # a row or column no brighter than this anywhere is part of a black bar
+BAR_SHARE = 0.08  # bars thinner than this share of the frame do not move the detector
+
+
+def picture_area(rgb: np.ndarray) -> tuple[int, int, int, int]:
+    """(left, top, right, bottom) of the picture inside black bars, or the whole frame.
+
+    The face detector scales its input to a square, so wide bars shrink a face until it is
+    missed. Frames without large bars are left alone, which keeps the Swift parity.
+    """
+    height, width = rgb.shape[:2]
+    step = 4  # every fourth pixel is enough to find a bar, and this runs on every frame
+    lit = rgb[::step, ::step].max(axis=2) > BAR_LEVEL
+    rows, columns = np.flatnonzero(lit.mean(axis=1) > 0.01), np.flatnonzero(lit.mean(axis=0) > 0.01)
+    if not len(rows) or not len(columns):
+        return 0, 0, width, height
+    left, top = columns[0] * step, rows[0] * step
+    right, bottom = min(width, (columns[-1] + 1) * step), min(height, (rows[-1] + 1) * step)
+    if width - (right - left) < BAR_SHARE * width and height - (bottom - top) < BAR_SHARE * height:
+        return 0, 0, width, height
+    return int(left), int(top), int(right), int(bottom)
+
+
 class Landmarks:
-    def __init__(self, model: Path):
+    def __init__(self, model: Path, num_faces: int = 2):
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
 
         self.mp = mp
         self.detector = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=str(model)), num_faces=2))
+            base_options=BaseOptions(model_asset_path=str(model)), num_faces=num_faces,
+            output_facial_transformation_matrixes=True))
+
+    def measure(self, rgb: np.ndarray) -> list[FaceMeasurement]:
+        """All detected faces with anchors, size and pose, without an exact-one-face policy."""
+        height, width = rgb.shape[:2]
+        left, top, right, bottom = picture_area(rgb)
+        inner = np.ascontiguousarray(rgb[top:bottom, left:right])
+        result = self.detector.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=inner))
+        matrices = list(getattr(result, "facial_transformation_matrixes", []) or [])
+        out = []
+        for index, mesh in enumerate(result.face_landmarks):
+            points = np.array([[p.x * (right - left) + left, p.y * (bottom - top) + top]
+                               for p in mesh])
+            low = points.min(axis=0)
+            high = points.max(axis=0)
+            anchors = ordered_anchors(points, width, height)
+            eye_distance = float(np.linalg.norm(anchors[1] - anchors[0])) if anchors is not None else 0.0
+            pose = rotation_pose(np.asarray(matrices[index])) if index < len(matrices) else None
+            yaw, pitch, roll = pose if pose else (None, None, None)
+            mouth_open = None
+            if anchors is not None and eye_distance > 0:
+                mouth_open = float(np.linalg.norm(points[13] - points[14]) / eye_distance)
+            out.append(FaceMeasurement(
+                anchors=anchors,
+                center=(low + high) / 2,
+                size=float(np.linalg.norm(high - low)),
+                eye_distance=eye_distance,
+                yaw=yaw,
+                pitch=pitch,
+                roll=roll,
+                valid=anchors is not None,
+                mouth_open=mouth_open,
+            ))
+        return out
 
     def __call__(self, rgb: np.ndarray) -> np.ndarray | None:
-        """[image-left eye, image-right eye, mouth] in pixels, or None unless exactly one face."""
-        result = self.detector.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
-        if len(result.face_landmarks) != 1:
+        """Legacy gate: anchors only when exactly one valid face is detected."""
+        found = self.measure(rgb)
+        if len(found) != 1 or not found[0].valid:
             return None
-        height, width = rgb.shape[:2]
-        points = np.array([[p.x * width, p.y * height] for p in result.face_landmarks[0]])
-        left, right, mouth = (points[i].mean(axis=0) for i in (EYE_A, EYE_B, LIPS))
-        eyes, down = right - left, mouth - left
-        if eyes[0] * down[1] - eyes[1] * down[0] < 0:  # the mouth lies below the eye line
-            left, right = right, left
-        if not (0 <= mouth[0] <= width and 0 <= mouth[1] <= height) or np.linalg.norm(right - left) < 1:
-            return None
-        return np.stack([left, right, mouth])
+        return found[0].anchors
 
 
-def frames(path: Path):
-    """Yields (seconds, BGR frame)."""
+def detect_measurements(landmarks, rgb: np.ndarray) -> list[FaceMeasurement]:
+    """Use the measurement API when present, with a callable anchor-only compatibility path."""
+    measure = getattr(landmarks, "measure", None)
+    if callable(measure):
+        return measure(rgb)
+    anchors = landmarks(rgb)
+    if anchors is None:
+        return []
+    eye_distance = float(np.linalg.norm(anchors[1] - anchors[0]))
+    return [FaceMeasurement(
+        anchors=anchors,
+        center=anchors.mean(axis=0),
+        size=eye_distance * 2,
+        eye_distance=eye_distance,
+        yaw=None,
+        pitch=None,
+        roll=None,
+        valid=True,
+    )]
+
+
+class TargetSelector:
+    """Largest-face acquisition plus proximity/size tracking for fixed closeup cameras."""
+
+    def __init__(self, reacquire_after: float = 1.0):
+        self.previous_center: np.ndarray | None = None
+        self.previous_size = 0.0
+        self.previous_time: float | None = None
+        self.reacquire_after = reacquire_after
+        self.switches = 0
+
+    def select(self, measurements: list[FaceMeasurement], time: float) -> FaceMeasurement | None:
+        valid = [m for m in measurements if m.valid]
+        if not valid:
+            return None
+        expired = (self.previous_center is None or self.previous_time is None or
+                   time - self.previous_time > self.reacquire_after)
+        if expired:
+            chosen = max(valid, key=lambda m: m.size)
+            if self.previous_center is not None:
+                self.switches += 1
+        else:
+            assert self.previous_center is not None
+            scored = []
+            for measurement in valid:
+                distance = float(np.linalg.norm(measurement.center - self.previous_center))
+                scale = max(measurement.size, self.previous_size, 1.0)
+                size_ratio = min(measurement.size, self.previous_size) / scale
+                if distance / scale < 0.8 and size_ratio > 0.45:
+                    scored.append((distance / scale + (1 - size_ratio), measurement))
+            if not scored:
+                return None
+            chosen = min(scored, key=lambda pair: pair[0])[1]
+        self.previous_center = chosen.center.copy()
+        self.previous_size = chosen.size
+        self.previous_time = time
+        return chosen
+
+
+def pose_acceptable(measurement: FaceMeasurement, policy: FacePolicy) -> bool:
+    if not measurement.valid or measurement.eye_distance < policy.min_eye_distance:
+        return False
+    if policy.max_yaw is not None and (measurement.yaw is None or abs(measurement.yaw) > policy.max_yaw):
+        return False
+    if policy.max_pitch is not None and (measurement.pitch is None or abs(measurement.pitch) > policy.max_pitch):
+        return False
+    return True
+
+
+def mirrored_measurement(measurement: FaceMeasurement, width: int) -> FaceMeasurement:
+    """The same detection after a horizontal image flip, including eye order and pose sign."""
+    anchors = None
+    if measurement.anchors is not None:
+        anchors = measurement.anchors.copy()
+        anchors[:, 0] = width - 1 - anchors[:, 0]
+        anchors[[0, 1]] = anchors[[1, 0]]
+    center = measurement.center.copy()
+    center[0] = width - 1 - center[0]
+    return FaceMeasurement(
+        anchors=anchors,
+        center=center,
+        size=measurement.size,
+        eye_distance=measurement.eye_distance,
+        yaw=-measurement.yaw if measurement.yaw is not None else None,
+        pitch=measurement.pitch,
+        roll=-measurement.roll if measurement.roll is not None else None,
+        valid=measurement.valid,
+        mouth_open=measurement.mouth_open,
+    )
+
+
+def probe_video(path: Path, any_fps: bool = False) -> tuple[int, int, float] | None:
+    """width, height and average fps from ffprobe, or None when unreadable.
+
+    `any_fps` accepts an implausible rate, for callers that resample anyway."""
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height,avg_frame_rate:stream_side_data=rotation",
+         "-of", "json", str(path)],
+        capture_output=True, text=True)
+    if probe.returncode:
+        return None
+    try:
+        stream = json.loads(probe.stdout)["streams"][0]
+        width, height = int(stream["width"]), int(stream["height"])
+        numerator, denominator = (float(part) for part in str(stream["avg_frame_rate"]).split("/", 1))
+        fps = numerator / denominator if denominator else 0.0
+        # ffmpeg applies the display matrix while decoding, so a quarter turn swaps the
+        # frame the caller receives. The stored size is what ffprobe reports.
+        turn = next((float(d["rotation"]) for d in stream.get("side_data_list", [])
+                     if "rotation" in d), 0.0)
+        if round(turn / 90) % 2:
+            width, height = height, width
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    plausible = any_fps or 1 <= fps <= 240
+    return (width, height, fps) if width > 0 and height > 0 and plausible else None
+
+
+def frames_ffmpeg(path: Path, section: tuple[float, float] | None = None):
+    """Decode with ffmpeg, optionally only one source time span.
+
+    This is the container fallback for AVI/AV1 files OpenCV cannot read, and the
+    canonical section reader: piping decoded frames avoids writing one re-encoded
+    intermediate per transcript span. A section is resampled to 25 fps by ffmpeg:
+    some archive.org encodes report a 1000 fps timebase with duplicated frames.
+    """
+    info = probe_video(path, any_fps=section is not None)
+    if info is None:
+        raise Skip("cannot open video or read its frame rate")
+    width, height, fps = info
+    command = ["ffmpeg", "-v", "error"]
+    if section is not None:
+        start, end = section
+        if end <= start:
+            raise Skip("section end is not after its start")
+        command += ["-ss", f"{start:.3f}"]
+    command += ["-i", str(path)]
+    if section is not None:
+        command += ["-t", f"{section[1] - section[0]:.3f}", "-vf", "fps=25"]
+        fps = 25.0
+    command += ["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert process.stdout is not None
+    size = width * height * 3
+    index = 0
+
+    def exact(count: int) -> bytes:
+        chunks, remaining = [], count
+        while remaining:
+            chunk = process.stdout.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    try:
+        while True:
+            payload = exact(size)
+            if not payload:
+                break
+            if len(payload) != size:
+                process.kill()
+                raise Skip("truncated video frame while decoding")
+            frame = np.frombuffer(payload, dtype=np.uint8).reshape(height, width, 3)
+            yield index / fps, frame
+            index += 1
+    finally:
+        if process.poll() is None:
+            process.kill()
+        stderr = process.communicate()[1].decode(errors="replace").strip()
+    if index == 0:
+        raise Skip(f"cannot decode video frames{': ' + stderr if stderr else ''}")
+
+
+def frames(path: Path, section: tuple[float, float] | None = None):
+    """Yields (seconds, BGR frame), optionally only one source time span.
+
+    OpenCV is first for full videos because it preserves container timestamps;
+    sections always use ffmpeg so no per-clip intermediate file is needed.
+    """
+    if section is not None:
+        yield from frames_ffmpeg(path, section)
+        return
     import cv2
 
     capture = cv2.VideoCapture(str(path))
     fps = capture.get(cv2.CAP_PROP_FPS)
-    if not capture.isOpened() or not 1 <= fps <= 240:
-        raise Skip("cannot open video or read its frame rate")
-    previous, index = -1.0, 0
+    opened = capture.isOpened() and 1 <= fps <= 240
+    previous, index, yielded = -1.0, 0, False
     try:
-        while True:
+        while opened:
             ok, frame = capture.read()
             if not ok:
-                return
+                break
             time = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000
             if time <= previous:  # some containers report no timestamps
                 time = previous + 1 / fps if index else 0.0
             yield time, frame
+            yielded = True
             previous, index = time, index + 1
     finally:
         capture.release()
+    if yielded:
+        return
+    yield from frames_ffmpeg(path)
 
 
-def crop_clip(path: Path, landmarks, min_coverage: float, max_frames: int) -> tuple[np.ndarray, float, float]:
-    """Returns (96x96 crops at 25 fps, face coverage, seconds of the first crop's frame)."""
+def median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def rounded(value: float | None, digits: int = 2) -> float | None:
+    return round(value, digits) if value is not None else None
+
+
+def percentile(values: list[float], fraction: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, math.ceil(fraction * len(ordered)) - 1))
+    return ordered[index]
+
+
+def crop_clip_measure(path: Path, landmarks, min_coverage: float, max_frames: int,
+                      policy: FacePolicy | None = None,
+                      section: tuple[float, float] | None = None) -> CropResult:
+    """Crop one clip and retain pose/target measurements in the result metadata."""
     import cv2
 
+    policy = policy or FacePolicy()
+    if policy.target not in ("exactly-one", "track-largest"):
+        raise ValueError(f"unknown face target policy {policy.target!r}")
     if not path.is_file():
         raise Skip("video not found")
     tracker, crops, total = Tracker(), [], 0
-    for time, bgr in frames(path):
+    base = float(section[0]) if section is not None else 0.0
+    selector = TargetSelector() if policy.target == "track-largest" else None
+    mirrored = 0
+    mirror_state = False
+    yaw_values: list[float] = []
+    pitch_values: list[float] = []
+    roll_values: list[float] = []
+    abs_yaw_values: list[float] = []
+    eye_values: list[float] = []
+    crop_inside_values: list[float] = []
+    pose_frames = 0
+    for time, bgr in frames(path, section):
         total += 1
-        anchors = tracker.smooth(time, landmarks(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
+        height, width = bgr.shape[:2]
+        found = detect_measurements(landmarks, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        if policy.target == "exactly-one":
+            measurement = found[0] if len(found) == 1 else None
+        else:
+            assert selector is not None
+            measurement = selector.select(found, time)
+        acceptable = measurement is not None and pose_acceptable(measurement, policy)
+        if acceptable and policy.min_crop_inside > 0 and measurement is not None and measurement.anchors is not None:
+            inside = crop_inside_fraction((width, height), measurement.anchors)
+            crop_inside_values.append(inside)
+            acceptable = inside >= policy.min_crop_inside
+        if measurement is not None and measurement.valid:
+            if measurement.yaw is not None:
+                pose_frames += 1
+                yaw_values.append(measurement.yaw)
+                abs_yaw_values.append(abs(measurement.yaw))
+            if measurement.pitch is not None:
+                pitch_values.append(measurement.pitch)
+            if measurement.roll is not None:
+                roll_values.append(measurement.roll)
+            eye_values.append(measurement.eye_distance)
+        if acceptable and policy.canonical_yaw and measurement is not None and measurement.yaw is not None:
+            if measurement.yaw < -policy.yaw_deadband:
+                mirror_state = True
+            elif measurement.yaw > policy.yaw_deadband:
+                mirror_state = False
+            if mirror_state:
+                bgr = cv2.flip(bgr, 1)
+                measurement = mirrored_measurement(measurement, width)
+                mirrored += 1
+        anchors = tracker.smooth(time, measurement.anchors if acceptable and measurement else None)
+        if (anchors is not None and policy.min_crop_inside > 0 and
+                crop_inside_fraction((width, height), anchors) < policy.min_crop_inside):
+            anchors = None
         if anchors is not None:
             crops.append((time, cut(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), anchors)))
         if total > max_frames * 10:  # bounds memory for a mistakenly long input
@@ -331,7 +789,27 @@ def crop_clip(path: Path, landmarks, min_coverage: float, max_frames: int) -> tu
     out = resample(crops)
     if len(out) > max_frames:
         raise Skip(f"{len(out)} frames at 25 fps, more than {max_frames}; split the clip")
-    return np.stack(out), coverage, crops[0][0]
+    stats = {
+        "pose_frames": pose_frames,
+        "pose_coverage": round(pose_frames / total, 4) if total else 0.0,
+        "yaw_median": rounded(median(yaw_values)),
+        "yaw_p90_abs": rounded(percentile(abs_yaw_values, 0.9)),
+        "pitch_median": rounded(median(pitch_values)),
+        "roll_median": rounded(median(roll_values)),
+        "eye_distance_median": rounded(median(eye_values)),
+        "crop_inside_median": rounded(median(crop_inside_values)),
+        "mirrored_frames": mirrored,
+        "mirror_fraction": round(mirrored / total, 4) if total else 0.0,
+        "target_switches": selector.switches if selector is not None else 0,
+        "normalization": "canonical-yaw-v1" if policy.canonical_yaw else "similarity-v1",
+    }
+    return CropResult(np.stack(out), coverage, base + crops[0][0], stats)
+
+
+def crop_clip(path: Path, landmarks, min_coverage: float, max_frames: int) -> tuple[np.ndarray, float, float]:
+    """Returns (96x96 crops at 25 fps, face coverage, seconds of the first crop's frame)."""
+    result = crop_clip_measure(path, landmarks, min_coverage, max_frames)
+    return result.crops, result.coverage, result.start
 
 
 def first_face_time(path: Path, landmarks) -> float:
@@ -345,19 +823,17 @@ def first_face_time(path: Path, landmarks) -> float:
 
 
 def is_pre_cropped(path: Path) -> bool:
-    """True when the clip already is a small square mouth crop, not a full frame."""
-    import cv2
+    """True when the clip already is a small square mouth crop, not a full frame.
 
+    Uses ffprobe dimensions rather than OpenCV so canonical AV1 crops are
+    recognised on hosts whose OpenCV build cannot decode them.
+    """
     if not path.is_file():
         return False
-    capture = cv2.VideoCapture(str(path))
-    try:
-        ok, frame = capture.read()
-    finally:
-        capture.release()
-    if not ok:
+    probed = probe_video(path)
+    if probed is None:
         return False
-    height, width = frame.shape[:2]
+    width, height, _fps = probed
     return width == height and 0 < width <= PRE_CROP_MAX_SIDE
 
 
@@ -401,17 +877,40 @@ def media_duration(path: Path) -> float | None:
         return None
 
 
+def preferred_audio_path(video: Path) -> Path:
+    """Where new aligned audio belongs beside a crop video."""
+    return video.with_suffix(AUDIO_SUFFIX)
+
+
+def existing_audio_path(video: Path) -> Path | None:
+    """Canonical FLAC first, then the legacy PCM wav sibling."""
+    for suffix in AUDIO_SUFFIXES:
+        candidate = video.with_suffix(suffix)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def write_video(path: Path, crops: np.ndarray) -> None:
-    """Lossless grayscale H.264, so training sees exactly these bytes."""
+    """Grayscale AV1 at the agreed storage operating point, SVT q30.
+
+    This is intentionally lossy compression, not a byte-exact intermediate:
+    96x96 mouth crops are small and smooth enough that q30 gives about an
+    order-of-magnitude storage saving while torchcodec/ffmpeg decode them
+    directly at training time.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray",
                     "-s", f"{crops.shape[2]}x{crops.shape[1]}", "-r", "25", "-i", "-",
-                    "-c:v", "libx264", "-qp", "0", "-pix_fmt", "gray", str(path)],
+                    "-c:v", "libsvtav1", "-crf", "30", "-preset", "8", "-pix_fmt", "gray", str(path)],
                    input=crops.tobytes(), check=True)
 
 
 def write_audio(source: Path, out: Path, start: float, seconds: float | None) -> None:
-    """16 kHz mono PCM wav aligned to the crop's first frame, beside its mp4.
+    """16 kHz mono audio aligned to the crop's first frame, beside its mp4.
+
+    FLAC is canonical; a `.wav` output name is still accepted for legacy
+    backfill callers and receives PCM.
 
     `seconds=None` runs to the end of the source. Raises NoAudio when the
     section has no audio stream or the span decodes to nothing, and
@@ -423,9 +922,10 @@ def write_audio(source: Path, out: Path, start: float, seconds: float | None) ->
     if "audio" not in probe.stdout:
         raise NoAudio(f"{source}: no audio stream")
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f".{out.stem}.{os.getpid()}.tmp.wav")  # ffmpeg picks the muxer by suffix
-    command = ["ffmpeg", "-loglevel", "error", "-y", "-i", str(source),
-               "-ss", f"{start:.3f}", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]
+    tmp = out.with_name(f".{out.stem}.{os.getpid()}.tmp{out.suffix}")  # ffmpeg picks the muxer by suffix
+    command = ["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-i", str(source),
+               "-vn", "-ac", "1", "-ar", "16000", "-af", "asetnsamples=1024",
+               "-c:a", "flac" if out.suffix == AUDIO_SUFFIX else "pcm_s16le"]
     if seconds is not None:
         command += ["-t", f"{seconds:.3f}"]
     try:
@@ -458,6 +958,7 @@ class Tokenizer:
 
 def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: Path = REGISTER,
             min_coverage: float = 0.9, max_frames: int = 600,
+            face_policy: FacePolicy | None = None,
             shard: tuple[int, int] = (0, 1)) -> tuple[int, int]:
     """Returns (total accepted clips, skips in this run).
 
@@ -491,7 +992,9 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
             if not text:
                 raise Skip("transcript has no words")
             source = manifest.parent / row["video_path"]  # absolute paths stay absolute
-            crops, coverage, start = crop_clip(source, landmarks, min_coverage, max_frames)
+            result = crop_clip_measure(source, landmarks, min_coverage, max_frames, face_policy,
+                                       section=section_span(row))
+            crops, coverage, start = result.crops, result.coverage, result.start
         except Skip as reason:
             skip = {"clip_id": row["clip_id"], "video_path": row["video_path"], "reason": str(reason)}
             skipped.append(skip)
@@ -500,9 +1003,10 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
             continue
         video = out / dataset / relative
         write_video(video, crops)
-        audio = "wav"
+        audio = AUDIO_SUFFIX.removeprefix(".")
         try:
-            write_audio(source, video.with_suffix(".wav"), start, len(crops) / 25)
+            audio_source = (manifest.parent / row["audio_path"]) if row.get("audio_path") else source
+            write_audio(audio_source, preferred_audio_path(video), start, len(crops) / 25)
         except (subprocess.CalledProcessError, OSError) as reason:
             audio = "none"
             print(f"warning {row['clip_id']}: no audio track ({reason})", file=sys.stderr)
@@ -512,7 +1016,8 @@ def convert(manifest: Path, out: Path, *, landmarks, tokenizer=None, register: P
         if tokenizer:
             labels.setdefault(row["split"], []).append(f"{dataset},{relative},{len(crops)},{tokenizer(text)}")
         accepted = {**row, "crop_path": f"{dataset}/{relative}", "text": text,
-                    "frames": len(crops), "face_coverage": round(coverage, 4), "audio": audio}
+                    "frames": len(crops), "face_coverage": round(coverage, 4), "audio": audio,
+                    **result.stats}
         done.append(accepted)
         seen[key] = accepted
         # A timeout loses at most the current clip. Shards append; they do not rewrite.
@@ -547,20 +1052,35 @@ def main() -> int:
     parser.add_argument("--spm-model", type=Path, help="SentencePiece model; with --units writes labels/*.csv")
     parser.add_argument("--units", type=Path, help="units file, one '<piece> <id>' per line")
     parser.add_argument("--min-coverage", type=float, default=0.9, help="share of frames with one face")
+    parser.add_argument("--target-face", choices=("exactly-one", "track-largest"), default="exactly-one",
+                        help="face identity policy; track-largest is for fixed closeup cameras")
+    parser.add_argument("--max-yaw", type=float, help="reject frames beyond this absolute yaw in degrees")
+    parser.add_argument("--max-pitch", type=float, help="reject frames beyond this absolute pitch in degrees")
+    parser.add_argument("--min-eye-distance", type=float, default=0.0,
+                        help="reject faces smaller than this inter-eye pixel distance")
+    parser.add_argument("--min-crop-inside", type=float, default=0.0,
+                        help="reject frames when less than this share of the centre crop maps inside the source")
+    parser.add_argument("--canonical-yaw", action="store_true",
+                        help="mirror negative-yaw frames into one canonical orientation with hysteresis")
+    parser.add_argument("--yaw-deadband", type=float, default=8.0,
+                        help="degrees around zero where canonical-yaw keeps the previous mirror state")
     parser.add_argument("--max-frames", type=int, default=600, help="longest clip at 25 fps")
     parser.add_argument("--model-cache", type=Path, default=Path.home() / ".cache" / "comilla")
     parser.add_argument("--register", type=Path, default=REGISTER,
                         help="provenance register to gate against (default: the repo's)")
     parser.add_argument("--shard", type=parse_shard, default=(0, 1),
-                        help="I/N: this process takes clips whose md5(clip_id) % N == I")
+                        help="I/N: this process takes clips whose md5(clip_id) %% N == I")
     args = parser.parse_args()
     if bool(args.spm_model) != bool(args.units):
         parser.error("--spm-model and --units go together")
     tokenizer = Tokenizer(args.spm_model, args.units) if args.units else None
+    policy = FacePolicy(target=args.target_face, max_yaw=args.max_yaw, max_pitch=args.max_pitch,
+                        min_eye_distance=args.min_eye_distance, canonical_yaw=args.canonical_yaw,
+                        yaw_deadband=args.yaw_deadband, min_crop_inside=args.min_crop_inside)
     done, skipped = convert(args.manifest, args.out, landmarks=Landmarks(model_path(args.model_cache)),
                             tokenizer=tokenizer, register=args.register,
                             min_coverage=args.min_coverage, max_frames=args.max_frames,
-                            shard=args.shard)
+                            face_policy=policy, shard=args.shard)
     print(f"{done} clips written to {args.out}, {skipped} skipped")
     return 0 if done else 1
 

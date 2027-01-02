@@ -35,6 +35,8 @@ One JSON object per line. All fields are required strings unless noted.
 | `provenance_id` | The exact dataset name in the `Corpora` table of `docs/provenance-register.md` |
 | `split` | `train`, `val` or `test` |
 | `clip_id` | Optional. Default is the speaker id plus a hash of path and transcript |
+| `section` | Optional `[start, end]` in seconds inside `video_path`. The converter decodes that span directly; no re-encoded section file is needed |
+| `audio_path` | Optional aligned audio file used instead of the video's own audio track. AMI uses this for the speaker's headset channel |
 
 The converter checks every row before it opens a video. It rejects the whole manifest if a `provenance_id` has no row, or its status is not `accepted`, `accepted (bootstrap only)`, `accepted (tiny)` or another `accepted (...)` form. `candidate`, `research-only`, `rejected` and `accepted as audio source` do not pass. There is no override.
 
@@ -44,15 +46,15 @@ The gate trusts the `provenance_id` you write. It cannot tell whether a file rea
 
 ```
 OUT_DIR/
-  <dataset>/<dataset>_video/<clip_id>.mp4   96x96 grayscale, 25 fps, lossless H.264
-  <dataset>/<dataset>_video/<clip_id>.wav   16 kHz mono PCM, aligned to the first crop frame
+  <dataset>/<dataset>_video/<clip_id>.mp4   96x96 grayscale, 25 fps, AV1 (SVT q30) in mp4
+  <dataset>/<dataset>_video/<clip_id>.flac  16 kHz mono FLAC, aligned to the first crop frame
   <dataset>/<dataset>_text/<clip_id>.txt    normalised transcript
   labels/<split>.csv                        dataset,<dataset>_video/<clip_id>.mp4,frames,token ids
   manifest.jsonl                            input fields plus crop_path, text, frames, face_coverage, audio
   skipped.jsonl                             clip_id, video_path, reason
 ```
 
-Every accepted clip also gets a same-stem `.wav` next to its `.mp4`, extracted before the source section can be deleted: 16 kHz mono `pcm_s16le` starting at the first cropped frame and spanning `frames`/25 s, the layout `ops/vsr_train/ssl_prepare.py` and auto_avsr's `load_audio` read. A section with no audio stream keeps its crop and is marked `"audio": "none"` in `manifest.jsonl` instead of failing the clip. `backfill_audio.py` writes the same wavs for sections that still exist under a fetch work dir after the fact; `refetch_audio.py` re-downloads the section window for accepted clips whose section was already deleted, then writes the wav the same way.
+Every accepted clip also gets same-stem `.flac` audio next to its `.mp4`, extracted before the source section can be deleted: 16 kHz mono FLAC starting at the first cropped frame and spanning `frames`/25 s. The training driver patches auto_avsr's `load_audio` to prefer FLAC and fall back to legacy `.wav`; existing legacy batches remain readable without rewrites. A section with no audio stream keeps its crop and is marked `"audio": "none"` in `manifest.jsonl` instead of failing the clip. `backfill_audio.py` writes canonical FLAC for sections that still exist under a fetch work dir after the fact; `refetch_audio.py` re-downloads the section window for accepted clips whose section was already deleted, then writes FLAC the same way.
 
 `<dataset>` is a slug of `provenance_id`, so each source stays separable. `OUT_DIR` must be empty. Keep it out of git.
 
@@ -62,7 +64,13 @@ Transcripts are uppercased and lose punctuation except apostrophes. Accented let
 
 The M3.4a pilot (`python -m training.pilot`, `ops/training-pilot.md`) reads this output after `to_auto_avsr.py convert` renames the folders to the upstream names. Its reader also opens its own synthetic smoke crops, not MP4 pixels; the crop contract now says 96x96 stored and 88x88 at read time, the same as upstream.
 
-A clip is skipped when fewer than 90% of its frames show exactly one face (`--min-coverage`), when the face is lost for 0.32 s or more, or when it runs past 600 frames (`--max-frames`). The converter does not split clips, because it cannot split a transcript.
+A clip is skipped when fewer than 90% of its frames show exactly one face (`--min-coverage`), when the face is lost for 0.32 s or more, or when it runs past 600 frames (`--max-frames`). `--min-crop-inside` can also reject frames whose centre 88x88 crop would map outside the source frame; those crops otherwise contain synthesized black padding. The converter does not split clips by itself, because a transcript needs word timings; corpora with word timings (AMI) should emit face-valid `section` rows, which the converter reads directly from the source video.
+
+## AMI face traces and resegmentation
+
+`ingest_ami.py manifest` uses the meeting-specific speaker-to-closeup mapping from `corpusResources/meetings.xml`; it fails closed when a meeting has no mapping. `ami_faces.py scan` reads each correct closeup once and caches per-frame target-face measurements under `face-traces/`. Trace format 2 includes a mouth-opening ratio (inner lip distance divided by inter-eye distance). Stale traces are rescanned automatically. `ami_faces.py resegment` combines those traces with AMI word timings and movement annotations, and writes word-aligned subclip rows with `section` and `audio_path` fields. Its default AMI gate requires 98% of the centre crop to map inside the source frame, so closeup turns that run off-camera are split out instead of encoded as black triangles. It also rejects a whole subclip when its 90th-percentile mouth-opening ratio is below 0.02, a conservative headset-occlusion check; individual closed-lip frames remain valid because they are normal speech. Feed that manifest straight to `crop_video.py`: it decodes the requested span from the original closeup and extracts the aligned headset channel without writing per-utterance section videos.
+
+`ingest_ami.py cut` remains available for inspection or archival sections. It writes one AV1+FLAC `.mkv` per row and no H.264/PCM twin; the training path does not require those sections.
 
 ## auto_avsr training tree (M3.4)
 
@@ -132,7 +140,7 @@ The contract is what the app does in `Sources/Comilla/MouthTracker.swift` and `R
 | Mirroring | unmirrored | input must already be unmirrored | Caller's job |
 | Normalisation | `(x/255 - 0.421) / 0.165` in `Engine/Model.cpp` | not stored; auto_avsr's `VideoTransform` applies it | Same values |
 
-Training takes a random 88x88 crop from the 96x96 frame; validation and test take the centre, which matches the device.
+Training takes a random 88x88 crop from the 96x96 frame; validation and test take the centre, which matches the device. `crop_video.py --canonical-yaw` is an opt-in experiment, not the canonical corpus default: the runtime crop path does not currently apply the same pose-dependent mirror, and upstream training does not randomly horizontal-flip videos, so using it for training-only data would change the input distribution rather than normalize both sides.
 
 The tests use a drawn face and random pixels. Before the first real training run, record one consented clip, run both the app's tracker and this tool on it, and compare the crops. That is the only way to size the Vision versus MediaPipe difference.
 
@@ -202,7 +210,7 @@ The runner intentionally has no persistent disk-wait loop: on a low-disk exit, f
 
 ### Trimming pre-fix caption windows
 
-Crops made before the window fix carry the next caption line's speech at the tail (median ~2 s) and up to 0.3 s of the previous line at the head. `trim_overhang.py` recomputes each row's correct window from the saved caption files (no network), cuts the head and tail frames with lossless ffmpeg, and updates `frames`, `section` and `labels/*.csv` to match. Pass a copy of a live batch; the tool marks clips it cannot verify (`offset_unknown`, `too_short`, `no_captions`, `unmatched`) instead of touching them.
+Crops made before the window fix carry the next caption line's speech at the tail (median ~2 s) and up to 0.3 s of the previous line at the head. `trim_overhang.py` recomputes each row's correct window from the saved caption files (no network), cuts the head and tail frames at the canonical AV1 q30 storage point, and updates `frames`, `section` and `labels/*.csv` to match. Pass a copy of a live batch; the tool marks clips it cannot verify (`offset_unknown`, `too_short`, `no_captions`, `unmatched`) instead of touching them.
 
 ```bash
 CAPTIONS="/Volumes/Sandisk/agents/tmp/comilla-yt-bulk/work /Volumes/Sandisk/agents/tmp/comilla-yt-bulk/work-b ..."
@@ -215,7 +223,7 @@ uv run tools/vsr_data/trim_overhang.py --captions $CAPTIONS --tree TREE_DIR --re
 
 ### Merging accepted crops into auto_avsr
 
-`dataset_manifest.py` scans crop batches, checks the provenance register and assigns stable speaker-disjoint splits. It does not fill or run eval suites here. `kaggle_export.py` combines batches without copying media on the same APFS volume and writes tokenized export CSVs; `to_auto_avsr.py` converts and verifies the training tree. The export carries each clip's same-stem `.wav` when the batch has one, and the converted tree keeps it beside the mp4 in `<dataset>_video_seg16s/`, which is where `ssl_prepare.py`'s output and auto_avsr's `load_audio` look for it. Start from the accepted `bulk-s0` and `bulk-s1` crops, not the 46-clip initial `comilla-vsr-autoavsr` tree.
+`dataset_manifest.py` scans crop batches, checks the provenance register and assigns stable speaker-disjoint splits. It does not fill or run eval suites here. `kaggle_export.py` combines batches without copying media on the same APFS volume and writes tokenized export CSVs; `to_auto_avsr.py` converts and verifies the training tree. The export carries each clip's same-stem `.flac` (or legacy `.wav`) when the batch has one, and the converted tree keeps it beside the mp4 in `<dataset>_video_seg16s/`, which is where `ssl_prepare.py`'s output and the patched auto_avsr `load_audio` look for it. Start from the accepted `bulk-s0` and `bulk-s1` crops, not the 46-clip initial `comilla-vsr-autoavsr` tree.
 
 ```bash
 python3 tools/vsr_data/dataset_manifest.py "$DATA" \
@@ -235,14 +243,14 @@ For a new export, also copy `labels/unigram5000.model` and `labels/unigram5000_u
 
 ### One-shot consolidation
 
-`consolidate.py` runs the steps above over every `DATA_ROOT/*/manifest.jsonl` at once. It hardlinks the batches into a snapshot, trims the snapshot (video and wav), drops any clip that fails validation or whose caption window cannot be verified, then exports, converts and verifies a fresh tree with `manifest.json` counts. The live batches are not modified. `--extend TREE` updates an existing tree in place with that tree's tokenizer, and `--exclude-batch` skips batches a fetch job is still writing.
+`consolidate.py` runs the steps above over every `DATA_ROOT/*/manifest.jsonl` at once. It hardlinks the batches into a snapshot, trims the snapshot (video and audio), drops any clip that fails validation or whose caption window cannot be verified, then exports, converts and verifies a fresh tree with `manifest.json` counts. The live batches are not modified. `--extend TREE` updates an existing tree in place with that tree's tokenizer, and `--exclude-batch` skips batches a fetch job is still writing.
 
 ```bash
 uv run tools/vsr_data/consolidate.py "$DATA" /Volumes/Sandisk/agents/tmp/comilla-vsr-v4 \
   --captions "$ROOT"/work*
 ```
 
-`youtube_fetch.py` extracts each video once, asks for all its sections in one `yt-dlp` call, and with `--cache-dir DIR` keeps the sections so a later run does not download them again. A bot check or 429 tries Invidious then Piped (`watch_urls`) before exiting 75 and leaving the video untried.
+`youtube_fetch.py` extracts each video once, asks for all its sections in one `yt-dlp` call, and with `--cache-dir DIR` keeps the sections so a later run does not download them again. Fetches use youtube.com only; public Invidious/Piped instances are not a programmatic fallback. A bot check or 429 exits 75 and leaves the video untried.
 
 `crop_video.py` appends each accepted row to `manifest.jsonl` (flock + fsync) and takes `--shard I/N` so several `cpu-crop` workers share one OUT_DIR. Do not rewrite the file from a shard.
 
@@ -258,9 +266,18 @@ uv run tools/vsr_data/harvest_queue.py report WORK
 
 `report` totals fetch, crop and STT outcomes by reason; per-item rows, with transcripts and errors, are in the `events` table of `WORK/harvest.sqlite`. Candidate filtering, caption windowing and dataset builds are not in that ledger.
 
+## What `section` means in a crop manifest
+
+`section` is `[start, end]` in seconds of the original recording. `video_kind` says what `video_path` is:
+
+- `"source"`: the full recording. `crop_video.py` decodes only the span, resampled to 25 fps (AMI closeups, Internet Archive).
+- `"section"`: a file already cut to the span. It is read whole and `section` is only provenance (YouTube, pseudo-labels, the oversize Internet Archive fallback).
+
+Rows without `video_kind` are read as `section` when the file is `videos/<clip_id>.*` or `sections/<clip_id>.*`, which is how the fetchers named cut files, and as `source` otherwise.
+
 ## Internet Archive fetch (2026-12-24)
 
-`archive_fetch.py` is the same pilot shape for archive.org items: candidates JSONL in, SubRip-captioned section videos plus `manifest.jsonl` out. It exists because `format:"SubRip"` items with permissive `licenseurl` values number in the tens of thousands, and the `gov.*` film collections (`gov.house.*` hearings, `usgovfilms`, `fedflix`) are US federal works — public domain under 17 U.S.C. 105. Source survey and license analysis: `docs/research/2026-12-24-permissive-video-sources.md`.
+`archive_fetch.py` is the same pilot shape for archive.org items: candidates JSONL in, SubRip-captioned whole sources plus `manifest.jsonl` out. It exists because `format:"SubRip"` items with permissive `licenseurl` values number in the tens of thousands, and the `gov.*` film collections (`gov.house.*` hearings, `usgovfilms`, `fedflix`) are US federal works — public domain under 17 U.S.C. 105. Source survey and license analysis: `docs/research/2026-12-24-permissive-video-sources.md`.
 
 ```bash
 # candidates.jsonl: one archive.org row per line (identifier, licenseurl, title)
@@ -269,13 +286,15 @@ uv run tools/vsr_data/archive_fetch.py candidates.jsonl WORK_DIR --max-items 8
 uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.jsonl OUT_DIR
 ```
 
-Per item it reads `archive.org/metadata/<id>`, picks the smallest playable video (prefers `.ogv`), picks a SubRip/VTT caption (prefers non-`asr` files), parses cues with the YouTube fetcher's parser, and cuts the window with `ffmpeg -ss/-t` over HTTP range requests — no full-file download. Manifest rows carry `video_id`, `section`, `caption_kind` (`subs` for uploaded captions, `auto` for `*.asr.srt` machine captions) and `source_file`; `provenance_id` is `Internet Archive gov.us film collections` for `gov.*`/congress items and `Internet Archive permissive uploads` otherwise. Both register rows are `candidate`, so `crop_video.py` refuses the manifest until a row is promoted — that gate is intentional; the gov.* subset needs the third-party-content legal read recorded in the research doc first.
+Per item it reads `archive.org/metadata/<id>`, picks the smallest playable video (prefers `.ogv`), picks a SubRip/VTT caption (prefers non-`asr` files), parses cues with the YouTube fetcher's parser, and downloads the whole source to `WORK_DIR/downloads/`. No H.264/AAC section is cut: every window is a manifest row pointing at that file with `video_kind: "source"`, and `crop_video.py` decodes the span from it. Only a source above `--max-source-mb` (1536 MiB), or a run with `--no-whole-file`, is cut into `videos/` over HTTP range requests (`video_kind: "section"`). `--min-free-gib` exits 75 before a download that would eat into the reserve. Manifest rows carry `video_id`, `section`, `caption_kind` (`subs` for uploaded captions, `auto` for `*.asr.srt` machine captions) and `source_file`; `provenance_id` is `Internet Archive gov.us film collections` for `gov.*`/congress items and `Internet Archive permissive uploads` otherwise. Both register rows are `candidate`, so `crop_video.py` refuses the manifest until a row is promoted — that gate is intentional; the gov.* subset needs the third-party-content legal read recorded in the research doc first.
+
+`archive_wave.py CANDIDATES WORK_DIR DATA_ROOT BATCH` runs fetch, face-size gate and crop in bounded chunks. At most one chunk of sources is on disk: a source is deleted once every row that reads it is accepted (`manifest.jsonl`), skipped (`skipped.jsonl`) or gated (`prefilter-skipped.jsonl`), a failed crop keeps them all, and the next run crops leftovers before it downloads anything. A standalone `archive_fetch.py` run keeps its sources. It still uses the staging register described in its docstring; the real register is untouched.
 
 Proof run 2026-12-24: 8 `gov.house.*`/House-hearing items, 8 clips of 13-15 s each, all `caption_kind: "auto"` (archive.org captions are ASR-generated; none of the sampled items had official captions).
 
 ## PeerTube unlabeled pool and ASR pseudo-labels (2026-12-24)
 
-`peertube_fetch.py` covers the top unlabeled-pool source from `docs/research/2026-12-24-permissive-video-sources.md`: PeerTube instances expose a per-video `licence.label` in the public API and carry long-form talking-head volume with no caption track. It pages `/api/v1/videos?sort=-publishedAt` on each instance in an instances file (one base URL per line), keeps only `Attribution` (CC BY), `CC0`, `Public domain` and `Free of known copyright restrictions` labels — every NC/SA/ND/ARR/unknown variant is rejected — ranks survivors on the candidate_filter.py keyword heuristics plus the API's real `duration`, and downloads the smallest audio+video file through its direct `fileUrl`, one instance at a time with jittered sleeps. It pauses with exit 75 under 5 GiB free, and `fetch_report.jsonl` makes `--resume` skip reported videos.
+`peertube_fetch.py` covers the top unlabeled-pool source from `docs/research/2026-12-24-permissive-video-sources.md`: PeerTube instances expose a per-video `licence.label` in the public API and carry long-form talking-head volume with no caption track. It pages `/api/v1/videos?sort=-publishedAt` on each instance in an instances file (one base URL per line), keeps only `Attribution` (CC BY), `CC0`, `Public domain` and `Free of known copyright restrictions` labels — every NC/SA/ND/ARR/unknown variant is rejected — ranks survivors on the candidate_filter.py keyword heuristics plus the API's real `duration`, and downloads the smallest audio+video MP4 exposed by the video detail, whether progressive or fragmented HLS, one instance at a time with jittered sleeps. It pauses with exit 75 under 5 GiB free, and `fetch_report.jsonl` makes `--resume` skip reported videos.
 
 ```bash
 # instances.txt: one PeerTube base URL per line
@@ -292,11 +311,27 @@ uv run tools/vsr_data/pseudo_label.py WORK_DIR \
 uv run tools/vsr_data/crop_video.py WORK_DIR/manifest.pseudo.jsonl OUT_DIR
 ```
 
-Pseudo-labels are training data, never references: `caption_kind: "auto"` keeps them out of the M3.5 held-out suite, and the `PeerTube` register row stays `candidate` until per-instance review, so `crop_video.py` refuses the batch until promotion — the intended gate. Every accepted clip gets the same-stem 16 kHz mono wav beside its crop mp4 (aligned to the first cropped frame), the layout `ops/vsr_train/ssl_prepare.py` consumes for SSL pretraining. WER implications of ASR pseudo-labels vs manual captions are in `docs/research/2026-12-24-vsr-scaling-plan.md` §1c (auto_avsr: teacher choice mattered less than volume).
+Pseudo-labels are training data, never references: `caption_kind: "auto"` keeps them out of the M3.5 held-out suite, and the `PeerTube` register row stays `candidate` until per-instance review, so `crop_video.py` refuses the batch until promotion — the intended gate. Every accepted clip gets the same-stem 16 kHz mono FLAC beside its crop mp4 (aligned to the first cropped frame), the layout `ops/vsr_train/ssl_prepare.py` consumes for SSL pretraining. WER implications of ASR pseudo-labels vs manual captions are in `docs/research/2026-12-24-vsr-scaling-plan.md` §1c (auto_avsr: teacher choice mattered less than volume).
+
+### PeerTube SSL wave planner (candidate/staging)
+
+`peertube_wave.py` turns instance/query scans into disjoint `sources-seatM.jsonl` files for `ssl_pool.py mine`. It deduplicates federated uuids, keeps `license` / `provenance_id` / `instance`, and prints coordinate enqueue commands. It never starts a harvest and it does not promote `docs/provenance-register.md`. PeerTube rows remain candidate/staging until that register is promoted; `ssl_pool.py mine` skips them with `provenance is not accepted` until then.
+
+```bash
+# scans.jsonl: peertube_fetch --dry-run lines, or catalog dumps with licence/language fields
+uv run tools/vsr_data/peertube_wave.py plan scans.jsonl WAVE --seats 1 --per-seat 20
+uv run tools/vsr_data/peertube_wave.py emit WAVE
+# after a coordinator-run fetch (not started here):
+uv run tools/vsr_data/peertube_wave.py sources WAVE/work-sources-seat0/manifest.jsonl WAVE/mine-sources-seat0.jsonl
+```
+
+`emit` uses `--lane batch` and `--slot cpu-crop` for the mine job. It does not use `yt-fetch` or youtube.com / Invidious / Piped. `peertube_fetch.py --only SEAT.jsonl` keeps the fetch on the planned ids.
+
+Pilot evidence, 2027-01-01, work dir `/Volumes/sddhub/agents/tmp/vsr-en-peertube-ssl-pilot`: two CC-BY English videos from framatube.org (federated LibreOffice / Open-Source-Privacy talks) produced **88 unlabeled clips**, **632.96 pool seconds** from **1286 source seconds** (~49% SSL yield), stored as canonical AV1+FLAC. The list page that fed the fetch had **42 rows**; **2** passed licence/language/heuristic pre-filter and downloaded (2/42 ≈ 4.8% catalog yield per scanned row). `mine.out` reported `pool_per_video_hour` 0.492. Those pool rows stay out of shipping until the PeerTube register row is promoted.
 
 ## Unlabeled SSL pool
 
-SSL pretraining needs video and audio only, so `ssl_pool.py` ignores captions. It probes a whole video every 0.5 s, keeps spans where exactly one face with an eye distance of 20 px or more is on screen, ends a span when the face goes or the shot changes, cuts spans into parts of at most 16 s and drops those under 2 s. Each part then goes through the same crop and wav extraction as the labeled chain. A part where the face is lost between two probes fails the crop check and is counted under `rejected`.
+SSL pretraining needs video and audio only, so `ssl_pool.py` ignores captions. It probes a whole video every 0.5 s, keeps spans where exactly one face with an eye distance of 20 px or more is on screen, ends a span when the face goes or the shot changes, cuts spans into parts of at most 16 s and drops those under 2 s. Each part then goes through the same crop and FLAC extraction as the labeled chain. A part where the face is lost between two probes fails the crop check and is counted under `rejected`.
 
 ```bash
 uv run tools/vsr_data/ssl_pool.py sources DATA_ROOT BULK_DIR sources.jsonl --max-duration 1200
@@ -307,9 +342,21 @@ uv run ops/vsr_train/ssl_prepare.py OUT_DIR ~/comilla-datasets/comilla-ssl-pool/
 
 Downloads and temporary sections are deleted per video. To keep them off the internal disk, pass `--work /Volumes/<name>/agents/tmp/<task>` to `mine`.
 
-`sources` lists videos that already gave labeled clips, with those sections, so the report can say how much time is new. `candidates` turns unfetched CC, English rows into the same shape (`--limit 0` writes every unused id). `mine` takes any JSONL rows with `video_id`, `speaker_id`, `license` and `provenance_id` (plus `video_path` for a local file), applies the register and CC licence gates, downloads one video at a time through `watch_urls`, deletes it after cropping and stops under 5 GiB free. It aborts a probe after 90 s with no face. Defaults are an overnight job (`--max-videos 500`, `--max-minutes 720`); `0` on either flag turns that bound off. Five download failures in a row still stop the process. The old 25/170 wrapper was a first-wave safety cap, not a pool limit. Run it as a coordinate job on `yt-fetch`. It resumes: finished videos are listed in `videos.jsonl`.
+`sources` lists videos that already gave labeled clips, with those sections, so the report can say how much time is new. `candidates` turns unfetched CC, English rows into the same shape (`--limit 0` writes every unused id). `mine` takes any JSONL rows with `video_id`, `speaker_id`, `license` and `provenance_id` (plus `video_path` for a local file), applies the register and CC licence gates, downloads one video at a time through `watch_urls`, deletes it after cropping and stops under 5 GiB free. It aborts a probe after 90 s with no face. Defaults are an overnight job (`--max-videos 500`, `--max-minutes 720`); `0` on either flag turns that bound off. Bot checks, 429s and transient download failures count toward `--max-fetch-failures` (default 5); terminal unavailable/private/removed videos are marked `fetch: unavailable` in `videos.jsonl`, do not count against the lane and are not retried unless `--retry-terminal` is passed. The old 25/170 wrapper was a first-wave safety cap, not a pool limit. Run it as a coordinate job on `yt-fetch`. It resumes: finished videos are listed in `videos.jsonl`. `--crop-workers N` (2 to 4, default 1) crops one video's segments in N processes, each with its own MediaPipe instance; probing and downloading stay serial, and manifest rows keep segment order.
 
 The pool is unlabeled only. Its rows carry `unlabeled: true` and live in `pool_manifest.jsonl`; never add them to a labeled, eval or fine-tuning set. Keep its CC BY attribution (`license`, `video_id`, `speaker_id` in each row) with anything trained on it.
+
+### Per-machine configuration (`miner.py`, spike)
+
+`miner.py` runs the same mining code as stages and reads everything machine-specific from one TOML file in `ops/miner/`: pool, work, cache and model paths, volumes that must be mounted, worker counts, limits, fetch-failure threshold, free-disk floor and queue slots. Crop geometry, face gates and output formats are not configurable. `ssl_pool.py mine` is unchanged and can share a pool with it.
+
+```bash
+uv run tools/vsr_data/miner.py check --config ops/miner/local.toml
+uv run tools/vsr_data/miner.py plan --config ops/miner/local.toml sources.jsonl   # prints commands, runs nothing
+uv run tools/vsr_data/miner.py plan --staged --config ops/miner/local.toml sources.jsonl
+```
+
+`run` takes one video through every stage, as `mine` does. `acquire`, `segment` and `publish` split it: they hand videos over under `work_root/staged/`, `acquire` waits while `max_staged` videos are unpublished, and each stage exits after `idle_exit_s` without work (`acquire` with exit 75 if its backlog stops draining). In every stage `--shard` splits by a hash of the video id, so it is not the same split as `mine --shard`. Give every concurrent process its own shard. On the remote host, `pool_merge.py REMOTE_POOL batch.tar.gz --pack` seals the pool-shaped batch without locks or temporary files. After pull-back and unpack, `pool_merge.py REMOTE_POOL POOL` copies its crop media into the canonical pool, appends only unseen video rows and writes merge-aware report rows. It refuses path traversal, missing media and conflicting bytes; use `--dry-run` before the real merge. `[transfer]` still records machine-specific staging and return locations.
 
 ## Checking transcripts against the audio
 

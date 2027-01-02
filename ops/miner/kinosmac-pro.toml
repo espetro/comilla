@@ -1,0 +1,36 @@
+# Second Mac (M1, 8 GB, about 78 GB free, internal disk only). No coordinate there: `plan`
+# prints bare commands to start in `orca terminal --environment kinosmac-pro`.
+# It likely shares the main Mac's public IP, and YouTube throttles per IP: check the total
+# number of fetchers across both machines before starting. tiny-tts may be training there.
+# UNVERIFIED on the host: uv, ffmpeg, yt-dlp and these paths.
+
+[device]
+name = "kinosmac-pro"
+path_prepend = ["~/.local/share/mise/shims", "/opt/homebrew/bin"]
+
+[paths]
+pool_root = "~/comilla-offload/miner/pool"  # a shard pool, merged into the main one later
+work_root = "~/comilla-offload/miner/work"
+cache_root = "~/comilla-offload/cache"
+model_cache = "~/comilla-offload/cache/comilla"
+
+[workers]
+acquire = 1
+segment = 2  # MediaPipe cap on this host (rules/harvest.md)
+publish = 1
+crop_workers = 2  # nested in the single publisher; keep total MediaPipe work near the host cap
+
+[limits]
+min_free_gib = 15
+max_videos = 200
+max_minutes = 720
+max_staged = 4
+idle_exit_s = 900
+max_fetch_failures = 3
+
+[queue]
+scheduler = "none"
+
+[transfer]
+outbox = "~/comilla-offload/miner/outbox"
+inbox = "own-agents@ovhcloud:comilla-mining/relay/miner"

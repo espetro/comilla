@@ -87,11 +87,16 @@ def _write_fork(root: Path) -> Path:
         encoding="utf-8",
     )
     (fork / "datamodule" / "av_dataset.py").write_text(
+        "import os\n"
+        "import torchaudio\n"
         "import torchvision\n\n\n"
         "def load_video(path):\n"
         '    vid = torchvision.io.read_video(path, pts_unit="sec", output_format="THWC")[0]\n'
         "    vid = vid.permute((0, 3, 1, 2))\n"
-        "    return vid\n",
+        "    return vid\n\n\n"
+        "def load_audio(path):\n"
+        '    waveform, sample_rate = torchaudio.load(path[:-4] + ".wav", normalize=True)\n'
+        "    return waveform.transpose(1, 0)\n",
         encoding="utf-8",
     )
     return fork

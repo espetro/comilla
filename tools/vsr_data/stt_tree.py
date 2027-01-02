@@ -73,8 +73,10 @@ def snapshot(prefix: Path, lang: str, pairs: list[tuple[Path, Path]]) -> Path:
             text = clip_dir / name / f"{name}_text" / f"{row['clip_id']}.txt"
             if not crop.is_file() or not text.is_file():
                 continue
-            for source in (crop, crop.with_suffix(".wav"), text):
-                if source.is_file():
+            audio = next((crop.with_suffix(suffix) for suffix in (".flac", ".wav")
+                          if crop.with_suffix(suffix).is_file()), None)
+            for source in (crop, audio, text):
+                if source is not None and source.is_file():
                     link(source, batch / source.relative_to(clip_dir))
             kept.append(row)
         (batch / "manifest.jsonl").write_text(

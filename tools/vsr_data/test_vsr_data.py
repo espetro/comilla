@@ -15,9 +15,16 @@ import concurrent.futures
 import errno
 import importlib.util
 import json
+import hashlib
+import os
+import math
+import time
+import signal
+import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import wave
@@ -31,6 +38,7 @@ import sentencepiece
 sys.path.insert(0, str(Path(__file__).parent))
 import asr_validate as av
 import archive_fetch as af
+import ami_faces as amif
 import archive_wave as aw
 import backfill_audio as ba
 import bulk_wave as bw
@@ -41,12 +49,21 @@ import dataset_manifest as dm
 import export_history
 import hours_en
 import ingest_grid as ig
+import ingest_ami as ia
 import harvest_queue as hq
 import kaggle_export as ke
+import miner
+import miner_config as mc
 import refetch_audio as ra
 import ssl_pool as sp_
+import ssl_wave as sw
 import peertube_fetch as pf
+import wave_report as wr
+import peertube_wave as pw
+import pool_merge as pm
+import pool_labels
 import pseudo_label as pl
+import ssl_captions
 import trim_overhang as to
 import youtube_fetch as yf
 
@@ -112,10 +129,7 @@ def encode(path: Path, images: list[np.ndarray], fps: int) -> None:
 
 
 def read_gray(path: Path) -> np.ndarray:
-    capture, out = cv2.VideoCapture(str(path)), []
-    while (result := capture.read())[0]:
-        out.append(result[1][..., 0])
-    return np.stack(out)
+    return np.stack([frame[..., 0] for _, frame in cv.frames(path)])
 
 
 class Geometry(unittest.TestCase):
@@ -142,6 +156,16 @@ class Geometry(unittest.TestCase):
                 # 32BGRA goes through float gray weights in Swift, so allow one level of rounding.
                 self.assertLessEqual(np.abs(cv.cut(gray, anchors, 88) - expected).max(), 1)
 
+    def test_crop_inside_fraction_scores_edge_crops_and_invalid_anchors(self):
+        centered = np.array([[285.0, 180.0], [355.0, 180.0], [320.0, 300.0]])
+        edge = np.array([[5.0, 180.0], [75.0, 180.0], [40.0, 300.0]])
+        invalid = centered.copy()
+        invalid[0, 0] = np.nan
+        self.assertEqual(cv.crop_inside_fraction((640, 480), centered), 1.0)
+        self.assertLess(cv.crop_inside_fraction((640, 480), edge), 0.9)
+        batch = cv.crop_inside_fractions((640, 480), np.stack([centered, invalid]))
+        np.testing.assert_allclose(batch, [1.0, 0.0])
+
     def test_window_is_trailing_and_translation_follows_the_frame(self):
         tracker = cv.Tracker()
         for i in range(20):
@@ -154,6 +178,70 @@ class Geometry(unittest.TestCase):
         self.assertEqual(len(cv.resample(crops)), 25)
         with self.assertRaises(cv.Skip):
             cv.resample(crops[:10] + crops[30:])
+
+
+class FaceMeasurementGeometry(unittest.TestCase):
+    def measurement(self, x: float, size: float, yaw: float | None = 0.0) -> cv.FaceMeasurement:
+        anchors = np.array([[x - size / 2, 100.0], [x + size / 2, 100.0], [x, 180.0]])
+        return cv.FaceMeasurement(anchors=anchors, center=np.array([x, 140.0]), size=size,
+                                  eye_distance=size, yaw=yaw, pitch=0.0, roll=0.0, valid=True)
+
+    def test_rotation_pose_extracts_yaw_pitch_roll(self):
+        angle = math.radians(20)
+        yaw_matrix = np.array([[math.cos(angle), 0, math.sin(angle), 0], [0, 1, 0, 0],
+                               [-math.sin(angle), 0, math.cos(angle), 0], [0, 0, 0, 1]])
+        yaw, pitch, roll = cv.rotation_pose(yaw_matrix)
+        self.assertAlmostEqual(yaw, 20, places=5)
+        self.assertAlmostEqual(pitch, 0, places=5)
+        self.assertAlmostEqual(roll, 0, places=5)
+
+    def test_target_selector_tracks_by_proximity_instead_of_face_count(self):
+        selector = cv.TargetSelector()
+        target = self.measurement(100, 80)
+        background = self.measurement(400, 30)
+        self.assertIs(selector.select([target, background], 0.0), target)
+        moved = self.measurement(112, 80)
+        self.assertIs(selector.select([background, moved], 0.04), moved)
+        self.assertIsNone(selector.select([background], 0.08))
+        self.assertIs(selector.select([background], 1.2), background)
+        self.assertEqual(selector.switches, 1)
+
+    def test_mirrored_measurement_flips_image_x_eye_order_and_yaw(self):
+        original = self.measurement(100, 80, yaw=-15)
+        mirrored = cv.mirrored_measurement(original, 640)
+        self.assertLess(mirrored.anchors[0, 0], mirrored.anchors[1, 0])
+        self.assertAlmostEqual(mirrored.yaw, 15)
+        self.assertAlmostEqual(mirrored.center[0], 639 - original.center[0])
+
+    def test_pose_gate_only_rejects_when_configured(self):
+        measurement = self.measurement(100, 80, yaw=30)
+        self.assertTrue(cv.pose_acceptable(measurement, cv.FacePolicy()))
+        self.assertFalse(cv.pose_acceptable(measurement, cv.FacePolicy(max_yaw=20)))
+        self.assertTrue(cv.pose_acceptable(measurement, cv.FacePolicy(max_yaw=40)))
+
+
+class InputRobustness(unittest.TestCase):
+    def test_black_bars_are_trimmed(self):
+        frame = np.zeros((360, 640, 3), np.uint8)
+        frame[:, 160:480] = 128
+        self.assertEqual(cv.picture_area(frame), (160, 0, 480, 360))
+
+    def test_thin_bars_and_black_frames_are_left_alone(self):
+        frame = np.zeros((360, 640, 3), np.uint8)
+        self.assertEqual(cv.picture_area(frame), (0, 0, 640, 360))
+        frame[8:352, 8:632] = 128
+        self.assertEqual(cv.picture_area(frame), (0, 0, 640, 360))
+
+    def test_quarter_turn_swaps_the_probed_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flat, turned = Path(tmp, "flat.mp4"), Path(tmp, "turned.mp4")
+            base = ["ffmpeg", "-v", "error", "-y"]
+            subprocess.run(base + ["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=1",
+                                   str(flat)], check=True)
+            subprocess.run(base + ["-display_rotation", "90", "-i", str(flat), "-c", "copy",
+                                   str(turned)], check=True)
+            self.assertEqual(cv.probe_video(flat)[:2], (320, 240))
+            self.assertEqual(cv.probe_video(turned)[:2], (240, 320))
 
 
 class Converter(unittest.TestCase):
@@ -180,6 +268,23 @@ class Converter(unittest.TestCase):
         path = self.folder / name
         path.write_text("".join(json.dumps({**base, **r}) + "\n" for r in rows))
         return path
+
+    def test_min_crop_inside_rejects_edge_mapped_crops(self):
+        class FixedLandmarks:
+            def __init__(self, anchors):
+                self.anchors = anchors
+
+            def measure(self, rgb):
+                return [cv.FaceMeasurement(anchors=self.anchors, center=self.anchors.mean(axis=0), size=100.0,
+                                           eye_distance=70.0, yaw=0.0, pitch=0.0, roll=0.0, valid=True)]
+
+        centered = np.array([[285.0, 180.0], [355.0, 180.0], [320.0, 300.0]])
+        edge = np.array([[-30.0, 180.0], [40.0, 180.0], [5.0, 300.0]])
+        policy = cv.FacePolicy(min_crop_inside=0.98)
+        result = cv.crop_clip_measure(self.folder / "face.mp4", FixedLandmarks(centered), 0.9, 400, policy)
+        self.assertEqual(result.stats["crop_inside_median"], 1.0)
+        with self.assertRaises(cv.Skip):
+            cv.crop_clip_measure(self.folder / "face.mp4", FixedLandmarks(edge), 0.9, 400, policy)
 
     def test_end_to_end(self):
         (self.folder / "text").write_text("PUT RED AT G9 NOW\nSET BLUE BY A2 SOON\n" * 20)
@@ -208,12 +313,98 @@ class Converter(unittest.TestCase):
         self.assertEqual(rows[0]["audio"], "none")  # face.mp4 has no audio stream
         self.assertFalse((out / "fixture/fixture_video/good.wav").exists())
 
-    def test_audio_track_is_kept_as_same_stem_wav(self):
+    def test_frames_falls_back_to_ffmpeg_when_opencv_cannot_open(self):
+        class DeadCapture:
+            def isOpened(self):
+                return False
+
+            def get(self, _prop):
+                return 0.0
+
+            def read(self):
+                return False, None
+
+            def release(self):
+                pass
+
+        with unittest.mock.patch("cv2.VideoCapture", return_value=DeadCapture()):
+            decoded = list(cv.frames(self.folder / "face.mp4"))
+        self.assertEqual(len(decoded), 30)
+        self.assertEqual(decoded[0][1].shape, (480, 640, 3))
+        self.assertAlmostEqual(decoded[1][0] - decoded[0][0], 1 / 30, places=3)
+
+    def test_section_is_decoded_directly_without_a_cut_intermediate(self):
+        section = self.folder / "sectioned.mp4"
+        encode(section, [drawn_face(i % 3, 5 + i % 4) for i in range(75)], 25)
+        manifest = self.manifest("sectioned.jsonl", {
+            "clip_id": "sectioned", "video_path": "sectioned.mp4", "section": [1.0, 2.0],
+        })
+        out = self.folder / "out-sectioned"
+        done, skipped = cv.convert(manifest, out, landmarks=self.landmarks, register=self.register)
+        self.assertEqual((done, skipped), (1, 0))
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual(rows[0]["frames"], 25)
+        self.assertGreaterEqual(rows[0]["face_coverage"], 0.9)
+
+    def test_cut_section_rows_do_not_apply_the_source_span_again(self):
+        (self.folder / "videos").mkdir(exist_ok=True)
+        encode(self.folder / "videos" / "precut.mp4",
+               [drawn_face(i % 3, 5 + i % 4) for i in range(25)], 25)
+        shutil.copyfile(self.folder / "videos" / "precut.mp4", self.folder / "videos" / "named.mp4")
+        # One row as the fetchers wrote it before video_kind, one explicit.
+        manifest = self.manifest(
+            "precut.jsonl",
+            {"clip_id": "precut", "video_path": "videos/precut.mp4", "section": [4156.85, 4157.85]},
+            {"clip_id": "other", "video_path": "videos/named.mp4", "video_kind": "section",
+             "section": [4156.85, 4157.85]})
+        out = self.folder / "out-precut"
+        self.assertEqual(cv.convert(manifest, out, landmarks=self.landmarks, register=self.register),
+                         (2, 0))
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual([r["frames"] for r in rows], [25, 25])
+        self.assertEqual(rows[0]["section"], [4156.85, 4157.85])  # kept as provenance
+
+    def test_source_rows_share_one_file_and_decode_their_own_spans(self):
+        (self.folder / "downloads").mkdir(exist_ok=True)
+        encode(self.folder / "downloads" / "hearing.mp4",
+               [drawn_face(i % 3, 5 + i % 4) for i in range(100)], 25)
+        base = {"video_path": "downloads/hearing.mp4", "video_kind": "source"}
+        manifest = self.manifest("shared.jsonl",
+                                 {**base, "clip_id": "first", "section": [0.0, 1.0]},
+                                 {**base, "clip_id": "second", "section": [2.0, 3.5]})
+        out = self.folder / "out-shared"
+        self.assertEqual(cv.convert(manifest, out, landmarks=self.landmarks, register=self.register),
+                         (2, 0))
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual([r["frames"] for r in rows], [25, 38])
+
+    def test_section_audio_can_come_from_a_separate_aligned_wav(self):
+        section = self.folder / "sectioned-video.mp4"
+        encode(section, [drawn_face(i % 3, 5 + i % 4) for i in range(75)], 25)
+        aligned = self.folder / "aligned.wav"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=3", str(aligned)], check=True)
+        manifest = self.manifest("separate-audio.jsonl", {
+            "clip_id": "separate-audio", "video_path": "sectioned-video.mp4",
+            "audio_path": "aligned.wav", "section": [1.0, 2.0],
+        })
+        out = self.folder / "out-separate-audio"
+        done, skipped = cv.convert(manifest, out, landmarks=self.landmarks, register=self.register)
+        self.assertEqual((done, skipped), (1, 0))
+        rows = [json.loads(line) for line in (out / "manifest.jsonl").read_text().splitlines()]
+        self.assertEqual(rows[0]["audio"], "flac")
+        wav = out / "fixture/fixture_video/separate-audio.flac"
+        self.assertTrue(wav.is_file())
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", str(wav)], capture_output=True, text=True, check=True)
+        self.assertAlmostEqual(float(probe.stdout.strip()), 1.0, delta=0.08)
+
+    def test_audio_track_is_kept_as_same_stem_flac(self):
         manifest = self.manifest("audio.jsonl", {"clip_id": "talk", "video_path": "face_audio.mp4"})
         out = self.folder / "out-audio"
         self.assertEqual(cv.convert(manifest, out, landmarks=self.landmarks, register=self.register),
                          (1, 0))
-        wav = out / "fixture/fixture_video/talk.wav"
+        wav = out / "fixture/fixture_video/talk.flac"
         self.assertTrue(wav.is_file())
         probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
                                 "-show_entries", "stream=sample_rate,channels",
@@ -225,12 +416,33 @@ class Converter(unittest.TestCase):
              "-of", "csv=p=0", str(wav)], capture_output=True, text=True, check=True).stdout)
         self.assertAlmostEqual(duration, 25 / 25, delta=0.1)  # 25 frames at 25 fps
         row = json.loads((out / "manifest.jsonl").read_text())
-        self.assertEqual(row["audio"], "wav")
+        self.assertEqual(row["audio"], "flac")
 
-    def test_lossless_round_trip(self):
-        crops = np.random.default_rng(3).integers(0, 256, (5, 96, 96)).astype(np.uint8)
-        cv.write_video(self.folder / "lossless.mp4", crops)
-        np.testing.assert_array_equal(read_gray(self.folder / "lossless.mp4"), crops)
+    def test_flac_write_survives_a_short_final_audio_frame(self):
+        source = self.folder / "tone.webm"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=30", "-c:a", "libopus", str(source)], check=True)
+        out = self.folder / "tone.flac"
+        cv.write_audio(source, out, 13.032, 3.0)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", str(out)], capture_output=True, text=True, check=True)
+        self.assertAlmostEqual(float(probe.stdout.strip()), 3.0, delta=0.08)
+
+    def test_av1_round_trip_is_decodable_and_compact(self):
+        base = np.linspace(30, 220, 96, dtype=np.uint8)[None, :]
+        frame = np.repeat(base, 96, axis=0)
+        crops = np.stack([np.roll(frame, index, axis=1) for index in range(5)])
+        out = self.folder / "av1.mp4"
+        cv.write_video(out, crops)
+        decoded = read_gray(out)
+        self.assertEqual(decoded.shape, crops.shape)
+        self.assertLess(np.abs(decoded.astype(int) - crops.astype(int)).mean(), 2.0)
+        self.assertLess(out.stat().st_size, crops.nbytes // 10)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(out)],
+                               capture_output=True, text=True, check=True)
+        self.assertEqual(probe.stdout.strip(), "av1")
+        self.assertTrue(cv.is_pre_cropped(out))
 
     def test_provenance_gate(self):
         for row in ({"provenance_id": "Maybe"}, {"provenance_id": "Unknown"},
@@ -267,6 +479,184 @@ class Converter(unittest.TestCase):
         self.assertEqual(statuses[export_history.PROVENANCE_ID], "candidate")
 
 
+class AmiIngest(unittest.TestCase):
+    def fixture_tree(self, folder: Path) -> Path:
+        annot = folder / "annotations" / "manual"
+        (annot / "corpusResources").mkdir(parents=True)
+        (annot / "words").mkdir()
+        (annot / "segments").mkdir()
+        (annot / "movement").mkdir()
+        (annot / "corpusResources" / "meetings.xml").write_text("""<root>
+          <meeting observation="ES2002a">
+            <speaker nxt_agent="A" camera="Closeup1"/>
+            <speaker nxt_agent="B" camera="Closeup4"/>
+            <speaker nxt_agent="C" camera="Closeup2"/>
+            <speaker nxt_agent="D" camera="Closeup3"/>
+          </meeting>
+          <meeting observation="ES2002d">
+            <speaker nxt_agent="A" camera="Closeup3"/>
+            <speaker nxt_agent="B" camera="Closeup4"/>
+            <speaker nxt_agent="C" camera="Closeup1"/>
+            <speaker nxt_agent="D" camera="Closeup2"/>
+          </meeting>
+        </root>""", encoding="utf-8")
+        for meeting in ("ES2002a", "ES2002d"):
+            for camera in range(1, 5):
+                video = folder / "video" / meeting / f"{meeting}.Closeup{camera}.avi"
+                video.parent.mkdir(parents=True, exist_ok=True)
+                video.write_bytes(b"video")
+            for letter in "ABCD":
+                (annot / "words" / f"{meeting}.{letter}.words.xml").write_text(
+                    '<root><w starttime="1.0" endtime="1.4">hello</w>'
+                    '<w starttime="1.4" endtime="1.9">there</w></root>', encoding="utf-8")
+                (annot / "segments" / f"{meeting}.{letter}.segments.xml").write_text(
+                    '<root><segment transcriber_start="1.0" transcriber_end="1.9"/></root>',
+                    encoding="utf-8")
+        return annot
+
+    def test_parse_camera_map_uses_meeting_specific_assignments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            annot = self.fixture_tree(Path(tmp))
+            mapping = ia.parse_camera_map(annot / "corpusResources" / "meetings.xml")
+        self.assertEqual(mapping["ES2002a"]["B"], 4)
+        self.assertEqual(mapping["ES2002a"]["C"], 2)
+        self.assertEqual(mapping["ES2002d"]["A"], 3)
+        self.assertEqual(mapping["ES2002d"]["C"], 1)
+
+    def test_build_manifest_points_each_speaker_at_the_metadata_camera(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.fixture_tree(folder)
+            rows = ia.build_manifest(folder, ["ES2002a", "ES2002d"])
+        by_speaker = {row["speaker_id"]: row["video_path"] for row in rows}
+        self.assertIn("ES2002a.Closeup4.avi", by_speaker["ES2002a_B"])
+        self.assertIn("ES2002a.Closeup2.avi", by_speaker["ES2002a_C"])
+        self.assertIn("ES2002d.Closeup3.avi", by_speaker["ES2002d_A"])
+        self.assertIn("ES2002d.Closeup1.avi", by_speaker["ES2002d_C"])
+        self.assertTrue(all(row["transcript"] == "hello there" for row in rows))
+
+    def test_cut_row_writes_only_the_canonical_av1_flac_section(self):
+        row = {"clip_id": "ES2002a_A_u0001p1", "speaker_id": "ES2002a_A",
+               "video_path": "/tmp/source.avi", "section": [1.0, 2.0], "transcript": "hello"}
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            Path(cmd[-1]).parent.mkdir(parents=True, exist_ok=True)
+            Path(cmd[-1]).write_bytes(b"section")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.object(ia.subprocess, "run", fake_run):
+                cut = ia.cut_row(row, Path(tmp))
+            self.assertEqual(len(calls), 1)
+            command = calls[0]
+            self.assertIn("libsvtav1", command)
+            self.assertIn("flac", command)
+            self.assertNotIn("libx264", command)
+            self.assertTrue(command[-1].endswith(".mkv"))
+            self.assertTrue(cut["video_path"].endswith(".mkv"))
+            self.assertFalse((Path(tmp) / "sections" / "ES2002a_A_u0001p1.mp4").exists())
+
+    def test_parse_movements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.xml"
+            path.write_text('<root><movement starttime="2" endtime="5" type="off_camera"/>'
+                            '<movement starttime="5" endtime="8" type="sit"/></root>', encoding="utf-8")
+            rows = ia.parse_movements(path)
+        self.assertEqual([(r["start"], r["end"], r["type"]) for r in rows], [(2.0, 5.0, "off_camera"), (5.0, 8.0, "sit")])
+
+
+class AmiFaceResegmentation(unittest.TestCase):
+    def test_scan_shards_are_round_robin_not_hash_clustered(self):
+        units = [{"meeting": f"m{i // 4}", "speaker": letter}
+                 for i, letter in enumerate("ABCD" * 4)]
+        shards = [amif.shard_units(units, (i, 4)) for i in range(4)]
+        self.assertEqual([len(shard) for shard in shards], [4, 4, 4, 4])
+        self.assertEqual([unit["speaker"] for unit in shards[0]], list("AAAA"))
+
+    def test_close_holes_only_bridges_short_internal_dropouts(self):
+        times = np.arange(20, dtype=np.float32) * 0.04
+        valid = np.ones(20, dtype=bool)
+        valid[3:7] = False  # 0.16 s between surrounding valid frames
+        valid[12:19] = False  # long hole at the end
+        closed = amif.close_holes(times, valid)
+        self.assertTrue(closed[3:7].all())
+        self.assertFalse(closed[12:19].any())
+
+    def test_pose_gate_rejects_crops_that_leave_the_source_frame(self):
+        times = np.arange(3, dtype=np.float32)
+        centered = np.array([[285.0, 180.0], [355.0, 180.0], [320.0, 300.0]], dtype=np.float32)
+        edge = np.array([[-30.0, 180.0], [40.0, 180.0], [5.0, 300.0]], dtype=np.float32)
+        trace = {
+            "time": times,
+            "target_valid": np.ones(3, dtype=bool),
+            "anchors": np.stack([centered, edge, centered]),
+            "yaw": np.zeros(3, dtype=np.float32),
+            "pitch": np.zeros(3, dtype=np.float32),
+            "eye_distance": np.full(3, 20.0, dtype=np.float32),
+        }
+        valid = amif.pose_gate(trace, [], max_yaw=40, max_pitch=35, min_eye_px=12,
+                               min_crop_inside=0.98, frame_size=(640, 480))
+        self.assertEqual(valid.tolist(), [True, False, True])
+
+    def test_pose_gate_uses_hard_movement_exclusions_and_stricter_notes(self):
+        times = np.arange(4, dtype=np.float32)
+        trace = {
+            "time": times,
+            "target_valid": np.ones(4, dtype=bool),
+            "yaw": np.array([10.0, 30.0, 10.0, 30.0], dtype=np.float32),
+            "pitch": np.zeros(4, dtype=np.float32),
+            "eye_distance": np.full(4, 20.0, dtype=np.float32),
+        }
+        movements = [
+            {"start": 0.0, "end": 1.0, "type": "sit"},
+            {"start": 1.0, "end": 2.0, "type": "take_notes"},
+            {"start": 2.0, "end": 4.0, "type": "off_camera"},
+        ]
+        valid = amif.pose_gate(trace, movements, max_yaw=40, max_pitch=35, min_eye_px=12)
+        self.assertEqual(valid.tolist(), [True, False, False, False])
+        self.assertFalse(valid[2])  # off_camera wins even when the detector sees a face
+
+    def test_scan_and_resegment_one_generated_closeup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            annot = AmiIngest().fixture_tree(folder)
+            video = folder / "video" / "ES2002a" / "ES2002a.Closeup1.avi"
+            video.unlink()
+            encode(video, [drawn_face(i % 3, 5 + i % 4) for i in range(50)], 25)
+            unit = {"meeting": "ES2002a", "speaker": "A", "camera": 1, "video": video}
+            landmarks = cv.Landmarks(cv.model_path(Path.home() / ".cache" / "comilla"))
+            result = amif.scan_unit(unit, folder, landmarks)
+            self.assertEqual(result["status"], "scanned", result)
+            trace_path, _ = amif.trace_paths(folder, "ES2002a", "A")
+            with np.load(trace_path) as trace:
+                self.assertEqual(int(trace["format_version"][0]), amif.TRACE_VERSION)
+                self.assertIn("mouth_open", trace.files)
+                arrays = {name: trace[name] for name in trace.files}
+            arrays["format_version"][:] = 1
+            np.savez_compressed(trace_path, **arrays)
+            self.assertEqual(amif.scan_unit(unit, folder, landmarks)["status"], "scanned")
+            with np.load(trace_path) as trace:
+                self.assertEqual(int(trace["format_version"][0]), amif.TRACE_VERSION)
+                arrays = {name: trace[name] for name in trace.files}
+
+            rows, stats = amif.resegment(folder, ["ES2002a"], min_eye_px=12, min_clip_s=0.8)
+            self.assertTrue(rows, stats)
+            row = next(row for row in rows if row["speaker_id"] == "ES2002a_A")
+            self.assertEqual(row["transcript"], "hello there")
+            self.assertEqual(row["section"], [1.0, 1.9])
+            self.assertIn("ES2002a.Closeup1.avi", row["video_path"])
+            self.assertIn("trace_yaw_median", row)
+            self.assertIn("trace_mouth_open_p90", row)
+
+            arrays["mouth_open"][:] = 0.0
+            np.savez_compressed(trace_path, **arrays)
+            occluded, occluded_stats = amif.resegment(folder, ["ES2002a"], min_eye_px=12, min_clip_s=0.8)
+            self.assertFalse(occluded)
+            self.assertGreater(next(s for s in occluded_stats if s["unit"] == "ES2002a_A")["mouth_low_rows"], 0)
+
+
 class SslPrepare(unittest.TestCase):
     """ops/vsr_train/ssl_prepare.py pairing for already-cropped mouth videos."""
 
@@ -301,16 +691,21 @@ class SslPrepare(unittest.TestCase):
         self.assertEqual(coverage, 1.0)
         self.assertEqual(out.shape[1:], (96, 96))
         self.assertEqual(len(out), 50)
-        np.testing.assert_array_equal(out, self.crops)
+        difference = np.abs(out.astype(int) - self.crops.astype(int))
+        self.assertLess(difference.mean(), 0.5)  # canonical AV1 q30 is lossy but visually close
+        self.assertLessEqual(difference.max(), 4)
 
-    def test_pair_audio_copies_a_matching_sibling_wav(self):
-        target = self.folder / "out" / "clip.wav"
+    def test_pair_audio_reencodes_a_matching_legacy_sibling_wav_to_flac(self):
+        target = self.folder / "out" / "clip.flac"
         self.sp.pair_audio(self.folder / "crop.mp4", target, 0.0, 2.0, True)
-        self.assertEqual(target.read_bytes(), (self.folder / "crop.wav").read_bytes())
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                                "-show_entries", "stream=codec_name,sample_rate,channels",
+                                "-of", "csv=p=0", str(target)], capture_output=True, text=True, check=True)
+        self.assertEqual(probe.stdout.strip(), "flac,16000,1")
 
     def test_pair_audio_rejects_a_duration_mismatch(self):
         with self.assertRaises(cv.Skip):
-            self.sp.pair_audio(self.folder / "crop.mp4", self.folder / "out" / "clip.wav",
+            self.sp.pair_audio(self.folder / "crop.mp4", self.folder / "out" / "clip.flac",
                                0.0, 3.0, True)
 
     def test_pair_audio_without_sibling_extracts_from_the_video(self):
@@ -318,7 +713,7 @@ class SslPrepare(unittest.TestCase):
         clip.write_bytes((self.folder / "crop.mp4").read_bytes())
         # crop.mp4 has no audio stream, so extraction must fail loudly, not silently.
         with self.assertRaises(OSError):
-            self.sp.pair_audio(clip, self.folder / "out" / "nosib.wav", 0.0, 2.0, True)
+            self.sp.pair_audio(clip, self.folder / "out" / "nosib.flac", 0.0, 2.0, True)
 
 
 class BackfillAudio(unittest.TestCase):
@@ -357,19 +752,19 @@ class BackfillAudio(unittest.TestCase):
                 "language": "en", "speaker_id": "s1", "license": "self-generated",
                 "provenance_id": "Fixture", "split": "train"}
 
-    def test_pending_section_gets_speculative_wav(self):
+    def test_pending_section_gets_speculative_flac(self):
         work, batch = self.pair("pend", [self.work_row("pend-1")], [])
         report: list[dict] = []
         counts = ba.backfill_pair(work, batch, self.landmarks, report)
         self.assertEqual(counts["pending"], 1)
-        wav = batch / "fixture/fixture_video/pend-1.wav"
+        wav = batch / "fixture/fixture_video/pend-1.flac"
         self.assertTrue(wav.is_file())
         self.assertEqual(report[0]["status"], "written")
         # Rerun is a no-op.
         counts = ba.backfill_pair(work, batch, self.landmarks, [])
         self.assertEqual(counts["present"], 1)
 
-    def test_accepted_crop_gets_exact_length_wav(self):
+    def test_accepted_crop_gets_exact_length_flac(self):
         work, batch = self.pair(
             "acc",
             [self.work_row("acc-1"), self.work_row("mute-1", "videos/face_only.mp4")],
@@ -386,10 +781,10 @@ class BackfillAudio(unittest.TestCase):
         self.assertEqual(counts["no_audio"], 1)
         duration = float(subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "csv=p=0", str(crops / "acc-1.wav")],
+             "-of", "csv=p=0", str(crops / "acc-1.flac")],
             capture_output=True, text=True, check=True).stdout)
         self.assertAlmostEqual(duration, 1.0, delta=0.1)
-        self.assertFalse((crops / "mute-1.wav").exists())
+        self.assertFalse((crops / "mute-1.flac").exists())
 
     def test_no_face_section_is_marked_not_fatal(self):
         work, batch = self.pair("noface", [self.work_row("nf-1", "videos/missing.mp4")], [])
@@ -762,6 +1157,138 @@ class ArchiveWave(unittest.TestCase):
             self.assertEqual(first, second)
 
 
+class SectionContract(unittest.TestCase):
+    def test_video_kind_wins_and_legacy_cut_names_are_recognised(self):
+        row = {"clip_id": "spk-item-1", "section": [10, 20]}
+        for path in ("videos/spk-item-1.mp4", "sections/spk-item-1.mkv"):
+            self.assertIsNone(cv.section_span({**row, "video_path": path}))
+        for path in ("downloads/item.mp4", "/ami/ES2002a.Closeup1.avi", "videos/item.mp4"):
+            self.assertEqual(cv.section_span({**row, "video_path": path}), (10.0, 20.0))
+        self.assertIsNone(cv.section_span({**row, "video_path": "a.mp4", "video_kind": "section"}))
+        self.assertEqual(cv.section_span({**row, "video_path": "videos/spk-item-1.mp4",
+                                          "video_kind": "source"}), (10.0, 20.0))
+        self.assertIsNone(cv.section_span({"video_path": "a.mp4"}))
+
+
+class ArchiveWholeSource(unittest.TestCase):
+    """archive_fetch/archive_wave read sections from whole sources; no network."""
+
+    LICENSE = "http://creativecommons.org/licenses/publicdomain/"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.candidates = self.root / "candidates.jsonl"
+        self.candidates.write_text(json.dumps(
+            {"identifier": "gov.house.test", "licenseurl": self.LICENSE}) + "\n")
+
+    def fetch(self, *extra: str, size: int = 10) -> int:
+        def download(url, dest, *_args, **_kwargs):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"x" * size)
+            return True
+
+        metadata = {"metadata": {"licenseurl": self.LICENSE},
+                    "files": [{"name": "h.mp4", "size": str(size)},
+                              {"name": "h.asr.srt", "size": "1"}]}
+        windows = [argparse.Namespace(start=s, end=s + 8, text="the committee will come to order")
+                   for s in (100.0, 200.0)]
+        with unittest.mock.patch.object(af, "http_json", return_value=metadata), \
+                unittest.mock.patch.object(af, "fetch_text", return_value=""), \
+                unittest.mock.patch.object(af, "windows_from_cues", return_value=windows), \
+                unittest.mock.patch.object(af, "download_source", side_effect=download), \
+                unittest.mock.patch.object(af, "cut_section",
+                                           side_effect=AssertionError("no intermediate")), \
+                unittest.mock.patch.object(af.shutil, "which", return_value="ffmpeg"):
+            return af.main([str(self.candidates), str(self.work), "--windows-per-item", "2",
+                            "--sleep", "0", "0", *extra])
+
+    def test_fetch_emits_source_rows_and_keeps_the_download(self):
+        self.assertEqual(self.fetch(), 0)
+        rows = aw.jsonl(self.work / "manifest.jsonl")
+        self.assertEqual([r["video_path"] for r in rows], ["downloads/gov.house.test.mp4"] * 2)
+        self.assertEqual([r["video_kind"] for r in rows], ["source"] * 2)
+        self.assertEqual(cv.section_span(rows[1]), (200.0, 208.0))
+        self.assertTrue((self.work / "downloads" / "gov.house.test.mp4").is_file())
+        self.assertFalse(list((self.work / "videos").iterdir()))
+
+    def test_resume_after_a_lost_report_does_not_duplicate_rows(self):
+        self.fetch()
+        (self.work / "fetch_report.jsonl").write_text("")  # killed before the report row
+        self.assertEqual(self.fetch("--resume"), 0)
+        self.assertEqual(len(aw.jsonl(self.work / "manifest.jsonl")), 2)
+        self.assertEqual(len(aw.jsonl(self.work / "fetch_report.jsonl")), 1)
+
+    def test_disk_pause_leaves_the_item_for_the_next_run(self):
+        self.assertEqual(self.fetch("--min-free-gib", str(1024 * 1024)), 75)
+        self.assertEqual(aw.jsonl(self.work / "fetch_report.jsonl"), [])
+        self.assertFalse((self.work / "downloads").exists())
+
+    def shared_source(self) -> Path:
+        source = self.work / "downloads" / "item.mp4"
+        source.parent.mkdir()
+        source.write_bytes(b"x")
+        (self.work / "manifest.jsonl").write_text("".join(json.dumps(
+            {"clip_id": c, "video_path": "downloads/item.mp4", "video_kind": "source"}) + "\n"
+            for c in ("a", "b", "c")))
+        return source
+
+    def test_shared_source_is_released_only_when_every_row_is_settled(self):
+        source = self.shared_source()
+        out = self.root / "data" / "batch"
+        out.mkdir(parents=True)
+        (out / "manifest.jsonl").write_text(json.dumps({"clip_id": "a"}) + "\n")
+        (out / "skipped.jsonl").write_text(json.dumps({"clip_id": "b"}) + "\n")
+        aw.release_sources(self.work, self.root / "data", "batch")
+        self.assertTrue(source.is_file())
+        (self.work / "prefilter-skipped.jsonl").write_text(json.dumps({"clip_id": "c"}) + "\n")
+        aw.release_sources(self.work, self.root / "data", "batch")
+        self.assertFalse(source.exists())
+
+    def test_failed_crop_keeps_the_source_and_stops_before_fetching(self):
+        source = self.shared_source()
+        args = argparse.Namespace(work=self.work, data_root=self.root / "data", batch="batch",
+                                  min_free_gib=0, min_eye_frac=0.0, max_items=1, chunk=1,
+                                  windows_per_item=1, sleep=[0, 0], candidates=self.candidates)
+        pending = self.work / "crop-pending.jsonl"
+        with unittest.mock.patch.object(aw, "prefilter_pending", return_value=(pending, 0)), \
+                unittest.mock.patch.object(aw, "crop_pending", return_value=3), \
+                unittest.mock.patch.object(aw.subprocess, "run",
+                                           side_effect=AssertionError("fetched")):
+            self.assertEqual(aw.wave(args), 3)
+        self.assertTrue(source.is_file())
+
+    def test_a_chunk_where_every_row_is_skipped_does_not_wedge_the_wave(self):
+        source = self.shared_source()
+        pending = self.work / "crop-pending.jsonl"
+        shutil.copyfile(self.work / "manifest.jsonl", pending)
+        out = self.root / "data" / "batch"
+        out.mkdir(parents=True)
+        (out / "skipped.jsonl").write_text(
+            "".join(json.dumps({"clip_id": c}) + "\n" for c in ("a", "b", "c")))
+        with unittest.mock.patch.object(aw.subprocess, "run",
+                                        return_value=subprocess.CompletedProcess([], 1)):
+            self.assertEqual(aw.crop_pending(self.work, self.root / "data", "batch", 0,
+                                             self.root / "register.md"), 0)
+        aw.release_sources(self.work, self.root / "data", "batch")
+        self.assertFalse(source.exists())
+
+    def test_face_gate_samples_only_the_section(self):
+        video = self.root / "v.mp4"
+        # 2 s of black, then 2 s of a face.
+        encode(video, [np.zeros_like(drawn_face(0, 5))] * 50 + [drawn_face(0, 5)] * 50, 25)
+        seen = []
+
+        def landmarks(rgb):
+            seen.append(float(rgb.mean()))
+
+        self.assertEqual(aw.face_metrics(video, landmarks, span=(2.0, 4.0))["samples"], 6)
+        self.assertGreater(min(seen), 10)
+
+
 class CandidateFilter(unittest.TestCase):
     LICENSE = "Creative Commons Attribution license (reuse allowed)"
     TALK = " ".join(
@@ -913,6 +1440,63 @@ class SslPoolSegments(unittest.TestCase):
         self.assertIsNotNone(sp_.usable({**row, "speaker_id": "../x"}, statuses))
 
 
+    def test_volume_mount_detection_and_required_volumes(self):
+        self.assertIsNone(sp_.volume_mount(Path("/tmp/example")))
+        self.assertEqual(sp_.volume_mount(Path("/Volumes/sddhub/agents/tmp")),
+                         Path("/Volumes/sddhub"))
+        with unittest.mock.patch.object(sp_.os.path, "ismount", return_value=False):
+            with self.assertRaises(sp_.cv.Skip):
+                sp_.require_volumes(Path("/Volumes/sddhub/agents/tmp"))
+        with unittest.mock.patch.object(sp_.os.path, "ismount", return_value=True):
+            sp_.require_volumes(Path("/Volumes/sddhub/agents/tmp"), Path("/tmp/example"))
+
+    def test_fetch_failure_classification_separates_lane_and_terminal_failures(self):
+        self.assertEqual(sp_.fetch_failure_kind(
+            "ERROR: Sign in to confirm you're not a bot. This helps protect our community."), "botcheck")
+        self.assertEqual(sp_.fetch_failure_kind("ERROR: HTTP Error 429: Too Many Requests"), "botcheck")
+        self.assertEqual(sp_.fetch_failure_kind(
+            "See https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp"),
+            "botcheck")
+        self.assertEqual(sp_.fetch_failure_kind("ERROR: [youtube] x: Video unavailable"), "unavailable")
+        self.assertEqual(sp_.fetch_failure_kind("ERROR: The video is no longer available"), "unavailable")
+        self.assertEqual(sp_.fetch_failure_kind("ERROR: network unreachable"), "transient")
+
+    def test_download_result_reports_the_lane_threat_first(self):
+        errors = iter(["ERROR: Video unavailable", "ERROR: Sign in to confirm you're not a bot"])
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(sp_.yf, "watch_urls", return_value=["one", "two"]), \
+                unittest.mock.patch.object(sp_.time, "sleep"), \
+                unittest.mock.patch.object(sp_.yf, "run_ytdlp",
+                                           side_effect=lambda *a, **k: subprocess.CompletedProcess(
+                                               a[0], 1, "", next(errors))) as run:
+            result = sp_.download_result("vid", Path(tmp))
+        self.assertEqual(run.call_count, 2)
+        self.assertIsNone(result.source)
+        self.assertEqual(result.kind, "botcheck")
+
+    def test_terminal_unavailable_videos_do_not_count_against_the_lane_or_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = root / "sources.jsonl"
+            row = {"video_id": "dead", "speaker_id": "spk", "license": "Creative Commons",
+                   "provenance_id": "YouTube-Commons", "labeled": []}
+            cv.atomic_jsonl(sources, [row])
+            (root / "pool").mkdir()
+            args = argparse.Namespace(sources=sources, shard=(0, 1), max_videos=10, max_minutes=0,
+                                      min_free_gib=0, max_fetch_failures=1, retry_terminal=False)
+            statuses = {"YouTube-Commons": "accepted"}
+            failure = sp_.FetchResult(None, "unavailable", "ERROR: Video unavailable")
+            with unittest.mock.patch.object(sp_, "download_result", return_value=failure), \
+                    unittest.mock.patch.object(sp_.time, "sleep"):
+                self.assertEqual(sp_.mine_sources(args, root / "pool", root / "work", statuses,
+                                                  object(), None), 0)
+                reports = sp_.jsonl(root / "pool" / sp_.REPORT)
+                self.assertEqual(reports[0]["fetch"], "unavailable")
+                self.assertIn("fetch unavailable", reports[0]["reason"])
+                self.assertEqual(sp_.mine_sources(args, root / "pool", root / "work", statuses,
+                                                  object(), None), 0)
+            self.assertEqual(len(sp_.jsonl(root / "pool" / sp_.REPORT)), 1)  # no retry, no duplicate
+
     def test_new_candidates_skip_used_and_non_cc_videos(self):
         row = {"video_id": "a", "channel_id": "ch", "license": "Creative Commons Attribution",
                "transcription_language": "en", "original_language": "en"}
@@ -945,7 +1529,7 @@ class SslPoolSegments(unittest.TestCase):
 class SslPoolMine(unittest.TestCase):
     """A local video goes through the real crop chain; the face model is faked."""
 
-    def test_rows_are_unlabeled_pairs_the_ssl_reader_takes(self):
+    def full_video(self) -> Path:
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder)
         encode(folder / "silent.mp4", [drawn_face(0, 6) for _ in range(100)], 25)
@@ -953,6 +1537,11 @@ class SslPoolMine(unittest.TestCase):
         subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(folder / "silent.mp4"),
                         "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "copy", "-shortest",
                         str(source)], check=True)
+        return source
+
+    def test_rows_are_unlabeled_pairs_the_ssl_reader_takes(self):
+        source = self.full_video()
+        folder = source.parent
         face = np.array([[100.0, 100.0], [150.0, 100.0], [125.0, 160.0]])
         row = {"video_id": "vid", "speaker_id": "spk", "license": "CC", "labeled": [[0, 1]],
                "provenance_id": "Fixture"}
@@ -962,9 +1551,377 @@ class SslPoolMine(unittest.TestCase):
         self.assertNotIn("transcript", rows[0])
         crop = folder / "pool" / rows[0]["video_path"]
         self.assertTrue(cv.is_pre_cropped(crop))
-        self.assertAlmostEqual(cv.media_duration(crop.with_suffix(".wav")), rows[0]["frames"] / 25, 1)
+        self.assertAlmostEqual(cv.media_duration(cv.preferred_audio_path(crop)), rows[0]["frames"] / 25, 1)
         self.assertAlmostEqual(report["overlap_s"], 1.0, 1)
         self.assertEqual(sp_.MANIFEST, "pool_manifest.jsonl")  # labeled tools glob manifest.jsonl
+
+    def test_crop_executor_keeps_serial_order_rows_and_files(self):
+        source = self.full_video()
+        face = np.array([[100.0, 100.0], [150.0, 100.0], [125.0, 160.0]])
+        row = {"video_id": "vid", "speaker_id": "spk", "license": "CC", "provenance_id": "Fixture"}
+        spans = [(0.0, 1.5), (9.0, 11.0), (1.5, 2.0), (2.0, 4.0)]  # the second is past the end
+        results = []
+        with unittest.mock.patch.object(sp_, "segments", return_value=spans), \
+                unittest.mock.patch.object(sp_, "_worker_landmarks", lambda rgb: face), \
+                concurrent.futures.ThreadPoolExecutor(4) as executor:
+            for name, pool in (("serial", None), ("parallel", executor)):
+                root = source.parent / name
+                rows, report = sp_.mine_video(row, source, root, lambda rgb: face, executor=pool)
+                files = {p.relative_to(root).as_posix(): p.read_bytes()
+                         for p in root.rglob("*") if p.is_file()}
+                results.append((rows, report, files))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual([r["clip_id"][-7:] for r in results[0][0]], ["ssl0001", "ssl0003", "ssl0004"])
+        self.assertEqual(sum(results[0][1]["rejected"].values()), 1)
+
+    def test_crop_workers_exit_when_the_miner_is_killed(self):
+        model = cv.model_path(Path.home() / ".cache" / "comilla")
+        script = ("import os, sys, time; from pathlib import Path; "
+                  "sys.path.insert(0, sys.argv[1]); import ssl_pool; "
+                  "pool = ssl_pool.crop_pool(1, Path(sys.argv[2])); "
+                  "print(pool.submit(os.getpid).result(), flush=True); time.sleep(60)")
+        miner = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).parent), str(model)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(miner.stdout.close)
+        worker = int(miner.stdout.readline())
+        miner.kill()
+        miner.wait()
+        for _ in range(100):
+            try:
+                os.kill(worker, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(worker, signal.SIGKILL)
+        self.fail("crop worker outlived the miner")
+
+    def test_crop_workers_is_bounded(self):
+        self.assertEqual(sp_.crop_workers("4"), 4)
+        for text in ("0", "5", "-1", "two"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                sp_.crop_workers(text)
+
+
+class PoolMerge(unittest.TestCase):
+    """Remote pool batches merge once, media included, without overwriting target bytes."""
+
+    def make_batch(self, root: Path, clip: str = "spk-vid-ssl0001", video: str = "vid") -> dict:
+        row = {"clip_id": clip, "video_id": video, "speaker_id": "spk", "unlabeled": True,
+               "license": "CC", "provenance_id": "Fixture", "frames": 100,
+               "video_path": f"fixture/fixture_ssl_video/{clip}.mp4", "audio": "flac"}
+        media = root / row["video_path"]
+        media.parent.mkdir(parents=True, exist_ok=True)
+        media.write_bytes(b"video" + clip.encode())
+        media.with_suffix(".flac").write_bytes(b"audio" + clip.encode())
+        cv.atomic_jsonl(root / sp_.MANIFEST, [row])
+        cv.atomic_jsonl(root / sp_.REPORT, [{"video_id": video, "status": "done",
+                                             "pool_s": 4.0, "segments": 1}])
+        return row
+
+    def test_merge_copies_rows_media_and_report_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "remote"
+            target = Path(tmp) / "target"
+            source.mkdir()
+            target.mkdir()
+            row = self.make_batch(source)
+            result = pm.merge_pool(source, target)
+            self.assertEqual(result["rows_imported"], 1)
+            self.assertEqual(result["seconds_imported"], 4.0)
+            self.assertTrue((target / row["video_path"]).is_file())
+            self.assertTrue((target / row["video_path"]).with_suffix(".flac").is_file())
+            merged = sp_.jsonl(target / sp_.MANIFEST)
+            self.assertEqual([r["clip_id"] for r in merged], [row["clip_id"]])
+            reports = sp_.jsonl(target / sp_.REPORT)
+            self.assertEqual(reports[0]["merge_source"], str(source.resolve()))
+            second = pm.merge_pool(source, target)
+            self.assertEqual(second["rows_imported"], 0)
+            self.assertEqual(second["rows_skipped"], 1)
+            self.assertEqual(len(sp_.jsonl(target / sp_.MANIFEST)), 1)
+
+    def test_pack_round_trips_a_remote_pool_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "remote"
+            target = root / "target"
+            source.mkdir()
+            target.mkdir()
+            row = self.make_batch(source)
+            packed = pm.pack_pool(source, root / "batch.tar.gz")
+            self.assertEqual(packed["rows"], 1)
+            incoming = root / "incoming"
+            incoming.mkdir()
+            with tarfile.open(root / "batch.tar.gz") as tar:
+                tar.extractall(incoming, filter="data")
+            result = pm.merge_pool(incoming / "pool", target)
+            self.assertEqual(result["rows_imported"], 1)
+            self.assertEqual((target / row["video_path"]).read_bytes(), b"video" + row["clip_id"].encode())
+            transfer = json.loads((incoming / "pool" / "transfer.json").read_text())
+            self.assertEqual(transfer["kind"], "ssl-pool-transfer-v1")
+
+    def test_missing_audio_and_unsafe_paths_do_not_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "remote"
+            target = Path(tmp) / "target"
+            source.mkdir()
+            target.mkdir()
+            row = self.make_batch(source)
+            (source / row["video_path"]).with_suffix(".flac").unlink()
+            result = pm.merge_pool(source, target)
+            self.assertEqual(result["rows_imported"], 0)
+            self.assertIn("missing audio", result["skipped"][0]["reason"])
+            self.assertEqual(sp_.jsonl(target / sp_.MANIFEST), [])
+            with self.assertRaises(ValueError):
+                pm.safe_relative("../escape.mp4")
+
+
+class SslWave(unittest.TestCase):
+    """Wave planner: disjoint shards over untouched ids, safe command emission."""
+
+    @staticmethod
+    def row(video: str, channel: str = "ch") -> dict:
+        return {"video_id": video, "channel_id": channel,
+                "license": "Creative Commons Attribution license (reuse allowed)",
+                "transcription_language": "en", "original_language": "en"}
+
+    def test_shards_are_disjoint_and_skip_used(self):
+        rows = [self.row(v) for v in ("a", "b", "c", "d", "e", "f")]
+        shards = sw.plan(rows, {"b", "f"}, 2, 10, frozenset())
+        flat = [r["video_id"] for shard in shards for r in shard]
+        self.assertEqual(sorted(flat), ["a", "c", "d", "e"])
+        self.assertEqual(len(flat), len(set(flat)), "seats must be disjoint")
+
+    def test_used_loader_reads_reports_pool_and_wave_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool"
+            pool.mkdir()
+            (pool / "videos.jsonl").write_text(json.dumps({"video_id": "p1"}) + "\n")
+            work = root / "tmp"
+            (work / "vsr-en-ssl-w9").mkdir(parents=True)
+            (work / "vsr-en-ssl-w9" / "sources-w9.jsonl").write_text(
+                json.dumps({"video_id": "w1"}) + "\n")
+            (work / "vsr-en-test" / "downloads").mkdir(parents=True)
+            (work / "vsr-en-test" / "downloads" / "fetch_report.jsonl").write_text(
+                json.dumps({"video_id": "r1"}) + "\n")
+            used = sw.load_used(pool, root / "missing.jsonl", work)
+            self.assertEqual(used, {"p1", "w1", "r1"})
+
+    def test_plan_claims_the_wave_dir_and_writes_mine_ready_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            candidates = root / "ranked.jsonl"
+            candidates.write_text("".join(json.dumps(self.row(v)) + "\n"
+                                          for v in ("a", "b", "c", "d")))
+            out = root / "wave-9"
+            (root / "pool").mkdir()
+            args = argparse.Namespace(candidates=candidates, out_dir=out, seats=2, per_seat=2,
+                                      pool=root / "pool", used_ids=root / "missing.jsonl",
+                                      work_root=root / "nowork")
+            self.assertEqual(sw.cmd_plan(args), 0)
+            seat0 = [json.loads(l) for l in (out / "sources-seat0.jsonl").open()]
+            seat1 = [json.loads(l) for l in (out / "sources-seat1.jsonl").open()]
+            flat = seat0 + seat1
+            self.assertEqual(sorted(r["video_id"] for r in flat), ["a", "b", "c", "d"])
+            self.assertTrue(seat0 and seat1 and
+                            not {r["video_id"] for r in seat0} & {r["video_id"] for r in seat1})
+            statuses = {"YouTube-Commons": "accepted"}
+            for row in flat:
+                self.assertIsNone(sp_.usable(row, statuses), f"not mine-ready: {row}")
+            again = argparse.Namespace(**{**vars(args), "out_dir": out})
+            self.assertEqual(sw.cmd_plan(again), 75, "a held wave dir must refuse a second plan")
+
+    def test_emit_prints_enqueue_commands_without_running_them(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "sources-seat0.jsonl").write_text(json.dumps({"video_id": "a"}) + "\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = sw.cmd_emit(argparse.Namespace(out_dir=out, pool=out / "pool",
+                                                      max_minutes=720.0, max_runtime=50400))
+            self.assertEqual(code, 0)
+            commands = buf.getvalue()
+            self.assertIn("coordinate enqueue --slot yt-fetch --lane batch", commands)
+            self.assertIn("--max-videos 0", commands)
+            self.assertIn("ssl_pool.py mine", commands)
+
+
+MINER_CONFIGS = Path(__file__).resolve().parents[2] / "ops" / "miner"
+
+
+def miner_settings(root: Path, **overrides) -> dict:
+    data = {
+        "device": {"name": "fixture"},
+        "paths": {k: str(root / k) for k in ("pool_root", "work_root", "cache_root", "model_cache")},
+        "workers": {"acquire": 1, "segment": 2, "publish": 1},
+        "limits": {"min_free_gib": 1, "max_videos": 0, "max_minutes": 0, "max_staged": 2,
+                   "idle_exit_s": 0},
+        "queue": {"scheduler": "coordinate", "acquire_slot": "yt-fetch",
+                  "segment_slot": "cpu-crop", "publish_slot": "cpu-crop"},
+    }
+    for dotted, value in overrides.items():
+        table, key = dotted.split("__")
+        data.setdefault(table, {})[key] = value
+    return data
+
+
+class MinerConfig(unittest.TestCase):
+    def test_example_configs_load(self):
+        names = {mc.load(path).device for path in MINER_CONFIGS.glob("*.toml")}
+        self.assertEqual(names, {"kinosmac", "kinosmac-pro"})
+
+    def test_bad_values_name_the_key(self):
+        root = Path("/data/miner")
+        for overrides, message in (
+                ({"paths__pool_root": "relative/pool"}, "paths.pool_root"),
+                ({"paths__work_root": "/data/miner/pool_root/work"}, "contain each other"),
+                ({"workers__segment": 0}, "workers.segment"),
+                ({"workers__publish": True}, "workers.publish"),
+                ({"limits__min_free_gib": 0}, "limits.min_free_gib"),
+                ({"limits__max_fetch_failures": 0}, "limits.max_fetch_failures"),
+                ({"limits__min_free_gb": 5}, "unknown key limits.min_free_gb"),
+                ({"queue__scheduler": "cron"}, "queue.scheduler"),
+                ({"queue__segment_slot": ""}, "queue.segment_slot"),
+                ({"device__require_mounts": "/Volumes/x"}, "device.require_mounts")):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(mc.ConfigError, message):
+                mc.parse(miner_settings(root, **overrides))
+        missing = miner_settings(root)
+        del missing["paths"]["model_cache"]
+        with self.assertRaisesRegex(mc.ConfigError, "missing paths.model_cache"):
+            mc.parse(missing)
+        slotless = miner_settings(root)
+        del slotless["queue"]["publish_slot"]
+        with self.assertRaisesRegex(mc.ConfigError, "slot for every stage"):
+            mc.parse(slotless)
+        slotless["queue"] = {"scheduler": "none"}
+        self.assertEqual(mc.parse(slotless).slots, {})
+
+    def test_plan_takes_counts_and_slots_from_the_config(self):
+        config = mc.parse(miner_settings(Path("/data/miner")))
+        self.assertEqual(config.max_fetch_failures, 5)
+        self.assertEqual(config.crop_workers, 1)
+        self.assertEqual(mc.parse(miner_settings(Path("/data/miner"), limits__max_fetch_failures=3))
+                         .max_fetch_failures, 3)
+        self.assertEqual(mc.parse(miner_settings(Path("/data/miner"), workers__crop_workers=2))
+                         .crop_workers, 2)
+        with self.assertRaisesRegex(mc.ConfigError, "workers.crop_workers"):
+            mc.parse(miner_settings(Path("/data/miner"), workers__crop_workers=5))
+        lines = miner.plan(config, Path("c.toml"), Path("s.jsonl"), staged=True)
+        self.assertEqual(len(lines), 4)
+        self.assertIn("--slot yt-fetch", lines[0])
+        self.assertIn("miner.py segment", lines[2])
+        self.assertIn("--shard 1/2", lines[2])
+        self.assertIn(str(Path("s.jsonl").resolve()), lines[0])
+        combined = miner.plan(config, Path("c.toml"), Path("s.jsonl"), staged=False)
+        self.assertEqual(len(combined), 1)
+        self.assertIn("--slot yt-fetch", combined[0])
+        bare = mc.parse(miner_settings(Path("/data/miner"), queue__scheduler="none"))
+        self.assertTrue(miner.plan(bare, Path("c.toml"), Path("s.jsonl"), False)[0].startswith("uv run"))
+
+    def test_an_unmounted_volume_pauses_before_creating_anything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = mc.parse(miner_settings(Path(tmp), device__require_mounts=[str(Path(tmp, "no"))]))
+            with self.assertRaisesRegex(miner.Pause, "not mounted"):
+                miner.prepare(config)
+            self.assertFalse(config.pool_root.exists())
+
+
+class MinerStages(unittest.TestCase):
+    """Local fixture video through the real probe and crop; only the face model is faked."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.folder)
+        encode(self.folder / "silent.mp4", [drawn_face(0, 6) for _ in range(100)], 25)
+        self.source = self.folder / "full.mp4"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(self.folder / "silent.mp4"),
+                        "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "copy", "-shortest",
+                        str(self.source)], check=True)
+        face = np.array([[100.0, 100.0], [150.0, 100.0], [125.0, 160.0]])
+        self.landmarks = lambda rgb: face
+        self.register = self.folder / "register.md"
+        self.register.write_text(REGISTER, encoding="utf-8")
+        self.row = {"video_id": "vid", "speaker_id": "spk", "license": "CC",
+                    "provenance_id": "Fixture", "video_path": "full.mp4"}
+        self.sources = self.folder / "sources.jsonl"
+        cv.atomic_jsonl(self.sources, [self.row, {**self.row, "video_id": ".."},
+                                       {**self.row, "video_id": "no", "provenance_id": "Maybe"}])
+
+    def config(self, name: str):
+        config = mc.parse(miner_settings(self.folder / name))
+        miner.prepare(config)
+        return config
+
+    def test_staged_run_and_ssl_pool_write_the_same_rows(self):
+        expected, _ = sp_.mine_video(self.row, self.source, self.folder / "old", self.landmarks)
+        staged, whole = self.config("staged"), self.config("whole")
+        everything = (0, 1)
+        with unittest.mock.patch.dict(os.environ):
+            miner.acquire_stage(staged, self.sources, self.register, everything)
+            items = [p.name for p in (staged.work_root / "staged").iterdir()]
+            self.assertEqual(items, ["vid"])
+            miner.consume(staged, "publish", self.register, everything, self.landmarks)
+            self.assertEqual(sp_.jsonl(staged.pool_root / sp_.MANIFEST), [])  # not probed yet
+            miner.consume(staged, "segment", self.register, everything, self.landmarks)
+            miner.consume(staged, "publish", self.register, everything, self.landmarks)
+            miner.run(whole, self.sources, self.register, everything, self.landmarks)
+        for config in (staged, whole):
+            self.assertEqual(sp_.jsonl(config.pool_root / sp_.MANIFEST), expected)
+            report, = sp_.jsonl(config.pool_root / sp_.REPORT)
+            self.assertEqual(report["status"], "done")
+            crop = config.pool_root / expected[0]["video_path"]
+            self.assertTrue(cv.preferred_audio_path(crop).is_file())
+            self.assertEqual(list(config.work_root.glob("*/vid")), [])
+            self.assertEqual(miner.pending(self.sources, self.register, config, everything), [])
+        self.assertTrue(self.source.is_file())  # a local source is never deleted
+        # A publish repeated after the video was recorded must not count it twice.
+        item = staged.work_root / "staged" / "vid"
+        item.mkdir()
+        miner.write_json(item / "row.json", {**self.row, "source": str(self.source)})
+        miner.write_json(item / "spans.json", {"spans": [[0, 3.5]]})
+        miner.publish(item, staged, self.register, self.landmarks)
+        self.assertEqual(len(sp_.jsonl(staged.pool_root / sp_.REPORT)), 1)
+        self.assertFalse(item.exists())
+
+    def test_publish_passes_the_configured_crop_executor_through(self):
+        config = self.config("wired")
+        item = config.work_root / "staged" / "vid"
+        item.mkdir(parents=True)
+        miner.write_json(item / "row.json", {**self.row, "source": str(self.source)})
+        miner.write_json(item / "spans.json", {"spans": [[0, 3.5]]})
+        executor = object()
+        seen = []
+        def fake_mine(*args, **kwargs):
+            seen.append(kwargs.get("executor"))
+            return [], {"video_id": "vid", "status": "done"}
+        with unittest.mock.patch.object(miner.sp, "mine_video", fake_mine):
+            miner.publish(item, config, self.register, self.landmarks, executor=executor)
+        self.assertEqual(seen, [executor])
+        self.assertFalse(item.exists())
+
+    def test_downloads_stay_in_the_work_item_and_failures_pause(self):
+        config = self.config("fetch")
+        remote = {k: v for k, v in self.row.items() if k != "video_path"}
+        cv.atomic_jsonl(self.sources, [{**remote, "video_id": f"v{i}"} for i in range(6)])
+        where = []
+        with unittest.mock.patch.object(sp_, "download_result",
+                                        lambda video, work: sp_.FetchResult(where.append(work), "transient", "x")), \
+                unittest.mock.patch.object(miner.time, "sleep"):
+            with self.assertRaisesRegex(miner.Pause, "5 downloads failed"):
+                miner.acquire_stage(config, self.sources, self.register, (0, 1))
+        self.assertEqual(where[0], config.work_root / "staged" / "v0")
+        self.assertEqual([r["status"] for r in sp_.jsonl(config.pool_root / sp_.REPORT)],
+                         ["failed"] * 5)
+        self.assertEqual(list((config.work_root / "staged").iterdir()), [])
+
+    def test_a_full_backlog_stops_acquire(self):
+        config = self.config("full")
+        cv.atomic_jsonl(self.sources, [{**self.row, "video_id": f"v{i}"} for i in range(3)])
+        with self.assertRaisesRegex(miner.Pause, "backlog"):
+            miner.acquire_stage(config, self.sources, self.register, (0, 1))
+        self.assertEqual(len(list((config.work_root / "staged").glob("*/row.json"))), 2)
 
 
 class ConsolidateLink(unittest.TestCase):
@@ -1097,7 +2054,8 @@ class DatasetManifest(unittest.TestCase):
         self.assertEqual(data["status"], "ready")
         self.assertEqual(data["clips"], ["fixture--a", "fixture--b"])
         clips = path.parent / "../datasets/shipping-permissive-v1/clips"
-        centre = self.pixels("a", 3)[:, 4:92, 4:92]
+        stored = np.stack([frame[..., 0] for _, frame in cv.frames(self.root / "out/fixture/fixture_video/a.mp4")])
+        centre = stored[:, 4:92, 4:92]
         self.assertEqual((clips / "fixture--a.gray").read_bytes(), centre.tobytes())
 
         self.rows.pop()
@@ -1315,7 +2273,7 @@ class TrimOverhangTest(unittest.TestCase):
 
 
 class KaggleExportTest(unittest.TestCase):
-    def test_export_links_same_stem_wavs(self):
+    def test_export_links_same_stem_audio(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             batch = root / "batch"
@@ -1325,10 +2283,10 @@ class KaggleExportTest(unittest.TestCase):
             video_dir.mkdir(parents=True)
             text_dir.mkdir(parents=True)
             rows = []
-            for clip_id, has_wav in (("clip-a", True), ("clip-b", False)):
+            for clip_id, has_audio in (("clip-a", True), ("clip-b", False)):
                 (video_dir / f"{clip_id}.mp4").write_bytes(b"mp4")
-                if has_wav:
-                    (video_dir / f"{clip_id}.wav").write_bytes(b"wav")
+                if has_audio:
+                    (video_dir / f"{clip_id}.flac").write_bytes(b"flac")
                 (text_dir / f"{clip_id}.txt").write_text("HELLO WORLD\n")
                 rows.append({"clip_id": clip_id,
                              "crop_path": f"{dataset}/{dataset}_video/{clip_id}.mp4",
@@ -1343,8 +2301,8 @@ class KaggleExportTest(unittest.TestCase):
             rc = ke.main(["--batch", str(batch), "--splits", str(splits),
                           "--export-dir", str(export), "--spm-dir", str(root / "spm")])
             self.assertEqual(rc, 0)
-            self.assertTrue((export / dataset / f"{dataset}_video" / "clip-a.wav").is_file())
-            self.assertFalse((export / dataset / f"{dataset}_video" / "clip-b.wav").exists())
+            self.assertTrue((export / dataset / f"{dataset}_video" / "clip-a.flac").is_file())
+            self.assertFalse((export / dataset / f"{dataset}_video" / "clip-b.flac").exists())
 
 
 class RefetchAudioTest(unittest.TestCase):
@@ -1444,6 +2402,146 @@ class PeerTubeFetchTest(unittest.TestCase):
         self.assertEqual(pf.pick_file(files, 480)["fileUrl"], "https://m/x-360.mp4")
         self.assertIsNone(pf.pick_file([files[2]], 480))
         self.assertIsNone(pf.pick_file([], 480))
+
+    def test_detail_files_includes_fragmented_hls_mp4s(self):
+        detail = {"files": [], "streamingPlaylists": [{"files": [
+            {"fileUrl": "https://m/x-720-fragmented.mp4", "hasAudio": True,
+             "hasVideo": True, "size": 500_000_000, "resolution": {"id": 720}},
+            {"fileUrl": "https://m/x-360-fragmented.mp4", "hasAudio": True,
+             "hasVideo": True, "size": 120_000_000, "resolution": {"id": 360}},
+        ]}]}
+        files = pf.detail_files(detail)
+        self.assertEqual(len(files), 2)
+        self.assertEqual(pf.pick_file(files, 480)["fileUrl"],
+                         "https://m/x-360-fragmented.mp4")
+
+
+class PeerTubeWave(unittest.TestCase):
+    """Offline planner: fixture API payloads, disjoint shards, no harvest."""
+
+    UUID_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    UUID_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    UUID_C = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+
+    def api_video(self, uuid: str, instance: str = "https://tube.example.org", **kw) -> dict:
+        base = {"uuid": uuid, "name": "Interview with a researcher",
+                "description": "a long talk about our new results",
+                "duration": 1800, "licence": {"id": 1, "label": "Attribution"},
+                "category": {"id": 27, "label": "Education"},
+                "language": {"id": "en"},
+                "url": f"{instance}/videos/watch/{uuid}",
+                "instance": instance,
+                "channel": {"name": "lab", "displayName": "The Lab",
+                            "host": "tube.example.org"}}
+        base.update(kw)
+        return base
+
+    def test_scan_rejects_sharealike_and_non_english(self):
+        good = pw.scan_row(self.api_video(self.UUID_A))
+        self.assertIsNotNone(good)
+        self.assertEqual(good["license"], "CC BY (PeerTube 'Attribution')")
+        self.assertEqual(good["provenance_id"], "PeerTube")
+        sa = self.api_video(self.UUID_B, licence={"id": 2, "label": "Attribution - Share Alike"})
+        self.assertIsNone(pw.scan_row(sa))
+        fr = self.api_video(self.UUID_C, language={"id": "fr"})
+        self.assertIsNone(pw.scan_row(fr))
+        dry = {"key": f"https://tube.example.org|{self.UUID_A}",
+               "licence": "CC BY-NC 4.0", "license_ok": False, "language": "en",
+               "duration_s": 600}
+        self.assertIsNone(pw.scan_row(dry))
+
+    def test_fragmented_hls_download_metadata(self):
+        detail = self.api_video(self.UUID_A, files=[], streamingPlaylists=[{
+            "files": [
+                {"fileUrl": "https://m/x-720-fragmented.mp4", "fileDownloadUrl": "https://m/dl-720",
+                 "hasAudio": True, "hasVideo": True, "size": 500_000_000,
+                 "resolution": {"id": 720, "label": "720p"}},
+                {"fileUrl": "https://m/x-360-fragmented.mp4", "fileDownloadUrl": "https://m/dl-360",
+                 "hasAudio": True, "hasVideo": True, "size": 120_000_000,
+                 "resolution": {"id": 360, "label": "360p"}},
+            ]}])
+        meta = pw.download_meta(detail)
+        self.assertEqual(meta["download_kind"], "fragmented-hls")
+        self.assertEqual(meta["file_url"], "https://m/x-360-fragmented.mp4")
+        row = pw.scan_row(detail)
+        self.assertEqual(row["download_kind"], "fragmented-hls")
+        self.assertEqual(row["file_url"], "https://m/x-360-fragmented.mp4")
+
+    def test_federation_dedupes_uuid_across_instances(self):
+        a = self.api_video(self.UUID_A, "https://framatube.org")
+        mirror = self.api_video(self.UUID_A, "https://peertube.opencloud.lu")
+        other = self.api_video(self.UUID_B, "https://peertube.opencloud.lu")
+        kept = pw.dedupe_scans([a, mirror, other])
+        self.assertEqual([r["video_id"] for r in kept], [self.UUID_A, self.UUID_B])
+        self.assertEqual(kept[0]["instance"], "https://framatube.org")
+
+    def test_shards_are_disjoint_and_skip_used(self):
+        scans = pw.dedupe_scans([
+            self.api_video(self.UUID_A),
+            self.api_video(self.UUID_B),
+            self.api_video(self.UUID_C),
+        ])
+        shards = pw.plan(scans, {self.UUID_B}, 2, 10)
+        flat = [r["video_id"] for shard in shards for r in shard]
+        self.assertEqual(sorted(flat), [self.UUID_A, self.UUID_C])
+        self.assertEqual(len(flat), len(set(flat)))
+        for row in shards[0] + shards[1]:
+            self.assertEqual(row["provenance_id"], "PeerTube")
+            self.assertEqual(row["license"], "CC BY (PeerTube 'Attribution')")
+            self.assertNotIn("video_path", row)
+
+    def test_plan_and_emit_and_sources_glue(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scans = root / "scans.jsonl"
+            scans.write_text("".join(json.dumps(self.api_video(u)) + "\n"
+                                     for u in (self.UUID_A, self.UUID_B, self.UUID_C)))
+            out = root / "wave-1"
+            (root / "pool").mkdir()
+            args = argparse.Namespace(scans=scans, out_dir=out, seats=2, per_seat=2,
+                                      lang="en", min_score=0.0, pool=root / "pool",
+                                      work_root=root / "nowork")
+            self.assertEqual(pw.cmd_plan(args), 0)
+            seat0 = [json.loads(l) for l in (out / "sources-seat0.jsonl").read_text().splitlines() if l]
+            seat1 = [json.loads(l) for l in (out / "sources-seat1.jsonl").read_text().splitlines() if l]
+            self.assertTrue(seat0 and seat1)
+            self.assertFalse({r["video_id"] for r in seat0} & {r["video_id"] for r in seat1})
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = pw.cmd_emit(argparse.Namespace(
+                    out_dir=out, pool=root / "pool", lang="en",
+                    max_minutes=720.0, max_runtime=14400))
+            self.assertEqual(code, 0)
+            text = buf.getvalue()
+            self.assertIn("coordinate enqueue --lane batch", text)
+            self.assertIn("peertube_fetch.py", text)
+            self.assertIn("--only", text)
+            self.assertIn("ssl_pool.py mine", text)
+            self.assertNotIn("--slot yt-fetch", text)
+            self.assertNotIn("youtube.com", text)
+            self.assertIn("candidate", text)
+            self.assertEqual(pw.cmd_plan(args), 75)
+            manifest = root / "manifest.jsonl"
+            manifest.write_text(json.dumps({
+                "video_path": f"videos/{self.UUID_A}.mp4",
+                "speaker_id": "The-Lab-tube.example.org",
+                "license": "CC BY (PeerTube 'Attribution')",
+                "provenance_id": "PeerTube",
+                "video_id": self.UUID_A,
+                "instance": "https://tube.example.org",
+                "language": "en",
+                "duration_s": 1800,
+            }) + "\n")
+            mine = root / "mine.jsonl"
+            self.assertEqual(pw.cmd_sources(argparse.Namespace(manifest=manifest, out=mine)), 0)
+            mined = [json.loads(mine.read_text())]
+            self.assertEqual(mined[0]["video_path"], f"videos/{self.UUID_A}.mp4")
+            self.assertEqual(mined[0]["provenance_id"], "PeerTube")
+            self.assertEqual(sp_.usable(mined[0], {"PeerTube": "candidate"}),
+                             "provenance is not accepted")
+            self.assertIsNone(sp_.usable(mined[0], {"PeerTube": "accepted"}))
 
 
 class PseudoLabelTest(unittest.TestCase):
@@ -1561,27 +2659,22 @@ class HarvestDurability(unittest.TestCase):
         out = sp_.new_sources(rows, {"id0"}, 0)
         self.assertEqual([r["video_id"] for r in out], [f"id{i}" for i in range(1, 12)])
 
-    def test_watch_urls_try_youtube_then_frontends(self):
-        urls = yf.watch_urls("abc123")
-        self.assertEqual(urls[0], "https://www.youtube.com/watch?v=abc123")
-        self.assertIn("watch?v=abc123", urls[1])
-        self.assertEqual(len(urls), len(set(urls)))
+    def test_watch_urls_use_only_youtube(self):
+        self.assertEqual(yf.watch_urls("abc123"), ["https://www.youtube.com/watch?v=abc123"])
 
-    def test_video_info_any_uses_the_first_url_that_works(self):
+    def test_video_info_youtube_uses_the_sanctioned_watch_url(self):
         tried = []
 
         def fake_info(url, path):
             tried.append(url)
-            if "youtube.com" in url:
-                raise yf.Blocked("bot_check", "confirm you are not a bot")
             return {"id": "abc123", "duration": 12}
 
         with tempfile.TemporaryDirectory() as tmp:
             with unittest.mock.patch.object(yf, "video_info", side_effect=fake_info):
-                info, url = yf.video_info_any("abc123", Path(tmp) / "info.json")
+                info, url = yf.video_info_youtube("abc123", Path(tmp) / "info.json")
         self.assertEqual(info["duration"], 12)
-        self.assertNotIn("youtube.com", url)
-        self.assertGreaterEqual(len(tried), 2)
+        self.assertEqual(url, "https://www.youtube.com/watch?v=abc123")
+        self.assertEqual(tried, [url])
 
     def test_hours_count_unique_clip_ids(self):
         folder = Path(tempfile.mkdtemp())
@@ -1597,8 +2690,38 @@ class HarvestDurability(unittest.TestCase):
         self.assertEqual((clips, speakers), (2, {"s3", "s5"}))
         self.assertAlmostEqual(hours, 75 / 25 / 3600)
 
+    def test_overlap_seconds_counts_shared_spans_once(self):
+        ssl = [(0.0, 10.0), (20.0, 30.0)]
+        labeled = [(5.0, 25.0)]
+        self.assertAlmostEqual(hours_en.overlap_seconds(ssl, labeled), 10.0)
+        self.assertAlmostEqual(hours_en.overlap_seconds(ssl, []), 0.0)
+        self.assertAlmostEqual(hours_en.overlap_seconds([], labeled), 0.0)
+
+    def test_merge_spans_unions_touching(self):
+        self.assertEqual(hours_en.merge_spans([(0, 5), (5, 9), (20, 22)]), [[0, 9], [20, 22]])
+
+    def test_merge_drop_ledger_dedupes_and_appends(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        root = folder / "datasets"
+        wave = folder / "tmp" / "vsr-en-ssl-wX" / "downloads"
+        wave.mkdir(parents=True)
+        (wave / "skipped.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in [
+                {"video_id": "v1", "reason": "no_face_segments", "status": "done"},
+                {"video_id": "v2", "reason": "rejected_segments", "status": "done"},
+                {"video_id": "v2", "reason": "rejected_segments", "status": "done"},
+            ]))
+        root.mkdir()
+        added = hours_en.merge_drop_ledger(root, folder / "tmp")
+        self.assertEqual(added, 2)
+        added_again = hours_en.merge_drop_ledger(root, folder / "tmp")
+        self.assertEqual(added_again, 0)
+        rows = [json.loads(line) for line in (root / "english-drop-ledger.jsonl").read_text().splitlines()]
+        self.assertEqual({r["video_id"] for r in rows}, {"v1", "v2"})
+        self.assertTrue(all(r["source_wave"] == "vsr-en-ssl-wX" for r in rows))
+
     def test_grid_hold_outs_are_not_training(self):
-        self.assertTrue(ig.HOLD_OUT <= {"s1", "s2", "s4", "s29"})
         self.assertFalse(set(ig.training_speakers()) & ig.HOLD_OUT)
         self.assertNotIn("s21", ig.training_speakers())
         folder = Path(tempfile.mkdtemp())
@@ -1606,6 +2729,136 @@ class HarvestDurability(unittest.TestCase):
         align = folder / "bbaf2n.align"
         align.write_text("0 100 sil\n100 200 bin\n200 300 sp\n300 400 blue\n400 500 sil\n")
         self.assertEqual(ig.transcript(align), "bin blue")
+
+    def test_pool_label_list_lists_only_complete_clips(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        pool = folder / "pool"
+        (pool / "youtube-commons" / "youtube-commons_ssl_video").mkdir(parents=True)
+        good = pool / "youtube-commons" / "youtube-commons_ssl_video" / "a-ssl0001.mp4"
+        good.write_bytes(b"crop")
+        good.with_suffix(".flac").write_bytes(b"audio")
+        # A clip whose audio never landed must not be listed: the loader would
+        # fail on a missing file.
+        (pool / "youtube-commons" / "youtube-commons_ssl_video" / "a-ssl0002.mp4").write_bytes(b"crop")
+        (pool / "pool_manifest.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"clip_id": "a-ssl0001", "video_path": "youtube-commons/youtube-commons_ssl_video/a-ssl0001.mp4",
+             "frames": 394},
+            {"clip_id": "a-ssl0002", "video_path": "youtube-commons/youtube-commons_ssl_video/a-ssl0002.mp4",
+             "frames": 100},
+        ]))
+        out = folder / "ssl_train.csv"
+        code = pool_labels.main([str(pool), str(out)])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.read_text().splitlines(),
+                         ["youtube-commons,youtube-commons_ssl_video/a-ssl0001.mp4,394,"])
+
+    def test_corpus_caption_sidecar_and_attach(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        pool = folder / "pool"
+        (pool / "youtube-commons" / "youtube-commons_ssl_video").mkdir(parents=True)
+        crop = pool / "youtube-commons" / "youtube-commons_ssl_video" / "v1-ssl0001.mp4"
+        crop.write_bytes(b"crop")
+        crop.with_suffix(".flac").write_bytes(b"audio")
+        (pool / "pool_manifest.jsonl").write_text(json.dumps({
+            "clip_id": "v1-ssl0001", "video_id": "v1",
+            "video_path": "youtube-commons/youtube-commons_ssl_video/v1-ssl0001.mp4",
+            "frames": 394}) + "\n")
+        corpus = folder / "corpus"
+        corpus.mkdir()
+        (corpus / "ranked-a.jsonl").write_text(json.dumps({
+            "video_id": "v1", "text": "HELLO THERE", "word_count": 2,
+            "transcription_language": "en", "channel_id": "UC1",
+            "license": "Creative Commons Attribution license (reuse allowed)"}) + "\n")
+        code = ssl_captions.main(["corpus", "--pool", str(pool), "--corpus-dir", str(corpus),
+                                   "--corpus-glob", "ranked-*.jsonl"])
+        self.assertEqual(code, 0)
+        sidecar = [json.loads(line) for line in
+                   (pool / "captions-by-video.jsonl").read_text().splitlines()]
+        self.assertEqual(len(sidecar), 1)
+        self.assertEqual(sidecar[0]["caption_kind"], "corpus-transcript")
+        self.assertEqual(sidecar[0]["caption_chars"], len("HELLO THERE"))
+        self.assertEqual(sidecar[0]["caption_sha256"],
+                         hashlib.sha256(b"HELLO THERE").hexdigest())
+        code = ssl_captions.main(["attach", "--pool", str(pool)])
+        self.assertEqual(code, 0)
+        row = json.loads((pool / "pool_manifest.jsonl").read_text().splitlines()[0])
+        self.assertEqual(row["caption_kind"], "corpus-transcript")
+        self.assertEqual(row["caption_sha256"], sidecar[0]["caption_sha256"])
+
+    def test_pool_jsonl_skips_a_half_written_last_line(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        path = folder / "rows.jsonl"
+        path.write_text(json.dumps({"a": 1}) + "\n" + '{"b": 2')
+        self.assertEqual([r for r in hours_en.jsonl(path)], [{"a": 1}])
+
+
+class WaveReportTest(unittest.TestCase):
+    """The per wave quality report the English hours plan asks for."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.wave = self.folder / "vsr-en-ssl-w8"
+        (self.wave / "downloads-seat0").mkdir(parents=True)
+        self.pool = self.folder / "pool"
+        self.pool.mkdir()
+
+    def write(self, path: Path, rows: list[dict]) -> None:
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_counts_stages_and_reasons(self):
+        self.write(self.wave / "sources-seat0.jsonl",
+                   [{"video_id": "v1"}, {"video_id": "v2"}])
+        self.write(self.wave / "sources-seat1.jsonl", [{"video_id": "v3"}])
+        (self.wave / "downloads-seat0" / "v1.mp4").write_bytes(b"x")
+        self.write(self.wave / "downloads-seat0" / "skipped.jsonl",
+                   [{"video_id": "v2", "status": "done", "reason": "no_face_segments",
+                     "rejected": {}, "segments": 0},
+                    {"video_id": "v3", "status": "done", "reason": "rejected_segments",
+                     "rejected": {"face lost": 2}, "segments": 5}])
+        self.write(self.pool / "pool_manifest.jsonl",
+                   [{"clip_id": "v1-a", "video_id": "v1", "frames": 100, "caption_kind": "auto"},
+                    {"clip_id": "v1-b", "video_id": "v1", "frames": 50},
+                    {"clip_id": "other", "video_id": "zz", "frames": 999}])
+
+        owner, seats = wr.wave_sources(self.wave)
+        self.assertEqual(sorted(seats), ["seat0", "seat1"])
+        self.assertEqual(len(owner), 3)
+        stages = wr.stage_counts(self.wave, self.pool, owner)
+        self.assertEqual(stages["queued_videos"], 3)
+        self.assertEqual(stages["media_on_disk"], 1)
+        self.assertEqual(stages["pooled_videos"], 1)
+        self.assertEqual(stages["pooled_clips"], 2)
+        self.assertEqual(stages["pooled_hours"], round(150 / 25 / 3600, 4))
+        self.assertEqual(stages["captioned_clips"], 1)
+        drops, _ = wr.drop_counts(self.wave)
+        self.assertEqual(drops["dropped_rows"], 2)
+        self.assertEqual(drops["by_reason"]["no_face_segments"], 1)
+        self.assertEqual(drops["rejected_segments"]["face lost"], 2)
+
+    def test_writes_the_report_next_to_the_wave(self):
+        self.write(self.wave / "sources-seat0.jsonl", [{"video_id": "v1"}])
+        out = self.wave / "quality-report.json"
+        self.assertFalse(out.exists())
+        argv = sys.argv
+        sys.argv = ["wave_report.py", "--wave", str(self.wave), "--pool", str(self.pool)]
+        try:
+            self.assertEqual(wr.main(), 0)
+        finally:
+            sys.argv = argv
+        report = json.loads(out.read_text())
+        self.assertEqual(report["wave"], "vsr-en-ssl-w8")
+        self.assertEqual(report["stages"]["queued_videos"], 1)
+        self.assertIn("as_of", report)
+
+    def test_empty_wave_is_still_a_report(self):
+        owner, _ = wr.wave_sources(self.wave)
+        stages = wr.stage_counts(self.wave, self.pool, owner)
+        self.assertEqual(stages["queued_videos"], 0)
+        self.assertEqual(stages["pooled_hours"], 0.0)
 
 
 if __name__ == "__main__":

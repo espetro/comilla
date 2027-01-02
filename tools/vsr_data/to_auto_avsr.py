@@ -17,7 +17,8 @@
 
     <OUT_ROOT>/labels/<dataset>_<split>_transcript_lengths_seg16s.csv
     <OUT_ROOT>/<dataset>/<dataset>_video_seg16s/<clip>.mp4
-    <OUT_ROOT>/<dataset>/<dataset>_video_seg16s/<clip>.wav   when the export has one
+    <OUT_ROOT>/<dataset>/<dataset>_video_seg16s/<clip>.flac  when the export has canonical audio
+    <OUT_ROOT>/<dataset>/<dataset>_video_seg16s/<clip>.wav   for a legacy export
     <OUT_ROOT>/<dataset>/<dataset>_text_seg16s/<clip>.txt
 
 Field mapping (upstream pin ``182b62837773ab01052d4ac21ef1d2203ea7d267``):
