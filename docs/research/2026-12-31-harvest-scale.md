@@ -45,7 +45,7 @@ Fetch order: youtube.com → `COMILLA_INVIDIOUS` (yewtu.be) → `COMILLA_PIPED`.
 
 `/tmp/youtube.md` is right that yt-dlp is the control plane, not a proxy: one extraction per video, then section download, paced per IP. Do not raise `yt-fetch` to 8.
 
-Overflow crop: kinosmac-pro on Tailscale when sshd is listening. ovhcloud is not for MediaPipe. VPN (Windscribe) is owner-opt-in for the YouTube lane only.
+Overflow crop: kinosmac-pro (M1, 8 GiB, ~59 GiB free). Orca is up on `:6800` over Tailscale LAN (~7 ms); sshd is still refused, so dispatch with `--on kinosmac-pro`, do not wait on SSH. Send already-cut sections, not GRID trees or YouTube sources. Return only 96×96 gray + 16 kHz audio (~0.4 GiB/h). Two crop workers on that box. ovhcloud (Haswell, 11 GiB, 99 GiB disk) is not for MediaPipe. VPN (Windscribe) is owner-opt-in for the YouTube lane only.
 
 ## Evidence still required
 
