@@ -53,6 +53,16 @@ class FetchKindTest(unittest.TestCase):
         self.assertEqual(sp.fetch_failure_kind("ERROR: The video is no longer available"), "unavailable")
         self.assertEqual(sp.fetch_failure_kind("ERROR: network unreachable"), "transient")
 
+    def test_a_missing_media_file_is_a_dead_video(self):
+        self.assertEqual(sp.fetch_failure_kind(
+            "ERROR: unable to download video data: HTTP Error 404: Not Found"), "unavailable")
+        self.assertEqual(sp.fetch_failure_kind(
+            "ERROR: [youtube] x: Requested format is not available"), "unavailable")
+
+    def test_a_refused_client_is_not_a_dead_video(self):
+        self.assertEqual(sp.fetch_failure_kind(
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"), "transient")
+
     def test_download_result_reports_the_gate_kind(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 unittest.mock.patch.object(sp.yf, "watch_urls", return_value=["one"]), \

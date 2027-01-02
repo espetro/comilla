@@ -306,6 +306,11 @@ UNAVAILABLE_FETCH = (
     "has been removed",
     "no longer available",
     "has been terminated",
+    # The video is there, the media is not. A 404 on the media and a format the
+    # video does not have are both dead ends for this video, and a seat that
+    # counts them as lane failures stops on the same video over and over.
+    "http error 404",
+    "requested format is not available",
 )
 # A per-video access gate. The video exists, this account cannot open it, and no
 # cookie changes that. yt-dlp prints the same cookie hint for these as for a real
