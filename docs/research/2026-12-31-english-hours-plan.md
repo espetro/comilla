@@ -395,3 +395,26 @@ Next:
 - The 100 h SSL stage is job 1363, queued behind the caption lane on `mps:gpu`.
 - The 200 h gate needs open-vocab labeled hours, which come from the clip-level labels the caption lane is producing.
 - The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
+
+## State as of 2027-01-02 03:05 CET
+
+The harvest now runs on two networks and the hours it produces land in the ladder without a human in the loop.
+
+The off-host lane is the change of this stretch. The pool on kinosmac-pro was not lost: it held 541 clips of 69 videos, 286 MB of AV1 crops with FLAC audio, and it sat outside the ladder only because `/Volumes/sddhub` is not mounted on that host and nothing pulled it home. The pool was packaged there, served over the tailnet and fetched here, and the clips were merged into the shared pool. The merge is the repo tool `tools/vsr_data/merge_pool.py`: it dedupes by clip id, refuses to copy a media file that ffprobe cannot read, copies the audio sibling, appends only the rows the shared pool does not have, and takes the pool lock so it cannot race the caption attach that rewrites the manifest. It is idempotent, and the second pull over the same source pool added nothing.
+
+The transfer is a pipeline now. On the offload host a coordinate job serves the pool over the tailnet and another repacks it every fifteen minutes under a timestamped name with a symlink at the newest archive, so a pull never reads a half written tarball. On this machine `pull-pro-pool.sh` runs as coordinate job 1372: it pulls, merges, recounts the ladder and sleeps for fifteen minutes. The offload host's coordinate daemon was down, so the jobs sat queued until it was started, and the first enqueue failed with "spawn failed" because the queue spawns the command verbatim and a relative path is not a command it can run.
+
+Captions caught up as well. The corpus-transcript sidecar was rebuilt from the bulk candidate files plus the off-host candidate file, which is ordered last so it cannot displace an existing caption. Every one of the 1,095 pool videos now has a transcript, no existing caption digest changed, and the captioned band grew from 74.94 h to 89.06 h.
+
+Two gates in the seat supervisor were wrong and are now right. The first asked for 8 GiB of available memory on a 24 GiB box that never reaches it, so it allowed one seat and no more. The second, added in the same pass, vetoed on absolute swap use, and that was worse: macOS never drains its swap, so the number only ever went up, from 2.5 GiB to 17.4 GiB in a few hours, and the gate became a one-way ratchet that permanently blocked every new seat. The gate is now the available memory alone. After a refusal the supervisor returns one seat, and it only returns a second once the pool has actually grown again, which is the honest signal that the address is working.
+
+The GPU ASR pass finished at 01:12:37Z with 10,211 of 10,211 chunks done and none failed, 10,720 clips heard, and the full labeling run is working through the result on the CPU. The 100 h SSL stage is job 1363, still queued on `mps:gpu`, which other sessions hold with the synth spike. The offload host runs one miner, supervised by the session that owns that lane, because two miners behind one exit address earn refusals.
+
+Recount at 02:01:41Z: pool 119.14 h, unlabeled unique 91.42 h, captioned 89.06 h, open-vocab labeled 1.56 h, bootstrap labeled 25.81 h, synth 0 h, 1,108 SSL videos, 5,780 used ids. The ladder is 50 h and 100 h done, and 200 / 300 / 400 h open. 200 h is 80.9 pool hours away.
+
+Next:
+
+- The harvest is the critical path and it runs on two networks. Two local seats mine about 2.1 pool hours per wall hour, the offload host adds a slow lane of its own, and the supervisor will seat a third local seat once the pool grows again after the last refusal.
+- The 100 h SSL stage is job 1363, queued behind the synth spike on `mps:gpu`.
+- The 200 h gate needs open-vocab labeled hours, which come from the clip-level labels the caption lane is producing over the finished ASR pass.
+- The first Apache talking-head batch is still not runnable from this repo: no talking-head generator is vendored here.
